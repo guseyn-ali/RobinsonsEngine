@@ -32,6 +32,8 @@ cargo run --release -p mtr-tool -- skel list "/path/to/Meet the Robinson/data_dx
 cargo run --release -p mtr-tool -- skel scan "/path/to/Meet the Robinson"
 cargo run --release -p mtr-tool -- anim list "/path/to/Meet the Robinson/data/avatars/wilbur.mdb"
 cargo run --release -p mtr-tool -- anim scan "/path/to/Meet the Robinson"
+cargo run --release -p mtr-tool -- world list "/path/to/Meet the Robinson/data_dx/Worlds/a1_robinson/a1_robinson.DBL"
+cargo run --release -p mtr-tool -- world scan "/path/to/Meet the Robinson"
 cargo run --release -p mtr-tool -- mesh png "/path/to/Meet the Robinson/data_dx/avatars/wilbur_low.DBL" --anim "/path/to/Meet the Robinson/data/avatars/wilbur.mdb" --clip motion_run --time 45 --view side -o extracted/run.png  # add --bones for the skeleton, --animate for the whole clip
 ```
 
@@ -44,8 +46,16 @@ cargo run --release -p mtr-viewer -- "/path/to/Meet the Robinson/data_dx/avatars
 cargo run --release -p mtr-viewer -- "/path/to/Meet the Robinson/data_dx/Worlds/a1_robinson/a1_robinson.DBL"
 ```
 
-Controls: left-drag to orbit · scroll to zoom · W/A/S/D/Q/E to move · `[` `]` previous/next
-animation · space to pause · R to reset the camera · Esc to quit.
+Controls (first person):
+
+- **Click** the window to capture the mouse, then **move the mouse** to look around.
+- **W/A/S/D** move where you are looking, **E/Q** go up/down, hold **Shift** to go faster.
+- **Scroll** changes movement speed.
+- **`[` `]`** previous/next animation, **P** pause, **R** reset the camera.
+- **Esc** releases the mouse; press it again to quit.
+
+Levels start at the player spawn (`Start_Position`); `--at <node name>` starts elsewhere, e.g.
+`--at DiningChair11main` (`mtr world list <level>` lists node names).
 
 `--screenshot out.png --size 1280x720` renders one frame off-screen instead of opening a window
 (`--time`, `--yaw`, `--pitch`, `--zoom` set the pose and camera).

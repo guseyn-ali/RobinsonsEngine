@@ -74,13 +74,16 @@ Chunk = 0x40-byte header + data
 | 0x0104 | 690 | 0.1 | texture name → index table (`backpack.01` → 1 …) |
 | 0x0023 | 190 | 96 | ✅ meshes (skinned characters and most world geometry), then a skeleton in 170 of them (below) |
 | 0x0087 | 121 | 41 | ✅ animated / swappable textures (below) |
-| 0x0060 | 27 | 36 | world-only; collision or scene data? |
+| 0x0060 | 27 | 36 | ✅ level scene nodes: places every model (below) |
 | 0x0022 | 265 | 30 | ✅ static meshes (below) |
 | 0x0280 | 26 | 10 | world-only |
 | 0x0067 | 455 | <1 | ✅ materials (below) |
 | 0x0029 | 455 | <1 | ✅ per-model texture lists (below) |
 | 0x0101 / 0x0103 | 1 | — | `objects/boneinfo.dbl` skeleton info |
-| 0x0200–0x0210 | ~25 | — | world objects / instances (`instance_index`, `Ladder_room2`) |
+| 0x0200 | ~27 | — | lights: name (`ingamelight_002`), colours, position, radius |
+| 0x0201 | ~25 | — | named locators with positions (`locator_frankie_platform`) |
+| 0x0203 / 0x0210 | ~24 | — | camera paths (`MR_campath`) |
+| 0x0209 | ~25 | 0.9 | per-model key/value properties (`instance_index`, `texture_transform_uvel`: scrolling textures) |
 | 0x0600 / 0x0601 | ~24 | — | world sound emitters? (`fire_loop`) |
 | 0x0064–0x006D, 0x0084–0x008C | ≤39 | 2 | particle systems |
 
@@ -158,6 +161,45 @@ a second UV set (lightmaps?); skinned = position + blend + normal + colour + UV 
 UVs follow D3D convention (V down); the OBJ exporter flips them.
 
 Still open: what the extra parts are, the render-group flags, and how bone palettes map draws to bones.
+
+## ✅ Level layout — `.dbl` chunk `0x60`
+
+Reader: `crates/mtr-formats/src/node.rs`. `mtr world scan` checks all 27 levels with 0 problems:
+24,692 nodes; every model index is valid, and every model in every level is placed by at least
+one node. Verified in `mtr-viewer`: the Robinson house foyer and dining room appear fully
+furnished, with ten instanced dining chairs set around the table.
+
+**Level geometry is drawn only through nodes.** Each node places one model with a 4×4 transform
+(row-major, translation in the last row, may scale: the sky dome is placed at 0.6). Models are
+reused: all ten dining chairs share the same seat, back and leg models.
+
+Node record (`0xF0` bytes, from offset `0x10`; count at `0x00`, record size `0xF0` at `0x04`):
+
+| offset | field |
+|---|---|
+| `0x00` | transform (16 × f32) |
+| `0x40` | bounding sphere, level space |
+| `0x50` / `0x5C` | bounding box min / max, level space |
+| `0x68` | flags (`0x80` is *not* "visible": walls and floors lack it) |
+| `0x70` | kind: `0x27` prop parts, `0x2F` / `0x37` / `0x3F` actors and doors, `0x31` most others |
+| `0x7C` | model index (`0xFFFFFFFF` = none) |
+| `0x9C` | offset of extra data after the node table |
+| `0xD0` | name (32 bytes): `DiningChair11seat`, `Start_Position`, `occluder13`, … |
+
+**What not to draw:**
+
+- **Placeholder models:** named after another file (`characters/Frankie_Hi.DBL`,
+  `objects/HavocGloveSeal.dbl`), just a unit box or marker, used by spawn points, triggers,
+  occluders and sound emitters. The transmogrifier keeps a full embedded copy and *is* drawn.
+- **`Start_Position`:** has its own small cube.
+- **Draws with an empty material:** flat white or magenta helper panels (occluders, portals).
+
+Model flag bit `0x100` marks instanced sub-objects (`DiningChairShape->seat`); it does not
+mean "placeholder".
+
+Characters standing in levels are spawned at runtime. Several share one proxy box (`franny`,
+`unclelazlo` and `grandpabud` all use the Grandpa Bud box), so which model to load is decided
+elsewhere (probably the `.sx` scripts).
 
 ## ✅ Materials — `.dbl` chunks `0x67` and `0x29`
 

@@ -1,5 +1,6 @@
-//! wgpu rendering: one textured, cut-out, flat-shaded pipeline, drawing either to a
-//! window surface or to an off-screen texture (for screenshots).
+//! wgpu rendering: one textured pipeline with 4× MSAA, mipmapped anisotropic textures,
+//! alpha-to-coverage cut-outs and soft lighting for geometry that has normals. Draws
+//! either to a window surface or to an off-screen texture (for screenshots).
 
 use anyhow::{Context, Result};
 use glam::Mat4;
@@ -20,12 +21,15 @@ struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) normal: vec3<f32>,
+    @location(4) lit: f32,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) world: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) lit: f32,
 };
 
 @vertex
@@ -34,20 +38,21 @@ fn vs_main(v: VsIn) -> VsOut {
     o.clip = u.view_proj * vec4<f32>(v.pos, 1.0);
     o.uv = v.uv;
     o.color = v.color;
-    o.world = v.pos;
+    o.normal = v.normal;
+    o.lit = v.lit;
     return o;
 }
 
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, i.uv);
-    // Flat normal from screen-space derivatives; two-sided because winding is not trusted.
-    let n = normalize(cross(dpdx(i.world), dpdy(i.world)));
-    if (t.a < 0.5) {
-        discard;
-    }
-    let shade = 0.4 + 0.6 * abs(dot(n, normalize(u.light.xyz)));
-    return vec4<f32>(t.rgb * i.color.rgb * shade, 1.0);
+    // Geometry with real normals gets soft two-sided (half-Lambert) lighting; geometry
+    // without normals (levels, sky) already has its lighting baked into the vertex colour.
+    let n = normalize(i.normal);
+    let lambert = 0.55 + 0.45 * abs(dot(n, normalize(u.light.xyz)));
+    let shade = mix(1.0, lambert, i.lit);
+    // Alpha drives alpha-to-coverage: soft cut-out edges under MSAA.
+    return vec4<f32>(t.rgb * i.color.rgb * shade, t.a);
 }
 "#;
 
@@ -75,9 +80,13 @@ pub struct Renderer {
     texture_bgs: Vec<wgpu::BindGroup>,
     batches: Vec<GpuBatch>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
+    /// Multisampled colour target, resolved into the real target each frame.
+    msaa: Option<(wgpu::TextureView, u32, u32)>,
 }
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// MSAA sample count for the colour and depth targets.
+pub const SAMPLES: u32 = 4;
 
 /// Requests an adapter and device; `surface` makes sure the adapter can present to it.
 pub async fn device_for(
@@ -165,7 +174,9 @@ impl Renderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3, 4 => Float32
+                    ],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -178,7 +189,10 @@ impl Renderer {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: true,
@@ -186,7 +200,11 @@ impl Renderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: true,
+            },
             multiview: None,
             cache: None,
         });
@@ -211,6 +229,8 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let white = crate::scene::Image {
@@ -223,17 +243,17 @@ impl Renderer {
             .iter()
             .chain(std::iter::once(&white))
             .map(|img| {
-                let size = wgpu::Extent3d {
-                    width: img.width,
-                    height: img.height,
-                    depth_or_array_layers: 1,
-                };
+                let mips = mip_chain(img.width, img.height, &img.rgba);
                 let tex = device.create_texture_with_data(
                     &queue,
                     &wgpu::TextureDescriptor {
                         label: None,
-                        size,
-                        mip_level_count: 1,
+                        size: wgpu::Extent3d {
+                            width: img.width,
+                            height: img.height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: mips.len() as u32,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -241,7 +261,7 @@ impl Renderer {
                         view_formats: &[],
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
-                    &img.rgba,
+                    &mips.concat(),
                 );
                 let view = tex.create_view(&Default::default());
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -286,6 +306,7 @@ impl Renderer {
             texture_bgs,
             batches,
             depth: None,
+            msaa: None,
         }
     }
 
@@ -297,25 +318,32 @@ impl Renderer {
         }
     }
 
-    fn depth_view(&mut self, width: u32, height: u32) -> wgpu::TextureView {
-        if !matches!(self.depth, Some((_, w, h)) if w == width && h == height) {
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("depth"),
+    /// A multisampled render target of `format`, cached in `slot` and rebuilt on resize.
+    fn target(
+        device: &wgpu::Device,
+        slot: &mut Option<(wgpu::TextureView, u32, u32)>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> wgpu::TextureView {
+        if !matches!(slot, Some((_, w, h)) if *w == width && *h == height) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
                 size: wgpu::Extent3d {
                     width,
                     height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count: SAMPLES,
                 dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
-            self.depth = Some((tex.create_view(&Default::default()), width, height));
+            *slot = Some((tex.create_view(&Default::default()), width, height));
         }
-        self.depth.as_ref().unwrap().0.clone()
+        slot.as_ref().unwrap().0.clone()
     }
 
     /// Draws the scene into `target` (of size `width`×`height`).
@@ -326,14 +354,15 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
-        let depth = self.depth_view(width, height);
+        let depth = Self::target(&self.device, &mut self.depth, DEPTH_FORMAT, width, height);
+        let msaa = Self::target(&self.device, &mut self.msaa, self.format, width, height);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
+                    view: &msaa,
+                    resolve_target: Some(target),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.03,
@@ -341,14 +370,14 @@ impl Renderer {
                             b: 0.05,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -425,5 +454,68 @@ impl Renderer {
             out.extend_from_slice(&data[(y * padded) as usize..(y * padded + row) as usize]);
         }
         Ok(out)
+    }
+}
+
+/// Box-filtered mip chain (level 0 first), each level tightly packed RGBA8. Colour is
+/// averaged weighted by alpha, so transparent texels don't bleed dark fringes into
+/// cut-out edges at lower levels.
+fn mip_chain(width: u32, height: u32, rgba: &[u8]) -> Vec<Vec<u8>> {
+    let mut levels = vec![rgba.to_vec()];
+    let (mut w, mut h) = (width as usize, height as usize);
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let src = levels.last().unwrap();
+        let mut dst = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let (mut c, mut a) = ([0f32; 3], 0f32);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (sx, sy) = ((x * 2 + dx).min(w - 1), (y * 2 + dy).min(h - 1));
+                    let p = &src[(sy * w + sx) * 4..][..4];
+                    for k in 0..3 {
+                        c[k] += p[k] as f32 * p[3] as f32;
+                    }
+                    a += p[3] as f32;
+                }
+                let o = (y * nw + x) * 4;
+                for k in 0..3 {
+                    dst[o + k] = if a > 0.0 { (c[k] / a).round() as u8 } else { 0 };
+                }
+                dst[o + 3] = (a / 4.0).round() as u8;
+            }
+        }
+        levels.push(dst);
+        (w, h) = (nw, nh);
+    }
+    levels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mip_chain;
+
+    #[test]
+    fn mip_chain_halves_down_to_one_pixel() {
+        let img = [255u8, 0, 0, 255].repeat(8 * 4);
+        let mips = mip_chain(8, 4, &img);
+        let sizes: Vec<usize> = mips.iter().map(|m| m.len() / 4).collect();
+        assert_eq!(sizes, vec![32, 8, 2, 1]);
+        assert_eq!(mips.last().unwrap(), &vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn transparent_texels_do_not_darken_colour() {
+        // One opaque white texel, three fully transparent black ones.
+        let img = [
+            [255u8, 255, 255, 255],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ]
+        .concat();
+        let mips = mip_chain(2, 2, &img);
+        assert_eq!(&mips[1][..3], &[255, 255, 255]);
+        assert_eq!(mips[1][3], 64);
     }
 }

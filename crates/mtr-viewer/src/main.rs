@@ -1,11 +1,13 @@
 //! Real-time viewer for Meet the Robinsons models, levels and animations.
 //!
-//! Controls: left-drag orbit · scroll zoom · W/A/S/D/Q/E move · [ ] previous/next clip ·
-//! space pause · R reset camera · Esc quit.
+//! Controls (first person): click the window to capture the mouse, then move the mouse to
+//! look around · W/A/S/D move · E/Q up/down · Shift faster · scroll changes speed ·
+//! [ ] previous/next clip · P pause · R reset camera · Esc releases the mouse, again to quit.
 
 mod gpu;
 mod scene;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,10 +16,12 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use glam::{Mat4, Vec3};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use scene::Scene;
 
@@ -52,35 +56,62 @@ struct Cli {
     yaw: f32,
     #[arg(long, default_value_t = 15.0)]
     pitch: f32,
-    /// Camera distance as a multiple of the model's size
-    #[arg(long, default_value_t = 1.6)]
-    zoom: f32,
+    /// Camera distance as a multiple of the model's size (or metres, with --at)
+    #[arg(long)]
+    zoom: Option<f32>,
+    /// Centre the camera on the scene node with this name (levels default to Start_Position)
+    #[arg(long)]
+    at: Option<String>,
 }
 
-/// Orbit camera around a target. The data is Y-up and reads correctly in a right-handed
-/// view: with left-handed matrices, Wilbur's shirt logo comes out mirrored relative to
-/// its texture.
-#[derive(Clone, Copy)]
+/// First-person camera. The data is Y-up and reads correctly in a right-handed view: with
+/// left-handed matrices, Wilbur's shirt logo comes out mirrored relative to its texture.
+#[derive(Clone, Copy, Debug)]
 struct Camera {
-    target: Vec3,
+    pos: Vec3,
+    /// Radians; 0 looks along +Z.
     yaw: f32,
+    /// Radians; positive looks down.
     pitch: f32,
-    distance: f32,
-    radius: f32,
+    /// Movement speed in world units per second.
+    speed: f32,
+    far: f32,
 }
+
+/// Radians of turn per pixel of mouse movement.
+const MOUSE_SENSITIVITY: f32 = 0.0025;
+const PITCH_LIMIT: f32 = 1.55;
 
 impl Camera {
+    /// Starting view: in levels, a few metres behind a named node (the player spawn by
+    /// default); otherwise looking at the whole model. `--yaw/--pitch/--zoom` adjust it.
     fn frame(scene: &Scene, cli: &Cli) -> Self {
         let (lo, hi) = scene.bounds;
         let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
         let radius = ((hi - lo).length() / 2.0).max(0.01);
-        Camera {
-            target: (lo + hi) / 2.0,
+        let wanted = cli.at.as_deref().unwrap_or("Start_Position");
+        let node = scene
+            .node_positions
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
+            .map(|(_, p)| Vec3::from(*p));
+        let (target, distance, speed) = match node {
+            Some(p) => (p + Vec3::Y, cli.zoom.unwrap_or(4.0), 4.0),
+            None => (
+                (lo + hi) / 2.0,
+                radius * cli.zoom.unwrap_or(1.6),
+                radius * 0.8,
+            ),
+        };
+        let mut cam = Camera {
+            pos: Vec3::ZERO,
             yaw: cli.yaw.to_radians(),
             pitch: cli.pitch.to_radians(),
-            distance: radius * cli.zoom,
-            radius,
-        }
+            speed,
+            far: (distance + radius * 4.0).max(10.0),
+        };
+        cam.pos = target - cam.forward() * distance;
+        cam
     }
 
     fn forward(&self) -> Vec3 {
@@ -91,12 +122,54 @@ impl Camera {
         )
     }
 
+    /// Screen-right on the ground plane.
+    fn right(&self) -> Vec3 {
+        Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos())
+            .cross(Vec3::Y)
+            .normalize_or_zero()
+    }
+
+    /// Mouse moved by (dx, dy) pixels: right turns right, up looks up.
+    fn look(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * MOUSE_SENSITIVITY;
+        self.pitch = (self.pitch + dy * MOUSE_SENSITIVITY).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+    }
+
+    /// Moves for `dt` seconds along the held keys: W/S forward/back where you look,
+    /// A/D strafe, E/Q straight up/down, Shift ×4.
+    fn fly(&mut self, keys: &HashSet<KeyCode>, dt: f32) {
+        let held = |k| keys.contains(&k);
+        let mut dir = Vec3::ZERO;
+        if held(KeyCode::KeyW) {
+            dir += self.forward();
+        }
+        if held(KeyCode::KeyS) {
+            dir -= self.forward();
+        }
+        if held(KeyCode::KeyD) {
+            dir += self.right();
+        }
+        if held(KeyCode::KeyA) {
+            dir -= self.right();
+        }
+        if held(KeyCode::KeyE) {
+            dir += Vec3::Y;
+        }
+        if held(KeyCode::KeyQ) {
+            dir -= Vec3::Y;
+        }
+        let boost = if held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight) {
+            4.0
+        } else {
+            1.0
+        };
+        self.pos += dir.normalize_or_zero() * self.speed * boost * dt;
+    }
+
     fn view_proj(&self, aspect: f32) -> Mat4 {
-        let eye = self.target - self.forward() * self.distance;
-        let near = (self.distance * 0.01).max(0.001);
-        let far = self.distance + self.radius * 4.0;
-        Mat4::perspective_rh(50f32.to_radians(), aspect, near, far)
-            * Mat4::look_at_rh(eye, self.target, Vec3::Y)
+        let near = (self.speed * 0.01).clamp(0.003, 0.1);
+        Mat4::perspective_rh(60f32.to_radians(), aspect, near, self.far)
+            * Mat4::look_at_rh(self.pos, self.pos + self.forward(), Vec3::Y)
     }
 }
 
@@ -186,8 +259,9 @@ struct WindowState {
     renderer: gpu::Renderer,
     camera: Camera,
     home: Camera,
-    dragging: bool,
-    last_cursor: Option<(f64, f64)>,
+    /// Mouse captured for looking around (click to capture, Esc to release).
+    captured: bool,
+    keys: HashSet<KeyCode>,
     playing: bool,
     time: f32,
     last_frame: Instant,
@@ -209,12 +283,12 @@ impl App {
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         match self.clip {
             Some(c) => format!(
-                "{name} — {} ({}/{})  [ ] clips, space pause",
+                "{name} — {} ({}/{})  click to look, WASD move, [ ] clips, P pause",
                 self.scene.clip_names()[c],
                 c + 1,
                 self.scene.clip_names().len()
             ),
-            None => format!("{name} — drag to orbit, scroll to zoom, WASD/QE to move"),
+            None => format!("{name} — click to look around, WASD/QE move, Shift fast, Esc release"),
         }
     }
 }
@@ -253,8 +327,8 @@ impl ApplicationHandler for App {
             renderer,
             camera,
             home: camera,
-            dragging: false,
-            last_cursor: None,
+            captured: false,
+            keys: HashSet::new(),
             playing: true,
             time: self.cli.time,
             last_frame: Instant::now(),
@@ -272,55 +346,59 @@ impl ApplicationHandler for App {
                 s.surface.configure(&s.renderer.device, &s.config);
             }
             WindowEvent::MouseInput {
-                state,
+                state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => {
-                s.dragging = state == ElementState::Pressed;
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                if let (true, Some((x, y))) = (s.dragging, s.last_cursor) {
-                    s.camera.yaw += ((position.x - x) * 0.008) as f32;
-                    s.camera.pitch =
-                        (s.camera.pitch + ((position.y - y) * 0.008) as f32).clamp(-1.5, 1.5);
+            } if !s.captured => {
+                // Lock the cursor in place (fall back to confining it) and hide it.
+                let grabbed = s
+                    .window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| s.window.set_cursor_grab(CursorGrabMode::Confined));
+                if grabbed.is_ok() {
+                    s.window.set_cursor_visible(false);
+                    s.captured = true;
                 }
-                s.last_cursor = Some((position.x, position.y));
+            }
+            WindowEvent::Focused(false) => {
+                release(s);
+                s.keys.clear();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                s.camera.distance =
-                    (s.camera.distance * 0.9f32.powf(d)).max(s.camera.radius * 0.02);
+                s.camera.speed = (s.camera.speed * 1.15f32.powf(d)).clamp(0.01, 1000.0);
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let step = s.camera.distance * 0.08;
-                let fwd = s.camera.forward();
-                let right = Vec3::Y.cross(fwd).normalize_or_zero();
-                match event.physical_key {
-                    PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
-                    PhysicalKey::Code(KeyCode::KeyW) => s.camera.target += fwd * step,
-                    PhysicalKey::Code(KeyCode::KeyS) => s.camera.target -= fwd * step,
-                    PhysicalKey::Code(KeyCode::KeyD) => s.camera.target += right * step,
-                    PhysicalKey::Code(KeyCode::KeyA) => s.camera.target -= right * step,
-                    PhysicalKey::Code(KeyCode::KeyE) => s.camera.target.y += step,
-                    PhysicalKey::Code(KeyCode::KeyQ) => s.camera.target.y -= step,
-                    PhysicalKey::Code(KeyCode::KeyR) => s.camera = s.home,
-                    PhysicalKey::Code(KeyCode::Space) => s.playing = !s.playing,
-                    PhysicalKey::Code(KeyCode::BracketRight | KeyCode::BracketLeft) => {
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                if event.state == ElementState::Released {
+                    s.keys.remove(&code);
+                    return;
+                }
+                s.keys.insert(code);
+                if event.repeat {
+                    return;
+                }
+                match code {
+                    KeyCode::Escape if s.captured => release(s),
+                    KeyCode::Escape => event_loop.exit(),
+                    KeyCode::KeyR => s.camera = s.home,
+                    KeyCode::KeyP => s.playing = !s.playing,
+                    KeyCode::BracketRight | KeyCode::BracketLeft => {
                         let n = self.scene.clip_names().len();
                         if let Some(c) = self.clip.filter(|_| n > 0) {
-                            let next =
-                                if event.physical_key == PhysicalKey::Code(KeyCode::BracketRight) {
-                                    (c + 1) % n
-                                } else {
-                                    (c + n - 1) % n
-                                };
+                            let next = if code == KeyCode::BracketRight {
+                                (c + 1) % n
+                            } else {
+                                (c + n - 1) % n
+                            };
                             // The window title follows on the next redraw.
                             self.clip = Some(next);
                             s.time = 0.0;
-                            return;
                         }
                     }
                     _ => {}
@@ -328,8 +406,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
-                let dt = now.duration_since(s.last_frame).as_secs_f32();
+                // Cap the step so a stall (e.g. dragging the window) doesn't jump the camera.
+                let dt = now.duration_since(s.last_frame).as_secs_f32().min(0.1);
                 s.last_frame = now;
+                s.camera.fly(&s.keys, dt);
                 if let Some(c) = self.clip {
                     if s.playing {
                         s.time += dt * TICKS_PER_SECOND;
@@ -366,9 +446,87 @@ impl ApplicationHandler for App {
         }
     }
 
+    /// Raw mouse motion: used for looking while the cursor is captured (it does not stop at
+    /// the screen edge the way cursor positions do).
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let (Some(s), DeviceEvent::MouseMotion { delta: (dx, dy) }) =
+            (self.state.as_mut(), event)
+        {
+            if s.captured {
+                s.camera.look(dx as f32, dy as f32);
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(s) = &self.state {
             s.window.request_redraw();
         }
+    }
+}
+
+/// Gives the mouse back to the system.
+fn release(s: &mut WindowState) {
+    if s.captured {
+        let _ = s.window.set_cursor_grab(CursorGrabMode::None);
+        s.window.set_cursor_visible(true);
+        s.captured = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cam() -> Camera {
+        Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.3,
+            pitch: 0.2,
+            speed: 2.0,
+            far: 100.0,
+        }
+    }
+
+    /// Screen-right as the view matrix sees it (camera-space +X mapped back to world).
+    fn screen_right(c: &Camera) -> Vec3 {
+        let view = Mat4::look_at_rh(c.pos, c.pos + c.forward(), Vec3::Y);
+        view.inverse().transform_vector3(Vec3::X).normalize()
+    }
+
+    #[test]
+    fn right_vector_matches_the_screen() {
+        let c = cam();
+        assert!(c.right().dot(screen_right(&c)) > 0.99);
+    }
+
+    #[test]
+    fn mouse_right_looks_right_and_mouse_up_looks_up() {
+        let before = cam();
+        let mut c = before;
+        c.look(40.0, 0.0);
+        assert!(
+            c.forward().dot(screen_right(&before)) > 0.0,
+            "turned toward screen-right"
+        );
+        let mut c = before;
+        c.look(0.0, -40.0); // mouse moved up
+        assert!(c.forward().y > before.forward().y, "looked up");
+        let mut c = before;
+        c.look(0.0, -1.0e6);
+        assert!((c.pitch + PITCH_LIMIT).abs() < 1e-6, "pitch is clamped");
+    }
+
+    #[test]
+    fn w_moves_where_you_look_and_d_strafes_right() {
+        let mut c = cam();
+        let keys: HashSet<KeyCode> = [KeyCode::KeyW].into();
+        c.fly(&keys, 0.5);
+        assert!((c.pos - cam().forward() * 1.0).length() < 1e-5);
+        let mut c = cam();
+        let keys: HashSet<KeyCode> = [KeyCode::KeyD].into();
+        c.fly(&keys, 1.0);
+        assert!(c.pos.dot(screen_right(&cam())) > 1.9);
+        assert!(c.pos.y.abs() < 1e-6, "strafing stays level");
     }
 }

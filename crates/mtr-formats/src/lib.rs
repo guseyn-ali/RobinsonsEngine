@@ -8,5 +8,6 @@ pub mod dbl;
 pub mod hog;
 pub mod material;
 pub mod mesh;
+pub mod node;
 pub mod skeleton;
 pub mod texture;

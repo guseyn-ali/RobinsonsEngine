@@ -52,6 +52,19 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AnimCmd,
     },
+    /// Work with level layout (scene nodes, dbl chunk 0x60)
+    World {
+        #[command(subcommand)]
+        cmd: WorldCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorldCmd {
+    /// List a level's scene nodes with the model each one places
+    List { file: PathBuf },
+    /// Check every level's nodes against its models
+    Scan { dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -253,6 +266,7 @@ fn main() -> Result<()> {
         Cmd::Mat { cmd } => mat_cmd(cmd)?,
         Cmd::Skel { cmd } => skel_cmd(cmd)?,
         Cmd::Anim { cmd } => anim_cmd(cmd)?,
+        Cmd::World { cmd } => world_cmd(cmd)?,
     }
     Ok(())
 }
@@ -1506,6 +1520,120 @@ fn anim_cmd(cmd: AnimCmd) -> Result<()> {
                     .join(" ")
             );
             for p in problems.iter().take(15) {
+                println!("  PROBLEM {p}");
+            }
+        }
+    }
+    Ok(())
+}
+
+const NODES_CHUNK: u16 = 0x60;
+
+/// A level's nodes and models (all mesh chunks, concatenated in file order).
+fn load_world(
+    bytes: &[u8],
+) -> Result<Option<(Vec<mtr_formats::node::Node>, Vec<mtr_formats::mesh::Model>)>> {
+    let dbl = mtr_formats::dbl::Dbl::parse(bytes)?;
+    let Some(c) = dbl.chunks.iter().find(|c| c.kind == NODES_CHUNK) else {
+        return Ok(None);
+    };
+    let nodes = mtr_formats::node::parse_nodes(c.data)?;
+    let mut models = Vec::new();
+    for c in dbl.chunks.iter().filter(|c| is_mesh_chunk(c.kind)) {
+        models.extend(mtr_formats::mesh::parse_models(c.data)?);
+    }
+    Ok(Some((nodes, models)))
+}
+
+fn part0_triangles(m: &mtr_formats::mesh::Model) -> usize {
+    m.parts.first().map_or(0, |p| {
+        p.draws.iter().map(|d| d.triangles(&p.indices).len()).sum()
+    })
+}
+
+fn world_cmd(cmd: WorldCmd) -> Result<()> {
+    use mtr_formats::node::{is_placeholder, NO_MODEL};
+    match cmd {
+        WorldCmd::List { file } => {
+            let bytes = read_file(&file)?;
+            let (nodes, models) =
+                load_world(&bytes)?.context("this file has no scene nodes (chunk 0x60)")?;
+            println!("{} nodes, {} models", nodes.len(), models.len());
+            for (i, n) in nodes.iter().enumerate() {
+                let [x, y, z] = n.position();
+                let model = match models.get(n.model as usize) {
+                    Some(m) if is_placeholder(&m.name, part0_triangles(m)) => {
+                        format!("placeholder {}", m.name)
+                    }
+                    Some(m) => m.name.clone(),
+                    None if n.model == NO_MODEL => "-".into(),
+                    None => format!("BAD model {}", n.model),
+                };
+                println!(
+                    "{i:>5}  {:<32} flags {:#05x} kind {:#04x}  pos ({x:>8.2}, {y:>8.2}, {z:>8.2})  {model}",
+                    n.name, n.flags, n.kind
+                );
+            }
+        }
+        WorldCmd::Scan { dir } => {
+            let mut files = Vec::new();
+            collect_dbls(&dir, &mut files)?;
+            files.sort();
+            let (mut levels, mut nodes_total, mut drawn, mut placeholders, mut no_model) =
+                (0, 0, 0, 0, 0);
+            let mut problems = Vec::new();
+            for f in &files {
+                let rel = f.strip_prefix(&dir).unwrap_or(f).display().to_string();
+                let bytes = read_file(f)?;
+                let (nodes, models) = match load_world(&bytes) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        problems.push(format!("{rel}: {e:#}"));
+                        continue;
+                    }
+                };
+                levels += 1;
+                nodes_total += nodes.len();
+                let mut used = vec![false; models.len()];
+                for n in &nodes {
+                    match models.get(n.model as usize) {
+                        Some(m) => {
+                            used[n.model as usize] = true;
+                            if is_placeholder(&m.name, part0_triangles(m)) {
+                                placeholders += 1;
+                            } else {
+                                drawn += 1;
+                            }
+                        }
+                        None if n.model == NO_MODEL => no_model += 1,
+                        None => problems.push(format!(
+                            "{rel}: node {:?} names model {} of {}",
+                            n.name,
+                            n.model,
+                            models.len()
+                        )),
+                    }
+                    if n.transform.iter().flatten().any(|v| !v.is_finite()) {
+                        problems.push(format!(
+                            "{rel}: node {:?} has a non-finite transform",
+                            n.name
+                        ));
+                    }
+                }
+                let unused = used.iter().filter(|u| !**u).count();
+                if unused > 0 {
+                    problems.push(format!(
+                        "{rel}: {unused} of {} models are placed by no node",
+                        models.len()
+                    ));
+                }
+            }
+            println!(
+                "{levels} levels, {nodes_total} nodes: {drawn} place drawable models, {placeholders} place placeholders, {no_model} have no model; {} problems",
+                problems.len()
+            );
+            for p in problems.iter().take(20) {
                 println!("  PROBLEM {p}");
             }
         }
