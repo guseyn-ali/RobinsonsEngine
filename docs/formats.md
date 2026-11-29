@@ -72,10 +72,10 @@ Chunk = 0x40-byte header + data
 |---|---|---|---|
 | 0x0082 | 1183 | 832 | ✅ texture set (below) |
 | 0x0104 | 690 | 0.1 | texture name → index table (`backpack.01` → 1 …) |
-| 0x0023 | 190 | 96 | large; character/world geometry? |
+| 0x0023 | 190 | 96 | ✅ meshes (skinned characters and most world geometry), followed by skeleton data (not decoded) |
 | 0x0087 | 121 | 41 | large; animation? |
 | 0x0060 | 27 | 36 | world-only; collision or scene data? |
-| 0x0022 | 265 | 30 | meshes (contains Maya names like `polySurfaceShape1575`) |
+| 0x0022 | 265 | 30 | ✅ static meshes (below) |
 | 0x0280 | 26 | 10 | world-only |
 | 0x0067 / 0x0029 | 455 | <1 | materials? (`sand_file3`) |
 | 0x0101 / 0x0103 | 1 | — | `objects/boneinfo.dbl` skeleton info |
@@ -116,6 +116,44 @@ Flags: `0x40` = animated (`*_atx.tga`, pixel_offset 0, frames stored elsewhere �
 Alpha uses the PS2 range: 0x80 = opaque. Decoders double it, clamped to 255.
 Some textures are white with alpha only (e.g. blueprint line art), so they look blank in a viewer.
 No mipmaps: pixel data is exactly w × h × bpp.
+
+## ✅ Meshes — `.dbl` chunks `0x22` and `0x23`
+
+All 455 mesh chunks parse: 10,430 models, ~3.9 M part-0 triangles, every draw call's
+index and vertex ranges checked. Reader: `crates/mtr-formats/src/mesh.rs` (byte layout in
+its module docs). Checked by eye with `mtr mesh png`: pickups, world geometry and skinned
+characters (in bind pose) all render correctly.
+
+Structure:
+
+- **Chunk:** `u16 model_count`, then a table of model offsets.
+- **Model:** bounding sphere and box, a 64-byte name (Maya shape names), `part_count` parts.
+  Flags at +0x02 are `0x20` for static models and `0x160` for skinned ones.
+  - Parts are stored back to back. In the samples checked, extra parts overlap part 0, so
+    they're probably LOD levels. Some models have up to 68 parts, though, so this isn't settled.
+  - 139 `0x23` models have no parts (e.g. `MusicRmTableShape`); probably placeholders.
+- **Part:** starts with `0xDEADBEEF` (a runtime pointer slot). All offsets inside a part
+  are relative to that marker.
+  - **Vertex buffers:** a `{data_offset, count, stride, bytes}` header for each.
+  - **Format records:** each holds an FVF (0 for skinned), a vertex-declaration offset,
+    and a vertex-buffer index.
+  - **Vertex declaration:** real Direct3D 9 `D3DVERTEXELEMENT9` entries ending in
+    `D3DDECL_END`. Position isn't listed: it's always a float3 at offset 0. Skinned
+    vertices add one float after it (only 0.0 / 1.0 seen, so likely a bone slot).
+  - **Indices:** one `u16` index list.
+  - **Draw calls (40 bytes each):** list1 group, format index, bone-palette index, start
+    index, min vertex, vertex count, primitive count, primitive type. Every draw in the
+    game is type 5, `D3DPT_TRIANGLESTRIP`. A draw picks its vertex buffer *through the
+    format record*.
+  - **list1:** 32-byte records with `100.0f` in them; purpose unknown.
+  - **Bone palettes (skinned parts):** at `P+0x30`, as packed bone indices.
+
+Vertex layouts seen: position only; + colour; + colour + UV; + normal ± colour ± UV;
+a second UV set (lightmaps?); skinned = position + blend + normal + colour + UV (± UV2).
+UVs follow D3D convention (V down); the OBJ exporter flips them.
+
+Still open: what the extra parts are, the list1 records, bone palettes, and the skeleton
+data after the models in `0x23` chunks.
 
 ## ❓ Binary formats still to decode
 

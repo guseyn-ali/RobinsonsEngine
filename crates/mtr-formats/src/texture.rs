@@ -74,9 +74,17 @@ pub enum TexError {
     #[error("texture set too small ({0} bytes)")]
     TooSmall(usize),
     #[error("texture {index} ({name}): {what} out of bounds")]
-    OutOfBounds { index: usize, name: String, what: &'static str },
+    OutOfBounds {
+        index: usize,
+        name: String,
+        what: &'static str,
+    },
     #[error("texture {index} ({name}): unsupported format {format:#x}")]
-    Unsupported { index: usize, name: String, format: u32 },
+    Unsupported {
+        index: usize,
+        name: String,
+        format: u32,
+    },
     #[error("texture {index} ({name}): animated texture, frames are stored elsewhere")]
     Animated { index: usize, name: String },
 }
@@ -163,14 +171,28 @@ impl<'a> TextureSet<'a> {
                 }
             })
             .collect();
-        Ok(Self { data, source_path, textures })
+        Ok(Self {
+            data,
+            source_path,
+            textures,
+        })
     }
 
-    fn slice(&self, t: &TextureInfo, off: u32, len: usize, what: &'static str) -> Result<&'a [u8], TexError> {
+    fn slice(
+        &self,
+        t: &TextureInfo,
+        off: u32,
+        len: usize,
+        what: &'static str,
+    ) -> Result<&'a [u8], TexError> {
         let start = off as usize;
         self.data
             .get(start..start.saturating_add(len))
-            .ok_or_else(|| TexError::OutOfBounds { index: t.index, name: t.name.clone(), what })
+            .ok_or_else(|| TexError::OutOfBounds {
+                index: t.index,
+                name: t.name.clone(),
+                what,
+            })
     }
 
     /// Byte length of the pixel data for `t`, if its format is known.
@@ -183,10 +205,17 @@ impl<'a> TextureSet<'a> {
     pub fn decode_rgba(&self, t: &TextureInfo) -> Result<Vec<u8>, TexError> {
         let n = t.width as usize * t.height as usize;
         if t.is_animated() {
-            return Err(TexError::Animated { index: t.index, name: t.name.clone() });
+            return Err(TexError::Animated {
+                index: t.index,
+                name: t.name.clone(),
+            });
         }
         let Some(len) = Self::pixel_len(t) else {
-            return Err(TexError::Unsupported { index: t.index, name: t.name.clone(), format: t.raw_format });
+            return Err(TexError::Unsupported {
+                index: t.index,
+                name: t.name.clone(),
+                format: t.raw_format,
+            });
         };
         let px = self.slice(t, t.pixel_offset, len, "pixel data")?;
         let mut out = Vec::with_capacity(n * 4);
@@ -194,7 +223,9 @@ impl<'a> TextureSet<'a> {
         let palette = match t.format {
             TexFormat::Pal4 | TexFormat::Pal8 => {
                 let pal = self.slice(t, t.palette_offset, t.palette_len as usize * 4, "palette")?;
-                pal.chunks_exact(4).map(|c| [c[0], c[1], c[2], expand_alpha(c[3])]).collect::<Vec<_>>()
+                pal.chunks_exact(4)
+                    .map(|c| [c[0], c[1], c[2], expand_alpha(c[3])])
+                    .collect::<Vec<_>>()
             }
             _ => Vec::new(),
         };
@@ -236,7 +267,16 @@ impl<'a> TextureSet<'a> {
 mod tests {
     use super::*;
 
-    fn record(format: u32, px_off: u32, w: u16, h: u16, pal_off: u32, pw: u16, ph: u16, name: &str) -> Vec<u8> {
+    fn record(
+        format: u32,
+        px_off: u32,
+        w: u16,
+        h: u16,
+        pal_off: u32,
+        pw: u16,
+        ph: u16,
+        name: &str,
+    ) -> Vec<u8> {
         let mut r = vec![0u8; RECORD_SIZE];
         r[0..4].copy_from_slice(&format.to_le_bytes());
         r[0x0C..0x10].copy_from_slice(&px_off.to_le_bytes());
@@ -306,7 +346,10 @@ mod tests {
         d.extend(0x801Fu16.to_le_bytes()); // opaque red
         d.extend(0x7C00u16.to_le_bytes()); // transparent blue
         let set = TextureSet::parse(&d).unwrap();
-        assert_eq!(set.decode_rgba(&set.textures[0]).unwrap(), vec![255, 0, 0, 255, 0, 0, 255, 0]);
+        assert_eq!(
+            set.decode_rgba(&set.textures[0]).unwrap(),
+            vec![255, 0, 0, 255, 0, 0, 255, 0]
+        );
     }
 
     #[test]
@@ -317,7 +360,10 @@ mod tests {
         let set = TextureSet::parse(&d).unwrap();
         assert!(set.textures[0].is_animated());
         assert_eq!(set.textures[0].format, TexFormat::Rgba32);
-        assert!(matches!(set.decode_rgba(&set.textures[0]), Err(TexError::Animated { .. })));
+        assert!(matches!(
+            set.decode_rgba(&set.textures[0]),
+            Err(TexError::Animated { .. })
+        ));
     }
 
     #[test]
@@ -326,6 +372,9 @@ mod tests {
         d[0] = 1;
         d.extend(record(0x1C, 0x1000, 4, 4, 0, 0, 0, "x"));
         let set = TextureSet::parse(&d).unwrap();
-        assert!(matches!(set.decode_rgba(&set.textures[0]), Err(TexError::OutOfBounds { .. })));
+        assert!(matches!(
+            set.decode_rgba(&set.textures[0]),
+            Err(TexError::OutOfBounds { .. })
+        ));
     }
 }

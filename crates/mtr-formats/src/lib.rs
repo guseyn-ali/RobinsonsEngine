@@ -5,4 +5,5 @@
 
 pub mod dbl;
 pub mod hog;
+pub mod mesh;
 pub mod texture;

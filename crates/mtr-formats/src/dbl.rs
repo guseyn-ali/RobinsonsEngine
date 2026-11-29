@@ -34,7 +34,12 @@ pub enum DblError {
     #[error("bad magic {0:#x} (expected 0x30)")]
     Magic(u32),
     #[error("chunk {index} at {offset:#x} runs past end of file (data_size {size:#x}, file size {file_size:#x})")]
-    Truncated { index: usize, offset: usize, size: u32, file_size: usize },
+    Truncated {
+        index: usize,
+        offset: usize,
+        size: u32,
+        file_size: usize,
+    },
     #[error("{0} trailing bytes after the last chunk")]
     Trailing(usize),
 }
@@ -92,7 +97,12 @@ impl<'a> Dbl<'a> {
         let mut off = FILE_HEADER_SIZE;
         for index in 0..header.chunk_count as usize {
             if off + CHUNK_HEADER_SIZE > bytes.len() {
-                return Err(DblError::Truncated { index, offset: off, size: 0, file_size: bytes.len() });
+                return Err(DblError::Truncated {
+                    index,
+                    offset: off,
+                    size: 0,
+                    file_size: bytes.len(),
+                });
             }
             let h = &bytes[off..off + CHUNK_HEADER_SIZE];
             let size = u32_at(h, 4);
@@ -100,9 +110,17 @@ impl<'a> Dbl<'a> {
             let data_end = data_start
                 .checked_add(size as usize)
                 .filter(|&e| e <= bytes.len())
-                .ok_or(DblError::Truncated { index, offset: off, size, file_size: bytes.len() })?;
+                .ok_or(DblError::Truncated {
+                    index,
+                    offset: off,
+                    size,
+                    file_size: bytes.len(),
+                })?;
             let tag_bytes = &h[0x0A..];
-            let tag_len = tag_bytes.iter().position(|&c| c == 0).unwrap_or(tag_bytes.len());
+            let tag_len = tag_bytes
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(tag_bytes.len());
             chunks.push(Chunk {
                 offset: off,
                 kind: u16_at(h, 0),
@@ -127,7 +145,11 @@ impl<'a> Dbl<'a> {
 impl Chunk<'_> {
     /// Data with the trailing 0xEE padding removed. Heuristic: real data can end in 0xEE.
     pub fn trimmed(&self) -> &[u8] {
-        let end = self.data.iter().rposition(|&b| b != 0xEE).map_or(0, |p| p + 1);
+        let end = self
+            .data
+            .iter()
+            .rposition(|&b| b != 0xEE)
+            .map_or(0, |p| p + 1);
         &self.data[..end]
     }
 }
@@ -159,14 +181,20 @@ mod tests {
 
     #[test]
     fn parses_chunks() {
-        let bytes = build(&[(0x104, 1, b"whitesprite\0\xEE\xEE\xEE\xEE"), (0x82, 4, &[1, 2, 3])]);
+        let bytes = build(&[
+            (0x104, 1, b"whitesprite\0\xEE\xEE\xEE\xEE"),
+            (0x82, 4, &[1, 2, 3]),
+        ]);
         let dbl = Dbl::parse(&bytes).unwrap();
         assert_eq!(dbl.platform_str(), "DX");
         assert_eq!(dbl.chunks.len(), 2);
         assert_eq!(dbl.chunks[0].kind, 0x104);
         assert_eq!(dbl.chunks[0].tag, "1000");
         assert_eq!(dbl.chunks[0].trimmed(), b"whitesprite\0");
-        assert_eq!(dbl.chunks[1].offset, FILE_HEADER_SIZE + CHUNK_HEADER_SIZE + 16);
+        assert_eq!(
+            dbl.chunks[1].offset,
+            FILE_HEADER_SIZE + CHUNK_HEADER_SIZE + 16
+        );
         assert_eq!(dbl.chunks[1].data, &[1, 2, 3]);
     }
 
@@ -174,7 +202,10 @@ mod tests {
     fn rejects_truncated() {
         let mut bytes = build(&[(1, 1, &[0; 32])]);
         bytes.truncate(bytes.len() - 1);
-        assert!(matches!(Dbl::parse(&bytes), Err(DblError::Truncated { index: 0, .. })));
+        assert!(matches!(
+            Dbl::parse(&bytes),
+            Err(DblError::Truncated { index: 0, .. })
+        ));
     }
 
     #[test]

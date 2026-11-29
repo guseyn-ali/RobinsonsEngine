@@ -32,7 +32,12 @@ pub enum HogError {
     #[error("invalid alignment {0:#x}")]
     Alignment(u32),
     #[error("entry {index} is out of bounds (offset {offset:#x}, size {size:#x}, file size {file_size:#x})")]
-    OutOfBounds { index: usize, offset: u32, size: u32, file_size: u64 },
+    OutOfBounds {
+        index: usize,
+        offset: u32,
+        size: u32,
+        file_size: u64,
+    },
     #[error("name for entry {0} is not terminated")]
     BadName(usize),
 }
@@ -122,7 +127,12 @@ impl<R: Read + Seek> Hog<R> {
             let hash = u32_at(&table, e + 12);
 
             if offset as u64 + size as u64 > file_size {
-                return Err(HogError::OutOfBounds { index: i, offset, size, file_size });
+                return Err(HogError::OutOfBounds {
+                    index: i,
+                    offset,
+                    size,
+                    file_size,
+                });
             }
 
             let rel = name_off
@@ -135,14 +145,25 @@ impl<R: Read + Seek> Hog<R> {
                 .ok_or(HogError::BadName(i))?;
             let name = String::from_utf8_lossy(&table[rel..rel + end]).into_owned();
 
-            entries.push(HogEntry { name, offset, size, hash });
+            entries.push(HogEntry {
+                name,
+                offset,
+                size,
+                hash,
+            });
         }
 
-        Ok(Self { reader, header, entries })
+        Ok(Self {
+            reader,
+            header,
+            entries,
+        })
     }
 
     pub fn find(&self, name: &str) -> Option<&HogEntry> {
-        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
     }
 
     pub fn read(&mut self, entry: &HogEntry) -> Result<Vec<u8>, HogError> {
@@ -214,6 +235,9 @@ mod tests {
     fn rejects_bad_version() {
         let mut bytes = build(0x20, &[("A", b"x")]);
         bytes[0] = 9;
-        assert!(matches!(Hog::open(Cursor::new(bytes)), Err(HogError::Version(9))));
+        assert!(matches!(
+            Hog::open(Cursor::new(bytes)),
+            Err(HogError::Version(9))
+        ));
     }
 }
