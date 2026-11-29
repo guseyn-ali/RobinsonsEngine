@@ -1,0 +1,631 @@
+//! Skeletal animation: `.mdb` files (same container as `.dbl`, tag `DB`), chunk `0x100`
+//! (animations) and chunk `0x102` (named actions).
+//!
+//! Every pointer in chunk `0x100` is self-relative: the stored `i32` with its low two
+//! bits cleared (they are always `0b11`) is added to the pointer's own position + 4.
+//!
+//! ```text
+//! Chunk 0x100
+//!   0x00 u16 anim_count   u16 bone_count
+//!   0x04 u32 7
+//!   0x08 ptr bones                         bone_count × 56-byte AnimBone
+//!   0x0C ptr anims[anim_count]
+//!
+//! AnimBone (56 bytes)
+//!   0x00 char[16] name     matches skeleton bone names (case-insensitive, same truncation)
+//!   0x10 u32 flags         equals the skeleton bone's group byte in the samples checked
+//!   0x14 f32[3][3] rest    local rest rotation, identical to the skeleton's
+//!                          bind × inverse(parent bind)
+//!
+//! Animation
+//!   0x00 char[16] name     truncated to the last 15 characters
+//!   0x10 u16 duration      in frames; key times run to ~10 × duration
+//!   0x12 u16 track_count
+//!   0x14 u32, 0x18 u32     unknown
+//!   0x1C NUL-terminated strings: key, value, key, value, …, then an empty string
+//!        ("MotionRate", "CameraPelvisModeOffFrame", …)
+//!   then, 4-byte aligned, track_count × 12-byte Track:
+//!     u32 mask               bit 0-2 translation xyz, 3-5 scale xyz, 6-9 rotation quaternion xyzw
+//!     ptr bone               into the bone table
+//!     ptr channels           popcount(mask) × 12-byte Channel, in bit order
+//!
+//! Channel
+//!   u32 key_count
+//!   ptr keys               key_count × {u16 time, i16 value}
+//!   f32 scale              value = i16 × scale; when key_count = 0, the constant value
+//! ```
+
+use thiserror::Error;
+
+pub const BONE_SIZE: usize = 56;
+
+#[derive(Debug, Error)]
+pub enum AnimError {
+    #[error("read past end of chunk at {0:#x}")]
+    Eof(usize),
+    #[error("pointer at {at:#x} has low bits {bits:#b} (expected 0b11)")]
+    PointerBits { at: usize, bits: u32 },
+    #[error("animation {anim} track {track}: bone pointer {target:#x} is not a bone record")]
+    BonePointer {
+        anim: usize,
+        track: usize,
+        target: usize,
+    },
+    #[error("animation {anim} track {track}: mask {mask:#x} uses unknown bits")]
+    Mask {
+        anim: usize,
+        track: usize,
+        mask: u32,
+    },
+    #[error("animation {anim}: key times are not increasing")]
+    KeyOrder { anim: usize },
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn bytes(&self, o: usize, n: usize) -> Result<&[u8], AnimError> {
+        self.0
+            .get(o..o.checked_add(n).ok_or(AnimError::Eof(o))?)
+            .ok_or(AnimError::Eof(o))
+    }
+    fn u16(&self, o: usize) -> Result<u16, AnimError> {
+        Ok(u16::from_le_bytes(self.bytes(o, 2)?.try_into().unwrap()))
+    }
+    fn i16(&self, o: usize) -> Result<i16, AnimError> {
+        Ok(i16::from_le_bytes(self.bytes(o, 2)?.try_into().unwrap()))
+    }
+    fn u32(&self, o: usize) -> Result<u32, AnimError> {
+        Ok(u32::from_le_bytes(self.bytes(o, 4)?.try_into().unwrap()))
+    }
+    fn f32(&self, o: usize) -> Result<f32, AnimError> {
+        Ok(f32::from_bits(self.u32(o)?))
+    }
+    /// Resolves the self-relative pointer stored at `at`.
+    fn ptr(&self, at: usize) -> Result<usize, AnimError> {
+        let v = self.u32(at)?;
+        if v & 3 != 3 {
+            return Err(AnimError::PointerBits { at, bits: v & 3 });
+        }
+        let target = (at as i64 + 4 + (v & !3) as i32 as i64) as usize;
+        if target > self.0.len() {
+            return Err(AnimError::Eof(target));
+        }
+        Ok(target)
+    }
+    fn name16(&self, o: usize) -> Result<String, AnimError> {
+        let b = self.bytes(o, 16)?;
+        let n = b.iter().position(|&c| c == 0).unwrap_or(16);
+        Ok(String::from_utf8_lossy(&b[..n]).into_owned())
+    }
+    fn cstr(&self, o: usize) -> Result<(String, usize), AnimError> {
+        let rest = self.0.get(o..).ok_or(AnimError::Eof(o))?;
+        let n = rest.iter().position(|&c| c == 0).ok_or(AnimError::Eof(o))?;
+        Ok((String::from_utf8_lossy(&rest[..n]).into_owned(), o + n + 1))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimBone {
+    pub name: String,
+    pub flags: u32,
+    pub rest: [[f32; 3]; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Channel {
+    /// The mask bit is clear: use the default (0 translation, 1 scale, identity rotation).
+    #[default]
+    Absent,
+    Constant(f32),
+    /// (time, value) pairs, times strictly increasing from 0.
+    Keys(Vec<(u16, f32)>),
+}
+
+impl Channel {
+    /// Linearly interpolated value at `time` (held after the last key).
+    pub fn sample(&self, time: f32, default: f32) -> f32 {
+        match self {
+            Channel::Absent => default,
+            Channel::Constant(v) => *v,
+            Channel::Keys(keys) => {
+                let i = keys.partition_point(|&(t, _)| (t as f32) <= time);
+                match (i.checked_sub(1).map(|j| keys[j]), keys.get(i)) {
+                    (Some((t0, v0)), Some(&(t1, v1))) => {
+                        let f = (time - t0 as f32) / (t1 as f32 - t0 as f32);
+                        v0 + (v1 - v0) * f
+                    }
+                    (Some((_, v)), None) => v,
+                    (None, Some(&(_, v))) => v,
+                    (None, None) => default,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track {
+    /// Index into [`AnimSet::bones`].
+    pub bone: usize,
+    pub mask: u32,
+    /// Translation xyz, scale xyz, rotation xyzw: indexed by mask bit.
+    pub channels: [Channel; 10],
+}
+
+/// A sampled local transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    /// `None` when the track leaves translation alone (keep the bind translation).
+    pub translation: Option<[f32; 3]>,
+    pub scale: [f32; 3],
+    /// `None` when the track leaves rotation alone.
+    pub rotation: Option<[f32; 4]>,
+}
+
+impl Track {
+    pub fn sample(&self, time: f32) -> Pose {
+        let c = |i: usize, d: f32| self.channels[i].sample(time, d);
+        let has = |bits: u32| self.mask & bits != 0;
+        let rotation = has(0x3C0).then(|| {
+            let q = [c(6, 0.0), c(7, 0.0), c(8, 0.0), c(9, 1.0)];
+            let n = (q.iter().map(|v| v * v).sum::<f32>()).sqrt();
+            if n > 0.0 {
+                q.map(|v| v / n)
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        Pose {
+            translation: has(0x7).then(|| [c(0, 0.0), c(1, 0.0), c(2, 0.0)]),
+            scale: [c(3, 1.0), c(4, 1.0), c(5, 1.0)],
+            rotation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Animation {
+    pub name: String,
+    pub duration: u16,
+    pub unknown_14: u32,
+    pub unknown_18: u32,
+    pub properties: Vec<(String, String)>,
+    pub tracks: Vec<Track>,
+}
+
+impl Animation {
+    /// The last key time across all tracks (key time units).
+    pub fn end_time(&self) -> u16 {
+        self.tracks
+            .iter()
+            .flat_map(|t| t.channels.iter())
+            .filter_map(|c| match c {
+                Channel::Keys(k) => k.last().map(|&(t, _)| t),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimSet {
+    pub bones: Vec<AnimBone>,
+    pub anims: Vec<Animation>,
+}
+
+/// Parses an `.mdb` chunk `0x100`.
+pub fn parse_animations(data: &[u8]) -> Result<AnimSet, AnimError> {
+    let r = Reader(data);
+    let anim_count = r.u16(0)? as usize;
+    let bone_count = r.u16(2)? as usize;
+    let bones_at = r.ptr(8)?;
+    let bones = (0..bone_count)
+        .map(|b| {
+            let o = bones_at + b * BONE_SIZE;
+            let mut rest = [[0.0; 3]; 3];
+            for (i, row) in rest.iter_mut().enumerate() {
+                for (j, v) in row.iter_mut().enumerate() {
+                    *v = r.f32(o + 20 + (i * 3 + j) * 4)?;
+                }
+            }
+            Ok(AnimBone {
+                name: r.name16(o)?,
+                flags: r.u32(o + 16)?,
+                rest,
+            })
+        })
+        .collect::<Result<Vec<_>, AnimError>>()?;
+
+    let mut anims = Vec::with_capacity(anim_count);
+    for a in 0..anim_count {
+        let at = r.ptr(12 + 4 * a)?;
+        let track_count = r.u16(at + 0x12)? as usize;
+        let mut properties = Vec::new();
+        let mut o = at + 0x1C;
+        loop {
+            let (key, next) = r.cstr(o)?;
+            o = next;
+            if key.is_empty() {
+                break;
+            }
+            let (value, next) = r.cstr(o)?;
+            o = next;
+            properties.push((key, value));
+        }
+        let tracks_at = (o + 3) & !3;
+        let mut tracks = Vec::with_capacity(track_count);
+        for t in 0..track_count {
+            let tr = tracks_at + t * 12;
+            let mask = r.u32(tr)?;
+            if mask & !0x3FF != 0 {
+                return Err(AnimError::Mask {
+                    anim: a,
+                    track: t,
+                    mask,
+                });
+            }
+            let bone_at = r.ptr(tr + 4)?;
+            let rel = bone_at.wrapping_sub(bones_at);
+            if rel % BONE_SIZE != 0 || rel / BONE_SIZE >= bone_count {
+                return Err(AnimError::BonePointer {
+                    anim: a,
+                    track: t,
+                    target: bone_at,
+                });
+            }
+            let chans_at = r.ptr(tr + 8)?;
+            let mut channels: [Channel; 10] = Default::default();
+            let mut slot = 0;
+            for (bit, ch) in channels.iter_mut().enumerate() {
+                if mask >> bit & 1 == 0 {
+                    continue;
+                }
+                let cd = chans_at + slot * 12;
+                slot += 1;
+                let count = r.u32(cd)? as usize;
+                let scale = r.f32(cd + 8)?;
+                *ch = if count == 0 {
+                    Channel::Constant(scale)
+                } else {
+                    let keys_at = r.ptr(cd + 4)?;
+                    let keys = (0..count)
+                        .map(|k| {
+                            Ok((
+                                r.u16(keys_at + 4 * k)?,
+                                r.i16(keys_at + 4 * k + 2)? as f32 * scale,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, AnimError>>()?;
+                    if keys.windows(2).any(|w| w[1].0 <= w[0].0) {
+                        return Err(AnimError::KeyOrder { anim: a });
+                    }
+                    Channel::Keys(keys)
+                };
+            }
+            tracks.push(Track {
+                bone: rel / BONE_SIZE,
+                mask,
+                channels,
+            });
+        }
+        anims.push(Animation {
+            name: r.name16(at)?,
+            duration: r.u16(at + 0x10)?,
+            unknown_14: r.u32(at + 0x14)?,
+            unknown_18: r.u32(at + 0x18)?,
+            properties,
+            tracks,
+        });
+    }
+    Ok(AnimSet { bones, anims })
+}
+
+/// Parses an `.mdb` chunk `0x102`: `u32 count, u32 id[count]`, then `count` NUL-terminated
+/// action names ("STANCE", "FLY_LOOP", …). How ids map to animations is not known yet.
+pub fn parse_action_names(data: &[u8]) -> Result<Vec<(u32, String)>, AnimError> {
+    let r = Reader(data);
+    let count = r.u32(0)? as usize;
+    let mut o = 4 + count * 4;
+    (0..count)
+        .map(|i| {
+            let (name, next) = r.cstr(o)?;
+            o = next;
+            Ok((r.u32(4 + i * 4)?, name))
+        })
+        .collect()
+}
+
+/// Rotation matrix for quaternion `[x, y, z, w]`, row-vector convention
+/// (`D3DXMatrixRotationQuaternion`). Pass `conjugate` to get the transpose.
+pub fn quat_to_mat3(q: [f32; 4], conjugate: bool) -> [[f32; 3]; 3] {
+    let [x, y, z, w] = q;
+    let w = if conjugate { -w } else { w };
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + z * w),
+            2.0 * (x * z - y * w),
+        ],
+        [
+            2.0 * (x * y - z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + x * w),
+        ],
+        [
+            2.0 * (x * z + y * w),
+            2.0 * (y * z - x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+pub type Mat4 = [[f32; 4]; 4];
+
+fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut o = [[0.0; 4]; 4];
+    for (i, row) in o.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    o
+}
+
+/// A skeleton posed by an animation.
+#[derive(Debug, Clone)]
+pub struct Posed {
+    /// Bone -> model space, one per skeleton bone (row-vector convention).
+    pub world: Vec<Mat4>,
+    /// Skeleton bones that had a track in the animation.
+    pub matched: usize,
+}
+
+impl Posed {
+    pub fn positions(&self) -> Vec<[f32; 3]> {
+        self.world
+            .iter()
+            .map(|w| [w[3][0], w[3][1], w[3][2]])
+            .collect()
+    }
+}
+
+/// Poses `skeleton` with `anim` at key time `time`.
+///
+/// Tracks are matched to skeleton bones by name (case-insensitive). Keys are offsets from
+/// the rest pose: a bone's local transform is `scale × R(anim quaternion) × R(rest)`
+/// with translation `rest + anim translation`, where "rest" is the bind-local transform
+/// `bind × inverse(parent bind)`. Confirmed visually on Wilbur's stance and walk: the
+/// transposed quaternion and the reversed multiplication order both give broken poses.
+/// Bones without a track keep their bind-local transform.
+pub fn pose(
+    skeleton: &[crate::skeleton::Bone],
+    set: &AnimSet,
+    anim: &Animation,
+    time: f32,
+) -> Posed {
+    use std::collections::HashMap;
+    let tracks: HashMap<String, &Track> = anim
+        .tracks
+        .iter()
+        .map(|t| (set.bones[t.bone].name.to_lowercase(), t))
+        .collect();
+    let n = skeleton.len();
+    let parent_of = |i: usize| -> Option<usize> {
+        let p = skeleton[i].parent as usize;
+        (i != 0 && p != i && p < n).then_some(p)
+    };
+    let mut matched = 0;
+    let locals: Vec<Mat4> = (0..n)
+        .map(|i| {
+            let rest = match parent_of(i) {
+                Some(p) => mat4_mul(&skeleton[i].bind, &skeleton[p].inverse_bind),
+                None => skeleton[i].bind,
+            };
+            let Some(track) = tracks.get(&skeleton[i].name.to_lowercase()) else {
+                return rest;
+            };
+            matched += 1;
+            let p = track.sample(time);
+            let rest_rot = [0, 1, 2].map(|r| [rest[r][0], rest[r][1], rest[r][2]]);
+            let rot = match p.rotation {
+                Some(q) => {
+                    let a = quat_to_mat3(q, false);
+                    [0, 1, 2].map(|i| {
+                        [0, 1, 2].map(|j| (0..3).map(|k| a[i][k] * rest_rot[k][j]).sum::<f32>())
+                    })
+                }
+                None => rest_rot,
+            };
+            let d = p.translation.unwrap_or([0.0; 3]);
+            let mut m = [[0.0; 4]; 4];
+            for r in 0..3 {
+                for c in 0..3 {
+                    m[r][c] = rot[r][c] * p.scale[r];
+                }
+            }
+            m[3] = [rest[3][0] + d[0], rest[3][1] + d[1], rest[3][2] + d[2], 1.0];
+            m
+        })
+        .collect();
+
+    // world = local × parent world. Parents may come after children, so walk each chain
+    // up to an already-solved bone (or the root); the length cap stops malformed cycles.
+    let mut world: Vec<Option<Mat4>> = vec![None; n];
+    for start in 0..n {
+        let mut chain = vec![start];
+        while let Some(p) = parent_of(*chain.last().unwrap()) {
+            chain.push(p);
+            if world[p].is_some() || chain.len() > n {
+                break;
+            }
+        }
+        let mut above: Option<Mat4> = None;
+        for &i in chain.iter().rev() {
+            let w = match (world[i], above) {
+                (Some(w), _) => w,
+                (None, Some(pw)) => mat4_mul(&locals[i], &pw),
+                (None, None) => locals[i],
+            };
+            world[i] = Some(w);
+            above = Some(w);
+        }
+    }
+    Posed {
+        world: world.into_iter().map(|w| w.unwrap()).collect(),
+        matched,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_keys_reproduce_the_bind_pose() {
+        use crate::skeleton::Bone;
+        let bone = |name: &str, world_t: [f32; 3]| {
+            let mut bind = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            bind[3][..3].copy_from_slice(&world_t);
+            let mut inverse_bind = bind;
+            inverse_bind[3][..3].copy_from_slice(&world_t.map(|v| -v));
+            Bone {
+                name: name.into(),
+                bind,
+                inverse_bind,
+                first_child: 0,
+                parent: 0,
+                group: 0,
+                percent: 0,
+                sphere: [0.0; 4],
+                unknown_84: 0,
+                unknown_8a: 0,
+                unknown_c0: 0,
+            }
+        };
+        let skel = vec![bone("main", [0.0; 3]), bone("head", [0.0, 1.5, 0.0])];
+        let set = parse_animations(&build()).unwrap();
+        // At t=0 the "spin" track's quaternion is identity, so the bind pose comes back.
+        let posed = pose(&skel, &set, &set.anims[0], 0.0);
+        assert_eq!(posed.matched, 1);
+        assert_eq!(posed.positions(), vec![[0.0; 3], [0.0, 1.5, 0.0]]);
+        // At t=40 the head turns about Z: the joint stays put, its frame rotates.
+        let posed = pose(&skel, &set, &set.anims[0], 40.0);
+        assert_eq!(posed.positions()[1], [0.0, 1.5, 0.0]);
+        assert!(posed.world[1][0][1].abs() > 0.5);
+    }
+
+    /// Writes a self-relative pointer at `at` targeting `target`.
+    fn put_ptr(d: &mut [u8], at: usize, target: usize) {
+        let v = (target as i64 - at as i64 - 4) as i32 as u32 | 3;
+        d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// One bone, one animation, one track rotating about Z with two keys.
+    fn build() -> Vec<u8> {
+        let mut d = vec![0u8; 0x200];
+        d[0..2].copy_from_slice(&1u16.to_le_bytes());
+        d[2..4].copy_from_slice(&1u16.to_le_bytes());
+        d[4] = 7;
+        let bones = 0x10;
+        put_ptr(&mut d, 8, bones);
+        d[bones..bones + 4].copy_from_slice(b"head");
+        for i in 0..3 {
+            let o = bones + 20 + (i * 3 + i) * 4;
+            d[o..o + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        let anim = bones + BONE_SIZE;
+        put_ptr(&mut d, 12, anim);
+        d[anim..anim + 4].copy_from_slice(b"spin");
+        d[anim + 0x10..anim + 0x12].copy_from_slice(&4u16.to_le_bytes());
+        d[anim + 0x12..anim + 0x14].copy_from_slice(&1u16.to_le_bytes());
+        let props = b"MotionRate\x001\x00\x00";
+        d[anim + 0x1C..anim + 0x1C + props.len()].copy_from_slice(props);
+        let track = (anim + 0x1C + props.len() + 3) & !3;
+        d[track..track + 4].copy_from_slice(&0x300u32.to_le_bytes()); // z, w
+        put_ptr(&mut d, track + 4, bones);
+        let chans = track + 12;
+        put_ptr(&mut d, track + 8, chans);
+        let keys = chans + 24;
+        // z: two keys
+        d[chans..chans + 4].copy_from_slice(&2u32.to_le_bytes());
+        put_ptr(&mut d, chans + 4, keys);
+        d[chans + 8..chans + 12].copy_from_slice(&(1.0f32 / 32768.0).to_le_bytes());
+        // w: constant 1.0
+        d[chans + 20..chans + 24].copy_from_slice(&1.0f32.to_le_bytes());
+        let k = [(0u16, 0i16), (40u16, 16384i16)];
+        for (i, (t, v)) in k.iter().enumerate() {
+            d[keys + 4 * i..keys + 4 * i + 2].copy_from_slice(&t.to_le_bytes());
+            d[keys + 4 * i + 2..keys + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn parses_tracks_channels_and_properties() {
+        let set = parse_animations(&build()).unwrap();
+        assert_eq!(set.bones[0].name, "head");
+        assert_eq!(set.bones[0].rest[1][1], 1.0);
+        let a = &set.anims[0];
+        assert_eq!((a.name.as_str(), a.duration), ("spin", 4));
+        assert_eq!(a.properties, vec![("MotionRate".into(), "1".into())]);
+        let t = &a.tracks[0];
+        assert_eq!(t.bone, 0);
+        assert_eq!(t.channels[9], Channel::Constant(1.0));
+        assert_eq!(t.channels[8], Channel::Keys(vec![(0, 0.0), (40, 0.5)]));
+        assert_eq!(a.end_time(), 40);
+    }
+
+    #[test]
+    fn samples_with_interpolation_and_defaults() {
+        let set = parse_animations(&build()).unwrap();
+        let p = set.anims[0].tracks[0].sample(20.0);
+        assert!(p.translation.is_none());
+        assert_eq!(p.scale, [1.0; 3]);
+        let q = p.rotation.unwrap();
+        // z = 0.25, w = 1 before normalising.
+        let n = (0.25f32 * 0.25 + 1.0).sqrt();
+        assert!((q[2] - 0.25 / n).abs() < 1e-6 && (q[3] - 1.0 / n).abs() < 1e-6);
+        // Held after the last key.
+        assert_eq!(set.anims[0].tracks[0].channels[8].sample(100.0, 0.0), 0.5);
+    }
+
+    #[test]
+    fn rejects_pointer_without_tag_bits() {
+        let mut d = build();
+        d[8] &= !3;
+        assert!(matches!(
+            parse_animations(&d),
+            Err(AnimError::PointerBits { at: 8, .. })
+        ));
+    }
+
+    #[test]
+    fn identity_quaternion_is_identity_matrix() {
+        let m = quat_to_mat3([0.0, 0.0, 0.0, 1.0], false);
+        assert_eq!(m, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    }
+
+    #[test]
+    fn parses_action_names() {
+        let mut d = Vec::new();
+        for v in [3u32, 11, 16, 17] {
+            d.extend(v.to_le_bytes());
+        }
+        d.extend(b"FLY_LOOP\0DIE1\0DIE2\0");
+        assert_eq!(
+            parse_action_names(&d).unwrap(),
+            vec![
+                (11, "FLY_LOOP".into()),
+                (16, "DIE1".into()),
+                (17, "DIE2".into())
+            ]
+        );
+    }
+}

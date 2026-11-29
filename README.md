@@ -29,4 +29,7 @@ cargo run --release -p mtr-tool -- mat scan "/path/to/Meet the Robinson"
 cargo run --release -p mtr-tool -- mesh png "/path/to/Meet the Robinson/data_dx/avatars/wilbur_low.DBL" --view front --frame 2 --bones -o extracted/wilbur.png
 cargo run --release -p mtr-tool -- skel list "/path/to/Meet the Robinson/data_dx/avatars/wilbur_low.DBL"
 cargo run --release -p mtr-tool -- skel scan "/path/to/Meet the Robinson"
+cargo run --release -p mtr-tool -- anim list "/path/to/Meet the Robinson/data/avatars/wilbur.mdb"
+cargo run --release -p mtr-tool -- anim scan "/path/to/Meet the Robinson"
+cargo run --release -p mtr-tool -- mesh png "/path/to/Meet the Robinson/data_dx/avatars/wilbur_low.DBL" --anim "/path/to/Meet the Robinson/data/avatars/wilbur.mdb" --clip motion_run --time 45 --view side -o extracted/run.png
 ```

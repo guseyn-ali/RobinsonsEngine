@@ -101,7 +101,8 @@ pub fn render(tris: &[Tri], images: &[Image], lines: &[[V3; 2]], size: u32, view
         .filter(|(p, _)| p.iter().flatten().all(|c| c.is_finite()))
         .collect();
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    for p in rt.iter().flat_map(|(p, _)| p) {
+    let line_pts: Vec<V3> = lines.iter().flatten().map(|&p| rotate(p)).collect();
+    for p in rt.iter().flat_map(|(p, _)| p).chain(line_pts.iter()) {
         for k in 0..2 {
             lo[k] = lo[k].min(p[k]);
             hi[k] = hi[k].max(p[k]);
@@ -186,9 +187,9 @@ pub fn render(tris: &[Tri], images: &[Image], lines: &[[V3; 2]], size: u32, view
             let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
             // Bone links in red, with a brighter dot at each joint.
             let (color, r) = if k == 0 || k == steps {
-                ([255, 230, 60], 1)
+                ([255, 230, 60], 2)
             } else {
-                ([255, 40, 40], 0)
+                ([255, 40, 40], 1)
             };
             for dy in -r..=r {
                 for dx in -r..=r {

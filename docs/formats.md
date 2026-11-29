@@ -217,8 +217,47 @@ Bone (0xF0 bytes)
 - Rigs include helper bones: `unscale <bone>` and `ol <bone>-NN`, probably for scale
   compensation and partial-follow twist.
 
-Still open: animation data (not found yet), how draws' bone palettes (part offset `0x30`) select
-bones, and the unknown fields above.
+Still open: how draws' bone palettes (part offset `0x30`) select bones, which is needed to deform
+the mesh, and the unknown fields above.
+
+## ✅ Animations — `.mdb` files, chunks `0x100` and `0x102`
+
+`.mdb` files (201: characters, avatars, objects) use the same container as `.dbl` with tag `DB`.
+Each has two chunks: `0x100` (animations) and `0x102` (action names). Reader:
+`crates/mtr-formats/src/anim.rs` (byte layout in its module docs). `mtr anim scan` parses
+all 1,434 animations (54,360 tracks, 1.49 M keys) with 0 problems.
+
+**Pointers** in `0x100` are self-relative: the stored `i32` with its low two bits cleared (they
+are always `11`) is added to the pointer's position + 4.
+
+**Structure:**
+
+- **Header:** animation count, bone count, a pointer to the bone table, one pointer per animation.
+- **Bone table:** 56-byte entries: name, a flags word (equal to the skeleton bone's group in every
+  case checked on Wilbur), and the local rest rotation as a 3×3 matrix. The rest rotation is
+  identical to the skeleton's `bind × inverse(parent bind)`. Bones are matched to skeleton bones
+  by name; a table can list bones from several rigs.
+- **Animation:**
+  - A 16-byte name (truncated to the last 15 characters), duration in frames, track count.
+  - Key/value property strings: `MotionRate=2.5`, `CameraPelvisModeOffFrame=0`, …
+  - Tracks, each with a channel mask, a pointer to its bone, and a pointer to its channels.
+    Mask bits 0–2 are translation `xyz`, 3–5 scale `xyz`, 6–9 the rotation quaternion `xyzw`.
+- **Channel:** key count, key pointer, and an `f32` scale. Keys are `{u16 time, i16 value}` with
+  `value = i16 × scale` (about 2⁻¹⁵ for rotations). With no keys, the scale word *is* the
+  constant value. Key times always start at 0 and increase, running to about 10 × the duration.
+
+**Applying keys:** they are offsets from the rest pose. A bone's local rotation is
+`R(key quaternion) × R(rest)`, in the D3D row-vector convention; its translation is
+`rest translation + key translation`. `mtr_formats::anim::pose` implements this. It was confirmed by eye:
+Wilbur's stance stands naturally and his walk and run cycles stride correctly. The transposed
+quaternion, and the reversed multiplication order, both produce broken poses.
+
+**`0x102` action names:** `u32 count, u32 id[count]`, then the names. There is exactly one per
+animation in the same order, so they give the full gameplay names that the truncated animation
+names lose: `WALK`, `RUN`, `LEDGEGRAB`, `CHARGEBALL_THROWC`, `FACE_BLINK_GROUP`…
+
+Still open: what the action ids and the two header words after the track count mean, and the
+exact time unit (keys run to ~10 × duration, slightly over in a few clips).
 
 ## ✅ Animated textures — `.dbl` chunk `0x87`
 

@@ -47,6 +47,19 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SkelCmd,
     },
+    /// Work with animations (.mdb files, chunks 0x100 and 0x102)
+    Anim {
+        #[command(subcommand)]
+        cmd: AnimCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnimCmd {
+    /// List the animations and action names in an .mdb
+    List { file: PathBuf },
+    /// Parse every .mdb under a directory and report problems
+    Scan { dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -106,6 +119,15 @@ enum MeshCmd {
         /// Draw the skeleton (bind pose) on top
         #[arg(long)]
         bones: bool,
+        /// Pose the skeleton with an animation from this .mdb (draws bones only)
+        #[arg(long)]
+        anim: Option<PathBuf>,
+        /// Animation name (case-insensitive substring) for --anim
+        #[arg(long, default_value = "")]
+        clip: String,
+        /// Key time to sample for --anim
+        #[arg(long, default_value_t = 0.0)]
+        time: f32,
     },
     /// Parse every mesh chunk under a directory and report problems
     Scan { dir: PathBuf },
@@ -224,6 +246,7 @@ fn main() -> Result<()> {
         Cmd::Mesh { cmd } => mesh_cmd(cmd)?,
         Cmd::Mat { cmd } => mat_cmd(cmd)?,
         Cmd::Skel { cmd } => skel_cmd(cmd)?,
+        Cmd::Anim { cmd } => anim_cmd(cmd)?,
     }
     Ok(())
 }
@@ -350,6 +373,9 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
             flat,
             frame,
             bones,
+            anim,
+            clip,
+            time,
         } => {
             let bytes = read_file(&file)?;
             let scene = load_scene(&bytes)?;
@@ -405,12 +431,34 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
                     }
                 }
             }
-            if tris.is_empty() {
-                bail!("no triangles matched");
-            }
             let view = render::View::parse(&view)?;
             let mut lines = Vec::new();
-            if bones {
+            if let Some(mdb) = &anim {
+                let skel = scene
+                    .skeletons
+                    .first()
+                    .context("this file has no skeleton to pose")?;
+                let mdb_bytes = read_file(mdb)?;
+                let set = load_anim_set(&mdb_bytes)?;
+                let a = set
+                    .anims
+                    .iter()
+                    .find(|a| a.name.to_lowercase().contains(&clip.to_lowercase()))
+                    .with_context(|| format!("no animation matching {clip:?}"))?;
+                let posed = mtr_formats::anim::pose(skel, &set, a, time);
+                let (positions, matched) = (posed.positions(), posed.matched);
+                println!(
+                    "posing {:?} at t={time} ({matched} of {} bones animated)",
+                    a.name,
+                    skel.len()
+                );
+                for (i, b) in skel.iter().enumerate().skip(1) {
+                    if b.parent as usize != i {
+                        lines.push([positions[b.parent as usize], positions[i]]);
+                    }
+                }
+                tris.clear();
+            } else if bones {
                 for skel in &scene.skeletons {
                     for (i, b) in skel.iter().enumerate().skip(1) {
                         if b.parent as usize != i {
@@ -418,6 +466,9 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
                         }
                     }
                 }
+            }
+            if tris.is_empty() && lines.is_empty() {
+                bail!("no triangles matched");
             }
             let rgba = render::render(&tris, &images, &lines, size, view);
             write_png(&out, size, size, &rgba)?;
@@ -785,13 +836,17 @@ fn first_string(data: &[u8]) -> Option<String> {
 }
 
 fn collect_dbls(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    collect_ext(dir, "dbl", out)
+}
+
+fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
-            collect_dbls(&path, out)?;
+            collect_ext(&path, ext, out)?;
         } else if path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("dbl"))
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
         {
             out.push(path);
         }
@@ -1240,6 +1295,116 @@ fn skel_cmd(cmd: SkelCmd) -> Result<()> {
             );
             println!("bone counts (bucketed by 50): {sizes:?}");
             println!("largest |bind × inverse_bind − I|: {max_err:.4} ({worst})");
+            for p in problems.iter().take(15) {
+                println!("  PROBLEM {p}");
+            }
+        }
+    }
+    Ok(())
+}
+
+const ANIM_CHUNK: u16 = 0x100;
+const ACTION_NAMES_CHUNK: u16 = 0x102;
+
+fn load_anim_set(bytes: &[u8]) -> Result<mtr_formats::anim::AnimSet> {
+    let dbl = mtr_formats::dbl::Dbl::parse(bytes)?;
+    let c = dbl
+        .chunks
+        .iter()
+        .find(|c| c.kind == ANIM_CHUNK)
+        .context("no 0x100 animation chunk")?;
+    Ok(mtr_formats::anim::parse_animations(c.data)?)
+}
+
+fn anim_cmd(cmd: AnimCmd) -> Result<()> {
+    use mtr_formats::anim::{parse_action_names, Channel};
+    use std::collections::BTreeMap;
+    let key_count = |a: &mtr_formats::anim::Animation| -> usize {
+        a.tracks
+            .iter()
+            .flat_map(|t| t.channels.iter())
+            .map(|c| if let Channel::Keys(k) = c { k.len() } else { 0 })
+            .sum()
+    };
+    match cmd {
+        AnimCmd::List { file } => {
+            let bytes = read_file(&file)?;
+            let dbl = mtr_formats::dbl::Dbl::parse(&bytes)?;
+            let set = load_anim_set(&bytes)?;
+            println!("{} bones, {} animations", set.bones.len(), set.anims.len());
+            for (i, a) in set.anims.iter().enumerate() {
+                let props: Vec<String> = a
+                    .properties
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                println!(
+                    "  {i:>3}  {:<16} frames {:>4}  end {:>5}  tracks {:>3}  keys {:>6}  {}",
+                    a.name,
+                    a.duration,
+                    a.end_time(),
+                    a.tracks.len(),
+                    key_count(a),
+                    props.join(" ")
+                );
+            }
+            if let Some(c) = dbl.chunks.iter().find(|c| c.kind == ACTION_NAMES_CHUNK) {
+                let names = parse_action_names(c.data)?;
+                println!(
+                    "actions: {}",
+                    names
+                        .iter()
+                        .map(|(id, n)| format!("{n}={id}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+        }
+        AnimCmd::Scan { dir } => {
+            let mut files = Vec::new();
+            collect_ext(&dir, "mdb", &mut files)?;
+            files.sort();
+            let (mut anims, mut tracks, mut keys, mut actions) = (0usize, 0usize, 0usize, 0usize);
+            let mut masks: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut problems = Vec::new();
+            for f in &files {
+                let rel = f.strip_prefix(&dir).unwrap_or(f).display().to_string();
+                let bytes = read_file(f)?;
+                let result = (|| -> Result<()> {
+                    let set = load_anim_set(&bytes)?;
+                    anims += set.anims.len();
+                    for a in &set.anims {
+                        tracks += a.tracks.len();
+                        keys += key_count(a);
+                        for t in &a.tracks {
+                            *masks.entry(t.mask).or_default() += 1;
+                        }
+                    }
+                    let dbl = mtr_formats::dbl::Dbl::parse(&bytes)?;
+                    if let Some(c) = dbl.chunks.iter().find(|c| c.kind == ACTION_NAMES_CHUNK) {
+                        actions += parse_action_names(c.data)?.len();
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    problems.push(format!("{rel}: {e:#}"));
+                }
+            }
+            println!(
+                "{} .mdb files, {anims} animations, {tracks} tracks, {keys} keys, {actions} action names, {} problems",
+                files.len(),
+                problems.len()
+            );
+            let mut top: Vec<_> = masks.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            println!(
+                "most common track masks: {}",
+                top.iter()
+                    .take(8)
+                    .map(|(m, n)| format!("{m:#05x}:{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
             for p in problems.iter().take(15) {
                 println!("  PROBLEM {p}");
             }

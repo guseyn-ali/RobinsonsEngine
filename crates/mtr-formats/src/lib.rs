@@ -3,6 +3,7 @@
 //! Every format here is documented from observation of the shipped files;
 //! see `docs/formats.md` for the byte layouts.
 
+pub mod anim;
 pub mod dbl;
 pub mod hog;
 pub mod material;
