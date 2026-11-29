@@ -363,7 +363,8 @@ pub fn quat_to_mat3(q: [f32; 4], conjugate: bool) -> [[f32; 3]; 3] {
 
 pub type Mat4 = [[f32; 4]; 4];
 
-fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+/// `a × b` for row-vector 4×4 matrices.
+pub fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
     let mut o = [[0.0; 4]; 4];
     for (i, row) in o.iter_mut().enumerate() {
         for (j, v) in row.iter_mut().enumerate() {

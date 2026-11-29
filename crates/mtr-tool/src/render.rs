@@ -72,6 +72,7 @@ impl Image {
     }
 }
 
+#[derive(Clone)]
 pub struct Tri {
     pub pos: [V3; 3],
     pub uv: [[f32; 2]; 3],
@@ -79,10 +80,58 @@ pub struct Tri {
     pub image: Option<usize>,
 }
 
+/// Screen-space framing: the (min, max) corners of what should fill the image, in the
+/// view's rotated x/y. Use [`bounds`] to compute one shared by many frames.
+pub type Fit = ([f32; 2], [f32; 2]);
+
+fn rotation(view: View) -> impl Fn(V3) -> V3 {
+    let (yaw, pitch) = view.angles();
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    move |p: V3| -> V3 {
+        let x = p[0] * cy - p[2] * sy;
+        let z = p[0] * sy + p[2] * cy;
+        [x, p[1] * cp - z * sp, p[1] * sp + z * cp]
+    }
+}
+
+/// The framing that fits `tris` and `lines` from `view`.
+pub fn bounds(tris: &[Tri], lines: &[[V3; 2]], view: View) -> Fit {
+    let rotate = rotation(view);
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    let pts = tris
+        .iter()
+        .flat_map(|t| t.pos)
+        .chain(lines.iter().flatten().copied());
+    for p in pts.map(&rotate).filter(|p| p.iter().all(|c| c.is_finite())) {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (lo, hi)
+}
+
+/// The union of two framings.
+pub fn union(a: Fit, b: Fit) -> Fit {
+    (
+        [a.0[0].min(b.0[0]), a.0[1].min(b.0[1])],
+        [a.1[0].max(b.1[0]), a.1[1].max(b.1[1])],
+    )
+}
+
 /// Renders triangles to an RGBA image of `size`×`size`; screen x right, y down, larger z nearer.
 /// Texels with alpha below 50% are treated as holes (cut-out).
 /// `lines` are drawn last, on top of everything (for skeleton overlays).
-pub fn render(tris: &[Tri], images: &[Image], lines: &[[V3; 2]], size: u32, view: View) -> Vec<u8> {
+/// `fit` fixes the framing (for animation frames); `None` fits this frame's contents.
+pub fn render(
+    tris: &[Tri],
+    images: &[Image],
+    lines: &[[V3; 2]],
+    size: u32,
+    view: View,
+    fit: Option<Fit>,
+) -> Vec<u8> {
     let (yaw, pitch) = view.angles();
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
@@ -100,14 +149,7 @@ pub fn render(tris: &[Tri], images: &[Image], lines: &[[V3; 2]], size: u32, view
         .map(|t| (t.pos.map(rotate), t))
         .filter(|(p, _)| p.iter().flatten().all(|c| c.is_finite()))
         .collect();
-    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    let line_pts: Vec<V3> = lines.iter().flatten().map(|&p| rotate(p)).collect();
-    for p in rt.iter().flat_map(|(p, _)| p).chain(line_pts.iter()) {
-        for k in 0..2 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
-    }
+    let (lo, hi) = fit.unwrap_or_else(|| bounds(tris, lines, view));
     let s = size as f32;
     let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-6);
     let scale = s * 0.92 / extent;

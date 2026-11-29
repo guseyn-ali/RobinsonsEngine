@@ -149,7 +149,9 @@ Structure:
     format record*.
   - **Render groups (32 bytes each):** flags, an unknown word, `100.0f`, and a material
     index into the file's `0x67` list. A draw's group field selects one.
-  - **Bone palettes (skinned parts):** at `P+0x30`, as packed bone indices.
+  - **Bone palettes (skinned parts):** count at `P+0x2C`, list at `P+0x30`. Each entry is
+    `{u32 count, u32 offset}`, pointing at `{u8 bone, u8 slot}` pairs with slots 0, 1, 2… in order.
+    A draw's palette field selects one. See "Skinning" below.
 
 Vertex layouts seen: position only; + colour; + colour + UV; + normal ± colour ± UV;
 a second UV set (lightmaps?); skinned = position + blend + normal + colour + UV (± UV2).
@@ -217,8 +219,15 @@ Bone (0xF0 bytes)
 - Rigs include helper bones: `unscale <bone>` and `ol <bone>-NN`, probably for scale
   compensation and partial-follow twist.
 
-Still open: how draws' bone palettes (part offset `0x30`) select bones, which is needed to deform
-the mesh, and the unknown fields above.
+**Skinning** is rigid, one bone per vertex. A skinned vertex's extra float (always a whole number
+0–15) is a *slot*; the draw's palette turns the slot into a skeleton bone index. The posed vertex is
+`position × inverse_bind[bone] × posed_world[bone]`. `mtr skel scan` checks all 20,902 palette
+entries in the game name real bones; `mtr mesh scan` checks every vertex a draw uses has a slot
+inside its palette. (Vertex *ranges* overlap between draws, so the check follows the indices.)
+Verified by eye with `mtr mesh png --anim`: Wilbur standing, running and walking, fully textured;
+Frankie's stance; Carl's walk.
+
+Still open: the unknown fields above.
 
 ## ✅ Animations — `.mdb` files, chunks `0x100` and `0x102`
 

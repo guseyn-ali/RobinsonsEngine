@@ -32,6 +32,10 @@
 //!        decl: u32 0, u32 element_count, D3DVERTEXELEMENT9[element_count], D3DDECL_END
 //!              Position is not listed: it is always at offset 0, followed by one
 //!              blend float in skinned meshes (16 bytes before the first element).
+//!   0x2C u32 palette_count 0x30 u32 palette_offset (P)  skinned parts only (0 otherwise):
+//!        palette_count × {u32 entry_count, u32 entries_offset (P)}; entries are
+//!        {u8 bone, u8 slot} with slots 0, 1, 2, … in order. A skinned vertex's blend
+//!        float is its slot; the draw's palette maps it to a skeleton bone index.
 //!   0x34 u32 group_count   0x38 u32 group_offset (P)    32-byte render groups, see [`Group`]
 //!   0x3C u32 draw_count    0x40 u32 draw_offset (P)     40-byte draw records, see [`Draw`]
 //!   0x44 u32 index_offset (P)  0x48 u32 index_count  0x4C u32 0x65
@@ -83,6 +87,8 @@ pub enum MeshError {
         stride: u32,
         bytes: u32,
     },
+    #[error("model {model}: bone palette: {what}")]
+    Palette { model: usize, what: String },
     #[error("model {model}: draw {draw} {what}")]
     BadDraw {
         model: usize,
@@ -171,7 +177,7 @@ pub struct Draw {
     pub format: u32,
     /// Vertex buffer, taken from the format record.
     pub vbuf: u32,
-    /// +0x10: bone palette index in skinned meshes (0 in static ones).
+    /// +0x10: index into [`Part::palettes`] in skinned meshes (0 in static ones).
     pub palette: u32,
     pub start_index: u32,
     pub min_vertex: u32,
@@ -194,7 +200,18 @@ pub struct Part {
     pub indices: Vec<u16>,
     /// Render groups, indexed by [`Draw::group`].
     pub groups: Vec<Group>,
+    /// Bone palettes (skinned parts only), indexed by [`Draw::palette`]: slot -> skeleton bone.
+    pub palettes: Vec<Vec<u8>>,
     pub draws: Vec<Draw>,
+}
+
+impl Part {
+    /// The skeleton bone a vertex of `draw` is bound to, for skinned parts.
+    pub fn vertex_bone(&self, draw: &Draw, vertex: &Vertex) -> Option<usize> {
+        let palette = self.palettes.get(draw.palette as usize)?;
+        let slot = vertex.blend? as usize;
+        palette.get(slot).map(|&b| b as usize)
+    }
 }
 
 /// A 32-byte render group record: which material a set of draws uses.
@@ -349,6 +366,31 @@ fn parse_part(r: &Reader, model: usize, p: usize) -> Result<Part, MeshError> {
     let vbuf_headers = p + r.u32(p + 0x10)? as usize;
     let format_count = r.u32(p + 0x1C)? as usize;
     let formats = p + r.u32(p + 0x20)? as usize;
+    let palette_count = r.u32(p + 0x2C)? as usize;
+    let palettes = if palette_count == 0 {
+        Vec::new()
+    } else {
+        let at = p + r.u32(p + 0x30)? as usize;
+        (0..palette_count)
+            .map(|i| {
+                let n = r.u32(at + i * 8)? as usize;
+                let entries = p + r.u32(at + i * 8 + 4)? as usize;
+                let raw = r.bytes(entries, n * 2)?;
+                raw.chunks_exact(2)
+                    .enumerate()
+                    .map(|(k, e)| {
+                        if e[1] as usize != k {
+                            return Err(MeshError::Palette {
+                                model,
+                                what: format!("palette {i} entry {k} has slot {}", e[1]),
+                            });
+                        }
+                        Ok(e[0])
+                    })
+                    .collect::<Result<Vec<u8>, MeshError>>()
+            })
+            .collect::<Result<Vec<_>, MeshError>>()?
+    };
     let group_count = r.u32(p + 0x34)? as usize;
     let groups_at = p + r.u32(p + 0x38)? as usize;
     let groups = (0..group_count)
@@ -491,9 +533,41 @@ fn parse_part(r: &Reader, model: usize, p: usize) -> Result<Part, MeshError> {
         });
     }
 
+    if !palettes.is_empty() {
+        for (i, d) in draws.iter().enumerate() {
+            let Some(pal) = palettes.get(d.palette as usize) else {
+                return Err(MeshError::BadDraw {
+                    model,
+                    draw: i,
+                    what: format!("uses palette {} of {}", d.palette, palettes.len()),
+                });
+            };
+            // Every vertex the draw's triangles use must have a slot inside its palette.
+            // (Vertex ranges overlap between draws, so check indices, not the range.)
+            let vb = &vbufs[d.vbuf as usize];
+            if vb.layout.blend.is_some() {
+                let used = d.triangles(&indices).into_iter().flatten();
+                if let Some(v) = used.map(|i| &vb.vertices[i as usize]).find(|v| {
+                    v.blend
+                        .is_some_and(|b| b < 0.0 || b as usize >= pal.len() || b.fract() != 0.0)
+                }) {
+                    return Err(MeshError::Palette {
+                        model,
+                        what: format!(
+                            "draw {i}: blend {:?} outside palette of {}",
+                            v.blend,
+                            pal.len()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     Ok(Part {
         vbufs,
         indices,
+        palettes,
         groups,
         draws,
     })
@@ -714,6 +788,38 @@ mod tests {
         // (1,2,2) and (2,2,3) are degenerate; odd positions flip winding.
         let idx = [0u16, 1, 2, 2, 3, 4, 5];
         assert_eq!(d.triangles(&idx), vec![[0, 1, 2], [3, 2, 4], [3, 4, 5]]);
+    }
+
+    #[test]
+    fn palette_maps_blend_slot_to_bone() {
+        let part = Part {
+            vbufs: Vec::new(),
+            indices: Vec::new(),
+            groups: Vec::new(),
+            palettes: vec![vec![5, 20, 8], vec![13, 32]],
+            draws: Vec::new(),
+        };
+        let draw = |palette| Draw {
+            group: 0,
+            format: 0,
+            vbuf: 0,
+            palette,
+            start_index: 0,
+            min_vertex: 0,
+            vertex_count: 0,
+            prim_count: 0,
+            prim_type: PRIM_TRIANGLE_STRIP,
+        };
+        let v = |blend| Vertex {
+            blend,
+            ..Default::default()
+        };
+        assert_eq!(part.vertex_bone(&draw(0), &v(Some(2.0))), Some(8));
+        assert_eq!(part.vertex_bone(&draw(1), &v(Some(1.0))), Some(32));
+        // Out of range slot, missing palette, or a static vertex: no bone.
+        assert_eq!(part.vertex_bone(&draw(1), &v(Some(2.0))), None);
+        assert_eq!(part.vertex_bone(&draw(9), &v(Some(0.0))), None);
+        assert_eq!(part.vertex_bone(&draw(0), &v(None)), None);
     }
 
     #[test]

@@ -1,0 +1,21 @@
+[package]
+name = "mtr-viewer"
+description = "Real-time viewer for Meet the Robinsons models, levels and animations"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mtr-viewer"
+path = "src/main.rs"
+
+[dependencies]
+mtr-formats = { path = "../mtr-formats" }
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+glam = "0.30"
+png = "0.17"
+pollster = "0.4"
+wgpu = "25"
+winit = "0.30"

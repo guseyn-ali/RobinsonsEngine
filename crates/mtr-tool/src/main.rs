@@ -119,7 +119,7 @@ enum MeshCmd {
         /// Draw the skeleton (bind pose) on top
         #[arg(long)]
         bones: bool,
-        /// Pose the skeleton with an animation from this .mdb (draws bones only)
+        /// Pose the model with an animation from this .mdb (skins the mesh; add --bones for the skeleton)
         #[arg(long)]
         anim: Option<PathBuf>,
         /// Animation name (case-insensitive substring) for --anim
@@ -128,6 +128,12 @@ enum MeshCmd {
         /// Key time to sample for --anim
         #[arg(long, default_value_t = 0.0)]
         time: f32,
+        /// With --anim, render the whole clip as an animated PNG
+        #[arg(long)]
+        animate: bool,
+        /// Playback rate for --animate (frames per second)
+        #[arg(long, default_value_t = 30)]
+        fps: u16,
     },
     /// Parse every mesh chunk under a directory and report problems
     Scan { dir: PathBuf },
@@ -376,12 +382,16 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
             anim,
             clip,
             time,
+            animate,
+            fps,
         } => {
             let bytes = read_file(&file)?;
             let scene = load_scene(&bytes)?;
             let mut images: Vec<render::Image> = Vec::new();
             let mut image_of_texture: BTreeMap<u16, Option<usize>> = BTreeMap::new();
             let mut tris = Vec::new();
+            // Per triangle corner: the skeleton bone it is skinned to, if any.
+            let mut tri_bones: Vec<[Option<usize>; 3]> = Vec::new();
             // Untextured draws: (material has no layers, texture failed to decode).
             let (mut no_layers, mut undecodable) = (0usize, 0usize);
             for m in scene.meshes.iter().flatten() {
@@ -427,55 +437,129 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
                                 uv: v.map(|v| v.uv.unwrap_or([0.0, 0.0])),
                                 image,
                             });
+                            tri_bones.push(v.map(|v| part.vertex_bone(d, v)));
                         }
                     }
                 }
             }
             let view = render::View::parse(&view)?;
-            let mut lines = Vec::new();
-            if let Some(mdb) = &anim {
-                let skel = scene
-                    .skeletons
-                    .first()
-                    .context("this file has no skeleton to pose")?;
-                let mdb_bytes = read_file(mdb)?;
-                let set = load_anim_set(&mdb_bytes)?;
-                let a = set
-                    .anims
-                    .iter()
-                    .find(|a| a.name.to_lowercase().contains(&clip.to_lowercase()))
-                    .with_context(|| format!("no animation matching {clip:?}"))?;
+            let untextured = format!(
+                "untextured draws: {no_layers} empty material, {undecodable} undecodable texture"
+            );
+            let Some(mdb) = &anim else {
+                // Static render, optionally with the bind-pose skeleton.
+                let mut lines = Vec::new();
+                if bones {
+                    for skel in &scene.skeletons {
+                        for (i, b) in skel.iter().enumerate().skip(1) {
+                            if b.parent as usize != i {
+                                lines.push([skel[b.parent as usize].position(), b.position()]);
+                            }
+                        }
+                    }
+                }
+                if tris.is_empty() && lines.is_empty() {
+                    bail!("no triangles matched");
+                }
+                let rgba = render::render(&tris, &images, &lines, size, view, None);
+                write_png(&out, size, size, &rgba)?;
+                println!(
+                    "rendered {} triangles with {} textures to {} ({untextured})",
+                    tris.len(),
+                    images.len(),
+                    out.display()
+                );
+                return Ok(());
+            };
+
+            let skel = scene
+                .skeletons
+                .first()
+                .context("this file has no skeleton to pose")?;
+            let mdb_bytes = read_file(mdb)?;
+            let set = load_anim_set(&mdb_bytes)?;
+            let a = set
+                .anims
+                .iter()
+                .find(|a| a.name.to_lowercase().contains(&clip.to_lowercase()))
+                .with_context(|| format!("no animation matching {clip:?}"))?;
+
+            // Poses the model at one key time: rigid skinning, one bone per vertex,
+            // position × inverse_bind[bone] × posed_world[bone].
+            let pose_at = |time: f32| -> (Vec<render::Tri>, Vec<[[f32; 3]; 2]>, usize, usize) {
                 let posed = mtr_formats::anim::pose(skel, &set, a, time);
-                let (positions, matched) = (posed.positions(), posed.matched);
+                let skin: Vec<_> = (0..skel.len())
+                    .map(|b| mtr_formats::anim::mat4_mul(&skel[b].inverse_bind, &posed.world[b]))
+                    .collect();
+                let mut out_tris = tris.clone();
+                let mut unskinned = 0usize;
+                for (tri, tb) in out_tris.iter_mut().zip(&tri_bones) {
+                    for (p, b) in tri.pos.iter_mut().zip(tb) {
+                        match b.and_then(|b| skin.get(b)) {
+                            Some(m) => {
+                                let v = [p[0], p[1], p[2], 1.0];
+                                *p = [0, 1, 2].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum());
+                            }
+                            None => unskinned += 1,
+                        }
+                    }
+                }
+                let mut lines = Vec::new();
+                if bones {
+                    let pos = posed.positions();
+                    for (i, b) in skel.iter().enumerate().skip(1) {
+                        if b.parent as usize != i {
+                            lines.push([pos[b.parent as usize], pos[i]]);
+                        }
+                    }
+                }
+                (out_tris, lines, posed.matched, unskinned)
+            };
+
+            if !animate {
+                let (ptris, lines, matched, unskinned) = pose_at(time);
                 println!(
                     "posing {:?} at t={time} ({matched} of {} bones animated)",
                     a.name,
                     skel.len()
                 );
-                for (i, b) in skel.iter().enumerate().skip(1) {
-                    if b.parent as usize != i {
-                        lines.push([positions[b.parent as usize], positions[i]]);
-                    }
+                if unskinned > 0 {
+                    println!("{unskinned} triangle corners had no bone and stay in bind pose");
                 }
-                tris.clear();
-            } else if bones {
-                for skel in &scene.skeletons {
-                    for (i, b) in skel.iter().enumerate().skip(1) {
-                        if b.parent as usize != i {
-                            lines.push([skel[b.parent as usize].position(), b.position()]);
-                        }
-                    }
-                }
+                let rgba = render::render(&ptris, &images, &lines, size, view, None);
+                write_png(&out, size, size, &rgba)?;
+                println!(
+                    "rendered {} triangles with {} textures to {} ({untextured})",
+                    ptris.len(),
+                    images.len(),
+                    out.display()
+                );
+                return Ok(());
             }
-            if tris.is_empty() && lines.is_empty() {
-                bail!("no triangles matched");
+
+            // Whole clip: one frame per 10 key-time units (one 30 fps frame), shared framing.
+            let end = a.end_time().max(10) as usize;
+            let frames: Vec<_> = (0..=end).step_by(10).map(|t| pose_at(t as f32)).collect();
+            let fit = frames
+                .iter()
+                .map(|(ft, fl, _, _)| render::bounds(ft, fl, view))
+                .reduce(render::union)
+                .context("clip has no frames")?;
+            let file = File::create(&out).with_context(|| format!("creating {}", out.display()))?;
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), size, size);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_animated(frames.len() as u32, 0)?;
+            enc.set_frame_delay(1, fps)?;
+            let mut writer = enc.write_header()?;
+            for (ft, fl, _, _) in &frames {
+                writer.write_image_data(&render::render(ft, &images, fl, size, view, Some(fit)))?;
             }
-            let rgba = render::render(&tris, &images, &lines, size, view);
-            write_png(&out, size, size, &rgba)?;
+            writer.finish()?;
             println!(
-                "rendered {} triangles with {} textures to {} (untextured draws: {no_layers} empty material, {undecodable} undecodable texture)",
-                tris.len(),
-                images.len(),
+                "rendered {:?}: {} frames at {fps} fps to {} ({untextured})",
+                a.name,
+                frames.len(),
                 out.display()
             );
         }
@@ -1252,6 +1336,7 @@ fn skel_cmd(cmd: SkelCmd) -> Result<()> {
             let mut files = Vec::new();
             collect_dbls(&dir, &mut files)?;
             files.sort();
+            let mut palette_entries = 0usize;
             let (mut chunks, mut with, mut bones_total, mut max_err, mut worst) =
                 (0, 0, 0, 0f32, String::new());
             let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1267,6 +1352,20 @@ fn skel_cmd(cmd: SkelCmd) -> Result<()> {
                         Ok(Some(bones)) => {
                             with += 1;
                             bones_total += bones.len();
+                            // Every bone palette entry must name a bone of this skeleton.
+                            if let Ok(models) = mtr_formats::mesh::parse_models(c.data) {
+                                for p in models.iter().flat_map(|m| &m.parts) {
+                                    for &b in p.palettes.iter().flatten() {
+                                        palette_entries += 1;
+                                        if b as usize >= bones.len() {
+                                            problems.push(format!(
+                                                "{rel}: palette names bone {b} of {}",
+                                                bones.len()
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                             *sizes.entry(bones.len() / 50 * 50).or_default() += 1;
                             for b in &bones {
                                 // How far bind × inverse_bind is from identity.
@@ -1290,7 +1389,8 @@ fn skel_cmd(cmd: SkelCmd) -> Result<()> {
                 }
             }
             println!(
-                "{chunks} 0x23 chunks, {with} with skeletons, {bones_total} bones, {} problems",
+                "{chunks} 0x23 chunks, {with} with skeletons, {bones_total} bones, \
+                 {palette_entries} palette entries checked, {} problems",
                 problems.len()
             );
             println!("bone counts (bucketed by 50): {sizes:?}");
