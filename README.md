@@ -23,5 +23,7 @@ cargo run --release -p mtr-tool -- tex scan "/path/to/Meet the Robinson"
 cargo run --release -p mtr-tool -- tex export "/path/to/Meet the Robinson/data_dx/characters/spike_hi.DBL" -o extracted/spike
 cargo run --release -p mtr-tool -- mesh scan "/path/to/Meet the Robinson"
 cargo run --release -p mtr-tool -- mesh obj "/path/to/Meet the Robinson/data_dx/avatars/wilbur_low.DBL" -o extracted/wilbur.obj
-cargo run --release -p mtr-tool -- mesh png "/path/to/Meet the Robinson/data_dx/avatars/wilbur_low.DBL" --view front -o extracted/wilbur.png
+cargo run --release -p mtr-tool -- mesh png "/path/to/Meet the Robinson/data_dx/characters/Cornelius_Hi.DBL" --view front -o extracted/cornelius.png
+cargo run --release -p mtr-tool -- mat list "/path/to/Meet the Robinson/data_dx/Worlds/a1_egypt/a1_egypt.DBL"
+cargo run --release -p mtr-tool -- mat scan "/path/to/Meet the Robinson"
 ```

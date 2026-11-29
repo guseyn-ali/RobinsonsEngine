@@ -77,7 +77,8 @@ Chunk = 0x40-byte header + data
 | 0x0060 | 27 | 36 | world-only; collision or scene data? |
 | 0x0022 | 265 | 30 | ✅ static meshes (below) |
 | 0x0280 | 26 | 10 | world-only |
-| 0x0067 / 0x0029 | 455 | <1 | materials? (`sand_file3`) |
+| 0x0067 | 455 | <1 | ✅ materials (below) |
+| 0x0029 | 455 | <1 | ✅ per-model texture lists (below) |
 | 0x0101 / 0x0103 | 1 | — | `objects/boneinfo.dbl` skeleton info |
 | 0x0200–0x0210 | ~25 | — | world objects / instances (`instance_index`, `Ladder_room2`) |
 | 0x0600 / 0x0601 | ~24 | — | world sound emitters? (`fire_loop`) |
@@ -141,19 +142,48 @@ Structure:
     `D3DDECL_END`. Position isn't listed: it's always a float3 at offset 0. Skinned
     vertices add one float after it (only 0.0 / 1.0 seen, so likely a bone slot).
   - **Indices:** one `u16` index list.
-  - **Draw calls (40 bytes each):** list1 group, format index, bone-palette index, start
+  - **Draw calls (40 bytes each):** render group, format index, bone-palette index, start
     index, min vertex, vertex count, primitive count, primitive type. Every draw in the
     game is type 5, `D3DPT_TRIANGLESTRIP`. A draw picks its vertex buffer *through the
     format record*.
-  - **list1:** 32-byte records with `100.0f` in them; purpose unknown.
+  - **Render groups (32 bytes each):** flags, an unknown word, `100.0f`, and a material
+    index into the file's `0x67` list. A draw's group field selects one.
   - **Bone palettes (skinned parts):** at `P+0x30`, as packed bone indices.
 
 Vertex layouts seen: position only; + colour; + colour + UV; + normal ± colour ± UV;
 a second UV set (lightmaps?); skinned = position + blend + normal + colour + UV (± UV2).
 UVs follow D3D convention (V down); the OBJ exporter flips them.
 
-Still open: what the extra parts are, the list1 records, bone palettes, and the skeleton
+Still open: what the extra parts are, the render-group flags, bone palettes, and the skeleton
 data after the models in `0x23` chunks.
+
+## ✅ Materials — `.dbl` chunks `0x67` and `0x29`
+
+Reader: `crates/mtr-formats/src/material.rs`. `mtr mat scan` cross-checks all 455 files with
+0 errors: every texture index is in range and every render group points at a real material.
+Checked by eye with `mtr mesh png`: Cornelius, the glasses and the Egypt mummy render with the
+right textures in the right places.
+
+**How a draw finds its texture:** draw → render group (`draw.group`) → material
+(`group.material`, an index into `0x67`) → first layer's texture index → the file's texture set
+(`0x82`). Every file has at most one texture set.
+
+**`0x67` materials:** `u16 count, u16 1, u32 offset[count]`, then records:
+
+- `u32 0xFFFFFFFF`, `u32 layer_count`, then 44-byte layers.
+- Layer counts seen: 0 (623 empty records — not only at index 0), 1 (3,336), 2 (371).
+- Layer: `u16 texture`, `u8 0`, `u8 1|6`, `u8[4]` flags (last byte 0/4/6; 6 on the second,
+  environment-map layer), `u32` colour/flags (e.g. `0x00D3F6D2`), `char[32]` Maya node name.
+
+**`0x29` per-model texture lists:** same table header, one record per model in the mesh chunk:
+`u32 count, u32 texture[count]`. They're *texture* indices, not material ones, covering every
+layer of every material the model uses — probably a preload list. They match the meshes for
+10,285 of 10,430 models. Exceptions: the 139 models with no geometry, and 6 crate /
+ground-break models that list one extra texture (likely a damaged version swapped in at runtime).
+
+Still open: the layer flag bytes and colour word, the render-group flags, and animated
+(`_ATX`) textures. Those have no pixels in the file (Wilbur's body uses one), so they show
+untextured for now.
 
 ## ❓ Binary formats still to decode
 

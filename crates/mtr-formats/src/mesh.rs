@@ -32,7 +32,7 @@
 //!        decl: u32 0, u32 element_count, D3DVERTEXELEMENT9[element_count], D3DDECL_END
 //!              Position is not listed: it is always at offset 0, followed by one
 //!              blend float in skinned meshes (16 bytes before the first element).
-//!   0x34 u32 list1_count   0x38 u32 list1_offset (P)    32-byte records, unknown (LOD/visibility?)
+//!   0x34 u32 group_count   0x38 u32 group_offset (P)    32-byte render groups, see [`Group`]
 //!   0x3C u32 draw_count    0x40 u32 draw_offset (P)     40-byte draw records, see [`Draw`]
 //!   0x44 u32 index_offset (P)  0x48 u32 index_count  0x4C u32 0x65
 //! ```
@@ -41,6 +41,7 @@ use thiserror::Error;
 
 const PART_MAGIC: u32 = 0xDEAD_BEEF;
 const DRAW_SIZE: usize = 40;
+const GROUP_SIZE: usize = 32;
 const FORMAT_SIZE: usize = 0x14;
 
 /// D3D flexible-vertex-format bits seen in the data.
@@ -191,7 +192,22 @@ struct Format {
 pub struct Part {
     pub vbufs: Vec<VertexBuffer>,
     pub indices: Vec<u16>,
+    /// Render groups, indexed by [`Draw::group`].
+    pub groups: Vec<Group>,
     pub draws: Vec<Draw>,
+}
+
+/// A 32-byte render group record: which material a set of draws uses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Group {
+    /// +0x00: 0 or 8 in static meshes, 9/0x19 in skinned ones. Render flags?
+    pub flags: u32,
+    /// +0x04: 0 or 1.
+    pub unknown_04: u32,
+    /// +0x08: always 100.0 so far.
+    pub unknown_08: f32,
+    /// +0x0C: index into the file's material list (chunk 0x67), null record included.
+    pub material: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +349,19 @@ fn parse_part(r: &Reader, model: usize, p: usize) -> Result<Part, MeshError> {
     let vbuf_headers = p + r.u32(p + 0x10)? as usize;
     let format_count = r.u32(p + 0x1C)? as usize;
     let formats = p + r.u32(p + 0x20)? as usize;
+    let group_count = r.u32(p + 0x34)? as usize;
+    let groups_at = p + r.u32(p + 0x38)? as usize;
+    let groups = (0..group_count)
+        .map(|i| {
+            let o = groups_at + i * GROUP_SIZE;
+            Ok(Group {
+                flags: r.u32(o)?,
+                unknown_04: r.u32(o + 4)?,
+                unknown_08: r.f32(o + 8)?,
+                material: r.u32(o + 0x0C)?,
+            })
+        })
+        .collect::<Result<Vec<_>, MeshError>>()?;
     let draw_count = r.u32(p + 0x3C)? as usize;
     let draws_at = p + r.u32(p + 0x40)? as usize;
     let index_at = p + r.u32(p + 0x44)? as usize;
@@ -450,9 +479,22 @@ fn parse_part(r: &Reader, model: usize, p: usize) -> Result<Part, MeshError> {
         draws.push(d);
     }
 
+    if let Some((i, d)) = draws
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.group as usize >= groups.len())
+    {
+        return Err(MeshError::BadDraw {
+            model,
+            draw: i,
+            what: format!("uses group {} of {}", d.group, groups.len()),
+        });
+    }
+
     Ok(Part {
         vbufs,
         indices,
+        groups,
         draws,
     })
 }
@@ -584,9 +626,16 @@ mod tests {
         p.extend([0, 0, 12, 0, decl::D3DCOLOR, 0, decl::USAGE_COLOR, 0]);
         p.extend([0, 0, 16, 0, decl::FLOAT2, 0, decl::USAGE_TEXCOORD, 0]);
         p.extend([0xFF, 0, 0, 0, decl::UNUSED, 0, 0, 0]);
+        let group = p.len();
+        p.extend([0u8; GROUP_SIZE]);
         let draw = p.len();
         p.extend([0u8; DRAW_SIZE]);
 
+        put(&mut p, 0x34, 1);
+        put(&mut p, 0x38, group as u32);
+        put(&mut p, group, 8);
+        put(&mut p, group + 8, 100.0f32.to_bits());
+        put(&mut p, group + 0x0C, 1);
         put(&mut p, 0x00, PART_MAGIC);
         put(&mut p, 0x0C, 1);
         put(&mut p, 0x10, vb_hdr as u32);
@@ -642,6 +691,7 @@ mod tests {
         let part = &m.parts[0];
         assert_eq!(part.vbufs[0].vertices[3].position, [1.0, 1.0, 0.0]);
         assert_eq!(part.vbufs[0].vertices[0].uv, Some([0.0, 0.0]));
+        assert_eq!(part.groups[part.draws[0].group as usize].material, 1);
         assert_eq!(
             part.draws[0].triangles(&part.indices),
             vec![[0, 1, 2], [2, 1, 3]]

@@ -55,8 +55,33 @@ fn normalize(v: V3) -> V3 {
     }
 }
 
+/// A decoded texture: straight RGBA8, row-major.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Image {
+    /// Nearest-neighbour sample with wrapping (D3D UVs, V down).
+    fn sample(&self, uv: [f32; 2]) -> [u8; 4] {
+        let wrap = |v: f32, n: u32| ((v - v.floor()) * n as f32).min(n as f32 - 1.0) as u32;
+        let (x, y) = (wrap(uv[0], self.width), wrap(uv[1], self.height));
+        let i = ((y * self.width + x) * 4) as usize;
+        self.rgba[i..i + 4].try_into().unwrap()
+    }
+}
+
+pub struct Tri {
+    pub pos: [V3; 3],
+    pub uv: [[f32; 2]; 3],
+    /// Index into the `images` slice passed to [`render`]; `None` draws flat grey.
+    pub image: Option<usize>,
+}
+
 /// Renders triangles to an RGBA image of `size`×`size`; screen x right, y down, larger z nearer.
-pub fn render(tris: &[[V3; 3]], size: u32, view: View) -> Vec<u8> {
+/// Texels with alpha below 50% are treated as holes (cut-out).
+pub fn render(tris: &[Tri], images: &[Image], size: u32, view: View) -> Vec<u8> {
     let (yaw, pitch) = view.angles();
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
@@ -69,13 +94,13 @@ pub fn render(tris: &[[V3; 3]], size: u32, view: View) -> Vec<u8> {
         [x, y, z2]
     };
 
-    let rt: Vec<[V3; 3]> = tris
+    let rt: Vec<([V3; 3], &Tri)> = tris
         .iter()
-        .map(|t| t.map(rotate))
-        .filter(|t| t.iter().flatten().all(|c| c.is_finite()))
+        .map(|t| (t.pos.map(rotate), t))
+        .filter(|(p, _)| p.iter().flatten().all(|c| c.is_finite()))
         .collect();
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    for p in rt.iter().flatten() {
+    for p in rt.iter().flat_map(|(p, _)| p) {
         for k in 0..2 {
             lo[k] = lo[k].min(p[k]);
             hi[k] = hi[k].max(p[k]);
@@ -102,15 +127,11 @@ pub fn render(tris: &[[V3; 3]], size: u32, view: View) -> Vec<u8> {
     }
     let light = normalize([0.4, 0.8, 0.6]);
 
-    for t in &rt {
+    for (t, src) in &rt {
         let nrm = normalize(cross(sub(t[1], t[0]), sub(t[2], t[0])));
         // Two-sided: winding is not trusted yet.
-        let shade = 0.25 + 0.75 * (nrm[0] * light[0] + nrm[1] * light[1] + nrm[2] * light[2]).abs();
-        let color = [
-            (200.0 * shade) as u8,
-            (190.0 * shade) as u8,
-            (170.0 * shade) as u8,
-        ];
+        let shade = 0.35 + 0.65 * (nrm[0] * light[0] + nrm[1] * light[1] + nrm[2] * light[2]).abs();
+        let image = src.image.and_then(|i| images.get(i));
 
         let [a, b, c] = t.map(to_screen);
         let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
@@ -132,9 +153,26 @@ pub fn render(tris: &[[V3; 3]], size: u32, view: View) -> Vec<u8> {
                 }
                 let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
                 let i = (y as u32 * size + x as u32) as usize;
-                if z > depth[i] {
-                    depth[i] = z;
-                    rgba[i * 4..i * 4 + 3].copy_from_slice(&color);
+                if z <= depth[i] {
+                    continue;
+                }
+                let base = match image {
+                    Some(img) => {
+                        let uv = [
+                            w0 * src.uv[0][0] + w1 * src.uv[1][0] + w2 * src.uv[2][0],
+                            w0 * src.uv[0][1] + w1 * src.uv[1][1] + w2 * src.uv[2][1],
+                        ];
+                        let texel = img.sample(uv);
+                        if texel[3] < 128 {
+                            continue;
+                        }
+                        [texel[0], texel[1], texel[2]]
+                    }
+                    None => [200, 190, 170],
+                };
+                depth[i] = z;
+                for k in 0..3 {
+                    rgba[i * 4 + k] = (base[k] as f32 * shade) as u8;
                 }
             }
         }
