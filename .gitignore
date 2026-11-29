@@ -1,0 +1,11 @@
+/target
+.DS_Store
+
+# Never commit original game data (copyrighted). Point tools at your own install instead.
+/game/
+/extracted/
+*.hog
+*.dbl
+*.dba
+*.bik
+*.ogg

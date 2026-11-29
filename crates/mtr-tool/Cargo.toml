@@ -1,0 +1,16 @@
+[package]
+name = "mtr-tool"
+description = "Command-line inspector for Meet the Robinsons game data"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mtr"
+path = "src/main.rs"
+
+[dependencies]
+mtr-formats = { path = "../mtr-formats" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+png = "0.17"

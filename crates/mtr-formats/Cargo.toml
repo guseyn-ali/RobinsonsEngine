@@ -1,0 +1,9 @@
+[package]
+name = "mtr-formats"
+description = "Readers for Meet the Robinsons (2007, PC) data formats"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = "2"
