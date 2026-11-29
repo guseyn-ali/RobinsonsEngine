@@ -17,5 +17,6 @@ clap = { version = "4", features = ["derive"] }
 glam = "0.30"
 png = "0.17"
 pollster = "0.4"
+rodio = { version = "0.19", default-features = false, features = ["vorbis"] }
 wgpu = "25"
 winit = "0.30"

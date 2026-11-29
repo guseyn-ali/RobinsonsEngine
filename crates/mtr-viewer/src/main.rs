@@ -2,9 +2,11 @@
 //!
 //! Controls (first person): click the window to capture the mouse, then move the mouse to
 //! look around · W/A/S/D move · E/Q up/down · Shift faster · scroll changes speed ·
-//! [ ] previous/next clip · P pause · R reset camera · Esc releases the mouse, again to quit.
+//! [ ] previous/next clip · P pause · M mute music · R reset camera · Esc releases the
+//! mouse, again to quit. Levels play their own music track.
 
 mod gpu;
+mod music;
 mod scene;
 
 use std::collections::HashSet;
@@ -62,6 +64,9 @@ struct Cli {
     /// Centre the camera on the scene node with this name (levels default to Start_Position)
     #[arg(long)]
     at: Option<String>,
+    /// Music track from music.hog (e.g. FRANKIE), or "none". Levels default to their own track.
+    #[arg(long)]
+    music: Option<String>,
 }
 
 /// First-person camera. The data is Y-up and reads correctly in a right-handed view: with
@@ -224,15 +229,45 @@ fn main() -> Result<()> {
         return screenshot(&scene, &cli, clip, out);
     }
 
+    let music = start_music(&cli);
     let event_loop = EventLoop::new()?;
     let mut app = App {
         cli,
         scene,
         clip,
         state: None,
+        music,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// Starts the level's music (or the `--music` track). Problems are reported, not fatal:
+/// the viewer still works without sound.
+fn start_music(cli: &Cli) -> Option<music::Music> {
+    let file = std::fs::canonicalize(&cli.file).unwrap_or_else(|_| cli.file.clone());
+    let root = music::game_root(&file)?;
+    let result = (|| -> Result<Option<music::Music>> {
+        let Some(track) = music::choose_track(&root, &file, cli.music.as_deref())? else {
+            return Ok(None);
+        };
+        let ogg = music::read_track(&root, &track)?;
+        Ok(Some(music::Music::play(track, ogg)?))
+    })();
+    match result {
+        Ok(Some(m)) => {
+            println!(
+                "music: {} ({} Hz, {} ch), M to mute",
+                m.track, m.sample_rate, m.channels
+            );
+            Some(m)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("music unavailable: {e:#}");
+            None
+        }
+    }
 }
 
 fn screenshot(scene: &Scene, cli: &Cli, clip: Option<usize>, out: &PathBuf) -> Result<()> {
@@ -272,6 +307,7 @@ struct App {
     scene: Scene,
     clip: Option<usize>,
     state: Option<WindowState>,
+    music: Option<music::Music>,
 }
 
 impl App {
@@ -281,6 +317,11 @@ impl App {
             .file
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let name = match &self.music {
+            Some(m) if m.is_muted() => format!("{name} — music muted (M)"),
+            Some(m) => format!("{name} — ♪ {} (M mutes)", m.track),
+            None => name,
+        };
         match self.clip {
             Some(c) => format!(
                 "{name} — {} ({}/{})  click to look, WASD move, [ ] clips, P pause",
@@ -388,6 +429,12 @@ impl ApplicationHandler for App {
                     KeyCode::Escape => event_loop.exit(),
                     KeyCode::KeyR => s.camera = s.home,
                     KeyCode::KeyP => s.playing = !s.playing,
+                    // The window title follows on the next redraw.
+                    KeyCode::KeyM => {
+                        if let Some(m) = &self.music {
+                            m.toggle_mute();
+                        }
+                    }
                     KeyCode::BracketRight | KeyCode::BracketLeft => {
                         let n = self.scene.clip_names().len();
                         if let Some(c) = self.clip.filter(|_| n > 0) {

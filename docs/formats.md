@@ -37,6 +37,17 @@ align_up(0x20, alignment):
 Checked against all 7 shipped archives (2,708 entries).
 The stream hogs contain plain Ogg Vorbis (44.1 kHz, libVorbis 1.1.2).
 
+## ✅ Level music
+
+`data/WorldDatabase.txt` is INI-style per-level settings (reader:
+`crates/mtr-formats/src/worlddb.rs`). Section names are matched case-insensitively, and a key a
+level leaves out comes from `[defaultsection]`. `musiclist = *a1_robinson` names
+`A1_ROBINSON.OGG` in `data_dx/stream/music.hog`. All 27 level folders have a section, and every
+one resolves to a track that exists. `mtr-viewer` plays it on a loop.
+
+Tracks no level lists (`LZBATTLE1`, `SUBBOSS2`, `FRANKIE`, …) are situational music the game
+switches to during play. `data/trackdb.txt` is unrelated: a leftover track list from another game.
+
 ## 🔍 Text formats (readable as-is)
 
 - `FileList.txt`: which `.dbl`/`.dba` files each world loads; `[permanent]` section loads once.

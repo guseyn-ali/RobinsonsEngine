@@ -52,6 +52,8 @@ Controls (first person):
 - **W/A/S/D** move where you are looking, **E/Q** go up/down, hold **Shift** to go faster.
 - **Scroll** changes movement speed.
 - **`[` `]`** previous/next animation, **P** pause, **R** reset the camera.
+- **M** mutes the music. Levels play their own track (as listed in `WorldDatabase.txt`);
+  `--music FRANKIE` picks any track from `music.hog`, `--music none` turns it off.
 - **Esc** releases the mouse; press it again to quit.
 
 Levels start at the player spawn (`Start_Position`); `--at <node name>` starts elsewhere, e.g.
