@@ -41,7 +41,7 @@ pub enum TexFormat {
 }
 
 /// Raw format bit 0x40: an animated texture (`*_atx.tga`). The record holds no
-/// pixels (`pixel_offset == 0`); its frames are stored elsewhere.
+/// pixels (`pixel_offset == 0`); its frames are in a `0x87` chunk, see [`AnimatedTexture`].
 pub const FLAG_ANIMATED: u32 = 0x40;
 /// Raw format bit 0x4000: meaning unknown. Every case seen is 256x128.
 pub const FLAG_4000: u32 = 0x4000;
@@ -85,7 +85,7 @@ pub enum TexError {
         name: String,
         format: u32,
     },
-    #[error("texture {index} ({name}): animated texture, frames are stored elsewhere")]
+    #[error("texture {index} ({name}): animated placeholder, decode its frames from chunk 0x87")]
     Animated { index: usize, name: String },
 }
 
@@ -156,19 +156,10 @@ impl<'a> TextureSet<'a> {
         let source_path = cstr(&data[0x18..0x38]);
         let textures = (0..count)
             .map(|index| {
-                let r = &data[RECORDS_START + index * RECORD_SIZE..][..RECORD_SIZE];
-                let raw_format = u32_at(r, 0x00);
-                TextureInfo {
+                parse_record(
+                    &data[RECORDS_START + index * RECORD_SIZE..][..RECORD_SIZE],
                     index,
-                    name: cstr(&r[0x28..0x48]),
-                    format: TexFormat::from_raw(raw_format),
-                    raw_format,
-                    width: u16_at(r, 0x10) as u32,
-                    height: u16_at(r, 0x12) as u32,
-                    pixel_offset: u32_at(r, 0x0C),
-                    palette_offset: u32_at(r, 0x1C),
-                    palette_len: u16_at(r, 0x20) as u32 * u16_at(r, 0x22) as u32,
-                }
+                )
             })
             .collect();
         Ok(Self {
@@ -178,23 +169,6 @@ impl<'a> TextureSet<'a> {
         })
     }
 
-    fn slice(
-        &self,
-        t: &TextureInfo,
-        off: u32,
-        len: usize,
-        what: &'static str,
-    ) -> Result<&'a [u8], TexError> {
-        let start = off as usize;
-        self.data
-            .get(start..start.saturating_add(len))
-            .ok_or_else(|| TexError::OutOfBounds {
-                index: t.index,
-                name: t.name.clone(),
-                what,
-            })
-    }
-
     /// Byte length of the pixel data for `t`, if its format is known.
     pub fn pixel_len(t: &TextureInfo) -> Option<usize> {
         let bpp = t.format.bits_per_pixel()?;
@@ -202,27 +176,74 @@ impl<'a> TextureSet<'a> {
     }
 
     /// Decodes a texture to straight 8-bit RGBA, row-major, top row first.
+    /// Animated textures have no pixels here: decode their frames from
+    /// [`AnimatedTexture`] instead.
     pub fn decode_rgba(&self, t: &TextureInfo) -> Result<Vec<u8>, TexError> {
-        let n = t.width as usize * t.height as usize;
         if t.is_animated() {
             return Err(TexError::Animated {
                 index: t.index,
                 name: t.name.clone(),
             });
         }
-        let Some(len) = Self::pixel_len(t) else {
+        decode_pixels(self.data, t)
+    }
+}
+
+/// Parses one 0x48-byte texture record.
+fn parse_record(r: &[u8], index: usize) -> TextureInfo {
+    let raw_format = u32_at(r, 0x00);
+    TextureInfo {
+        index,
+        name: cstr(&r[0x28..0x48]),
+        format: TexFormat::from_raw(raw_format),
+        raw_format,
+        width: u16_at(r, 0x10) as u32,
+        height: u16_at(r, 0x12) as u32,
+        pixel_offset: u32_at(r, 0x0C),
+        palette_offset: u32_at(r, 0x1C),
+        palette_len: u16_at(r, 0x20) as u32 * u16_at(r, 0x22) as u32,
+    }
+}
+
+fn slice<'a>(
+    data: &'a [u8],
+    t: &TextureInfo,
+    off: u32,
+    len: usize,
+    what: &'static str,
+) -> Result<&'a [u8], TexError> {
+    let start = off as usize;
+    data.get(start..start.saturating_add(len))
+        .ok_or_else(|| TexError::OutOfBounds {
+            index: t.index,
+            name: t.name.clone(),
+            what,
+        })
+}
+
+/// Decodes the pixels `t` describes, with offsets relative to `data`.
+fn decode_pixels(data: &[u8], t: &TextureInfo) -> Result<Vec<u8>, TexError> {
+    {
+        let n = t.width as usize * t.height as usize;
+        let Some(len) = TextureSet::pixel_len(t) else {
             return Err(TexError::Unsupported {
                 index: t.index,
                 name: t.name.clone(),
                 format: t.raw_format,
             });
         };
-        let px = self.slice(t, t.pixel_offset, len, "pixel data")?;
+        let px = slice(data, t, t.pixel_offset, len, "pixel data")?;
         let mut out = Vec::with_capacity(n * 4);
 
         let palette = match t.format {
             TexFormat::Pal4 | TexFormat::Pal8 => {
-                let pal = self.slice(t, t.palette_offset, t.palette_len as usize * 4, "palette")?;
+                let pal = slice(
+                    data,
+                    t,
+                    t.palette_offset,
+                    t.palette_len as usize * 4,
+                    "palette",
+                )?;
                 pal.chunks_exact(4)
                     .map(|c| [c[0], c[1], c[2], expand_alpha(c[3])])
                     .collect::<Vec<_>>()
@@ -260,6 +281,77 @@ impl<'a> TextureSet<'a> {
             TexFormat::Unknown(_) => unreachable!(),
         }
         Ok(out)
+    }
+}
+
+/// Animated / swappable textures: `.dbl` chunk kind `0x87`, one per `*_atx.tga`
+/// placeholder in the texture set.
+///
+/// ```text
+/// 0x00 u32 0
+/// 0x04 u16 33   u16 33       same in every shipped chunk: probably ms per frame (30 fps)
+/// 0x08 u32 0
+/// 0x0C u32 frame_count
+/// 0x10 u32 texture           index of the placeholder in the file's texture set (0x82)
+/// 0x14 u32 0
+/// 0x18 frame_count × 0x48-byte texture record (same layout as in 0x82), offsets
+///      relative to this chunk's data. Identical frames share pixel data, so
+///      repeated records encode holds (one animation has 241 frames, 3 images).
+/// ```
+///
+/// Some are real animations (lights, water); others hold alternate looks that the game
+/// picks at runtime (e.g. outfit variants on the generic kids, Wilbur's quilt).
+#[derive(Debug)]
+pub struct AnimatedTexture<'a> {
+    data: &'a [u8],
+    pub frame_ms: u16,
+    pub unknown_06: u16,
+    pub texture: u32,
+    pub frames: Vec<TextureInfo>,
+}
+
+const ANIM_RECORDS_START: usize = 0x18;
+
+impl<'a> AnimatedTexture<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, TexError> {
+        if data.len() < ANIM_RECORDS_START {
+            return Err(TexError::TooSmall(data.len()));
+        }
+        let count = u32_at(data, 0x0C) as usize;
+        if ANIM_RECORDS_START + count * RECORD_SIZE > data.len() {
+            return Err(TexError::TooSmall(data.len()));
+        }
+        let frames = (0..count)
+            .map(|i| {
+                parse_record(
+                    &data[ANIM_RECORDS_START + i * RECORD_SIZE..][..RECORD_SIZE],
+                    i,
+                )
+            })
+            .collect();
+        Ok(Self {
+            data,
+            frame_ms: u16_at(data, 4),
+            unknown_06: u16_at(data, 6),
+            texture: u32_at(data, 0x10),
+            frames,
+        })
+    }
+
+    /// Number of distinct images (frames sharing pixel data count once).
+    pub fn unique_images(&self) -> usize {
+        let mut offs: Vec<_> = self.frames.iter().map(|f| f.pixel_offset).collect();
+        offs.sort_unstable();
+        offs.dedup();
+        offs.len()
+    }
+
+    pub fn decode_frame(&self, frame: usize) -> Result<Vec<u8>, TexError> {
+        let t = self
+            .frames
+            .get(frame)
+            .ok_or(TexError::TooSmall(self.data.len()))?;
+        decode_pixels(self.data, t)
     }
 }
 
@@ -364,6 +456,30 @@ mod tests {
             set.decode_rgba(&set.textures[0]),
             Err(TexError::Animated { .. })
         ));
+    }
+
+    #[test]
+    fn decodes_animated_frames_with_shared_pixels() {
+        // Three frames, two images: frames 0 and 2 share pixels (a hold).
+        let base = (ANIM_RECORDS_START + 3 * RECORD_SIZE) as u32;
+        let mut d = vec![0u8; ANIM_RECORDS_START];
+        d[4..6].copy_from_slice(&33u16.to_le_bytes());
+        d[6..8].copy_from_slice(&33u16.to_le_bytes());
+        d[0x0C..0x10].copy_from_slice(&3u32.to_le_bytes());
+        d[0x10..0x14].copy_from_slice(&114u32.to_le_bytes());
+        d.extend(record(0x1C, base, 1, 1, 0, 0, 0, "light3_atx.tga"));
+        d.extend(record(0x1C, base + 4, 1, 1, 0, 0, 0, "light3_atx.tga"));
+        d.extend(record(0x1C, base, 1, 1, 0, 0, 0, "light3_atx.tga"));
+        d.extend([10, 20, 30, 0x80]);
+        d.extend([40, 50, 60, 0x40]);
+
+        let a = AnimatedTexture::parse(&d).unwrap();
+        assert_eq!((a.frame_ms, a.texture, a.frames.len()), (33, 114, 3));
+        assert_eq!(a.unique_images(), 2);
+        assert_eq!(a.decode_frame(0).unwrap(), vec![10, 20, 30, 255]);
+        assert_eq!(a.decode_frame(1).unwrap(), vec![40, 50, 60, 128]);
+        assert_eq!(a.decode_frame(2).unwrap(), a.decode_frame(0).unwrap());
+        assert!(a.decode_frame(3).is_err());
     }
 
     #[test]

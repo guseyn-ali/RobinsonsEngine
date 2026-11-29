@@ -81,7 +81,8 @@ pub struct Tri {
 
 /// Renders triangles to an RGBA image of `size`×`size`; screen x right, y down, larger z nearer.
 /// Texels with alpha below 50% are treated as holes (cut-out).
-pub fn render(tris: &[Tri], images: &[Image], size: u32, view: View) -> Vec<u8> {
+/// `lines` are drawn last, on top of everything (for skeleton overlays).
+pub fn render(tris: &[Tri], images: &[Image], lines: &[[V3; 2]], size: u32, view: View) -> Vec<u8> {
     let (yaw, pitch) = view.angles();
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
@@ -173,6 +174,29 @@ pub fn render(tris: &[Tri], images: &[Image], size: u32, view: View) -> Vec<u8> 
                 depth[i] = z;
                 for k in 0..3 {
                     rgba[i * 4 + k] = (base[k] as f32 * shade) as u8;
+                }
+            }
+        }
+    }
+    for l in lines {
+        let [a, b] = l.map(|p| to_screen(rotate(p)));
+        let steps = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()).ceil() as usize).max(1);
+        for k in 0..=steps {
+            let t = k as f32 / steps as f32;
+            let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+            // Bone links in red, with a brighter dot at each joint.
+            let (color, r) = if k == 0 || k == steps {
+                ([255, 230, 60], 1)
+            } else {
+                ([255, 40, 40], 0)
+            };
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (px, py) = (x as i64 + dx, y as i64 + dy);
+                    if px >= 0 && py >= 0 && (px as f32) < s && (py as f32) < s {
+                        let i = (py as u32 * size + px as u32) as usize * 4;
+                        rgba[i..i + 3].copy_from_slice(&color);
+                    }
                 }
             }
         }

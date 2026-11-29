@@ -42,6 +42,19 @@ enum Cmd {
         #[command(subcommand)]
         cmd: MatCmd,
     },
+    /// Work with skeletons (bone records after the models in dbl chunk 0x23)
+    Skel {
+        #[command(subcommand)]
+        cmd: SkelCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkelCmd {
+    /// Print a file's bone tree with bind-pose positions
+    List { file: PathBuf },
+    /// Parse every skeleton under a directory and report problems
+    Scan { dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -87,6 +100,12 @@ enum MeshCmd {
         /// Ignore materials and draw flat grey
         #[arg(long)]
         flat: bool,
+        /// Frame to show for animated textures
+        #[arg(long, default_value_t = 0)]
+        frame: usize,
+        /// Draw the skeleton (bind pose) on top
+        #[arg(long)]
+        bones: bool,
     },
     /// Parse every mesh chunk under a directory and report problems
     Scan { dir: PathBuf },
@@ -204,6 +223,7 @@ fn main() -> Result<()> {
         Cmd::Tex { cmd } => tex_cmd(cmd)?,
         Cmd::Mesh { cmd } => mesh_cmd(cmd)?,
         Cmd::Mat { cmd } => mat_cmd(cmd)?,
+        Cmd::Skel { cmd } => skel_cmd(cmd)?,
     }
     Ok(())
 }
@@ -328,13 +348,16 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
             view,
             size,
             flat,
+            frame,
+            bones,
         } => {
             let bytes = read_file(&file)?;
             let scene = load_scene(&bytes)?;
             let mut images: Vec<render::Image> = Vec::new();
             let mut image_of_texture: BTreeMap<u16, Option<usize>> = BTreeMap::new();
             let mut tris = Vec::new();
-            let mut untextured = 0usize;
+            // Untextured draws: (material has no layers, texture failed to decode).
+            let (mut no_layers, mut undecodable) = (0usize, 0usize);
             for m in scene.meshes.iter().flatten() {
                 if filter
                     .as_ref()
@@ -352,23 +375,24 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
                             .get(d.group as usize)
                             .and_then(|g| scene.materials.get(g.material as usize))
                             .and_then(|mat| mat.base_texture());
-                        let image = match (flat, texture, &scene.textures) {
-                            (false, Some(t), Some(set)) => {
-                                *image_of_texture.entry(t).or_insert_with(|| {
-                                    let info = set.textures.get(t as usize)?;
-                                    let rgba = set.decode_rgba(info).ok()?;
-                                    images.push(render::Image {
-                                        width: info.width,
-                                        height: info.height,
-                                        rgba,
-                                    });
-                                    Some(images.len() - 1)
-                                })
-                            }
+                        let image = match (flat, texture) {
+                            (false, Some(t)) => *image_of_texture.entry(t).or_insert_with(|| {
+                                let (width, height, rgba) = scene.texture_rgba(t, frame)?;
+                                images.push(render::Image {
+                                    width,
+                                    height,
+                                    rgba,
+                                });
+                                Some(images.len() - 1)
+                            }),
                             _ => None,
                         };
-                        if image.is_none() {
-                            untextured += 1;
+                        if !flat && image.is_none() {
+                            if texture.is_none() {
+                                no_layers += 1;
+                            } else {
+                                undecodable += 1;
+                            }
                         }
                         for t in d.triangles(&part.indices) {
                             let v = t.map(|i| &vb.vertices[i as usize]);
@@ -385,10 +409,20 @@ fn mesh_cmd(cmd: MeshCmd) -> Result<()> {
                 bail!("no triangles matched");
             }
             let view = render::View::parse(&view)?;
-            let rgba = render::render(&tris, &images, size, view);
+            let mut lines = Vec::new();
+            if bones {
+                for skel in &scene.skeletons {
+                    for (i, b) in skel.iter().enumerate().skip(1) {
+                        if b.parent as usize != i {
+                            lines.push([skel[b.parent as usize].position(), b.position()]);
+                        }
+                    }
+                }
+            }
+            let rgba = render::render(&tris, &images, &lines, size, view);
             write_png(&out, size, size, &rgba)?;
             println!(
-                "rendered {} triangles with {} textures ({untextured} draws untextured) to {}",
+                "rendered {} triangles with {} textures to {} (untextured draws: {no_layers} empty material, {undecodable} undecodable texture)",
                 tris.len(),
                 images.len(),
                 out.display()
@@ -590,6 +624,8 @@ fn tex_cmd(cmd: TexCmd) -> Result<()> {
                             write_png(&out.join(png_name(ci, t)), t.width, t.height, &rgba)?;
                             ok += 1;
                         }
+                        // Animated placeholders are exported below, frame by frame.
+                        Err(_) if t.is_animated() => {}
                         Err(e) => {
                             eprintln!("skip: {e}");
                             failed += 1;
@@ -597,7 +633,29 @@ fn tex_cmd(cmd: TexCmd) -> Result<()> {
                     }
                 }
             }
-            println!("wrote {ok} PNGs to {} ({failed} skipped)", out.display());
+            let mut frames_written = 0;
+            for (ci, c) in dbl
+                .chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.kind == ANIMATED_TEXTURE_CHUNK)
+            {
+                let anim = mtr_formats::texture::AnimatedTexture::parse(c.data)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for (fi, t) in anim.frames.iter().enumerate() {
+                    if !seen.insert(t.pixel_offset) {
+                        continue;
+                    }
+                    let name = png_name(ci, t)
+                        .replace(".png", &format!("_tex{}_f{fi:03}.png", anim.texture));
+                    write_png(&out.join(name), t.width, t.height, &anim.decode_frame(fi)?)?;
+                    frames_written += 1;
+                }
+            }
+            println!(
+                "wrote {ok} PNGs and {frames_written} animated frames to {} ({failed} skipped)",
+                out.display()
+            );
         }
         TexCmd::Scan { dir } => {
             let mut files = Vec::new();
@@ -606,9 +664,63 @@ fn tex_cmd(cmd: TexCmd) -> Result<()> {
             let mut formats: BTreeMap<u32, (usize, String)> = BTreeMap::new();
             let (mut total, mut decoded, mut sets, mut animated) = (0usize, 0usize, 0usize, 0usize);
             let mut problems = Vec::new();
+            let (mut anim_chunks, mut anim_frames, mut anim_images, mut orphans, mut size_mismatch) =
+                (0usize, 0usize, 0usize, 0usize, 0usize);
             for f in &files {
                 let bytes = read_file(f)?;
                 let dbl = Dbl::parse(&bytes)?;
+                // Animated chunks, checked against the file's placeholders.
+                let placeholders: Vec<_> = dbl
+                    .chunks
+                    .iter()
+                    .filter(|c| c.kind == TEXTURE_CHUNK)
+                    .filter_map(|c| TextureSet::parse(c.data).ok())
+                    .flat_map(|s| s.textures.into_iter().filter(|t| t.is_animated()))
+                    .collect();
+                let mut covered = std::collections::BTreeSet::new();
+                for c in dbl
+                    .chunks
+                    .iter()
+                    .filter(|c| c.kind == ANIMATED_TEXTURE_CHUNK)
+                {
+                    anim_chunks += 1;
+                    let a = match mtr_formats::texture::AnimatedTexture::parse(c.data) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            problems.push(format!("{}: animated: {e}", f.display()));
+                            continue;
+                        }
+                    };
+                    match placeholders.iter().find(|t| t.index as u32 == a.texture) {
+                        Some(ph) => {
+                            covered.insert(a.texture);
+                            if a.frames
+                                .iter()
+                                .any(|fr| (fr.width, fr.height) != (ph.width, ph.height))
+                            {
+                                size_mismatch += 1;
+                            }
+                        }
+                        None => problems.push(format!(
+                            "{}: animated chunk names texture {} which is not a placeholder",
+                            f.display(),
+                            a.texture
+                        )),
+                    }
+                    anim_images += a.unique_images();
+                    for i in 0..a.frames.len() {
+                        match a.decode_frame(i) {
+                            Ok(_) => anim_frames += 1,
+                            Err(e) => {
+                                problems.push(format!("{}: animated frame {i}: {e}", f.display()))
+                            }
+                        }
+                    }
+                }
+                orphans += placeholders
+                    .iter()
+                    .filter(|t| !covered.contains(&(t.index as u32)))
+                    .count();
                 for c in dbl.chunks.iter().filter(|c| c.kind == TEXTURE_CHUNK) {
                     sets += 1;
                     let set = match TextureSet::parse(c.data) {
@@ -642,8 +754,12 @@ fn tex_cmd(cmd: TexCmd) -> Result<()> {
                 }
             }
             println!(
-                "{sets} texture sets, {total} textures, {decoded} decoded, {animated} animated (no inline pixels), {} problems",
+                "{sets} texture sets, {total} textures, {decoded} decoded, {animated} animated placeholders, {} problems",
                 problems.len()
+            );
+            println!(
+                "animated chunks: {anim_chunks}, {anim_frames} frames ({anim_images} distinct images) decoded; \
+                 placeholders without a chunk: {orphans}; frame size != placeholder size: {size_mismatch}"
             );
             println!("\nformat   count  example");
             for (fmt, (n, ex)) in &formats {
@@ -802,6 +918,8 @@ fn dbl_cmd(cmd: DblCmd) -> Result<()> {
 }
 
 const MATERIAL_CHUNK: u16 = 0x67;
+const ANIMATED_TEXTURE_CHUNK: u16 = 0x87;
+const SKINNED_MESH_CHUNK: u16 = 0x23;
 const MODEL_MATERIALS_CHUNK: u16 = 0x29;
 
 /// Everything in one .dbl that is needed to texture its meshes.
@@ -813,10 +931,30 @@ struct Scene<'a> {
     meshes: Vec<Vec<mtr_formats::mesh::Model>>,
     /// One entry per 0x29 chunk, in file order.
     model_lists: Vec<Vec<Vec<u32>>>,
+    /// Skeletons found after the models in 0x23 chunks.
+    skeletons: Vec<Vec<mtr_formats::skeleton::Bone>>,
+    /// Animated textures (0x87), keyed by their placeholder's texture index.
+    animated: std::collections::BTreeMap<u32, mtr_formats::texture::AnimatedTexture<'a>>,
+}
+
+impl Scene<'_> {
+    /// Decodes texture `index`; animated placeholders use `frame` (wrapping).
+    fn texture_rgba(&self, index: u16, frame: usize) -> Option<(u32, u32, Vec<u8>)> {
+        let set = self.textures.as_ref()?;
+        let info = set.textures.get(index as usize)?;
+        if info.is_animated() {
+            let anim = self.animated.get(&(index as u32))?;
+            let f = frame % anim.frames.len().max(1);
+            let t = anim.frames.get(f)?;
+            return Some((t.width, t.height, anim.decode_frame(f).ok()?));
+        }
+        Some((info.width, info.height, set.decode_rgba(info).ok()?))
+    }
 }
 
 fn load_scene(bytes: &[u8]) -> Result<Scene<'_>> {
     use mtr_formats::{dbl::Dbl, material, mesh, texture::TextureSet};
+    use std::collections::BTreeMap;
     let dbl = Dbl::parse(bytes)?;
     let mut s = Scene {
         textures: None,
@@ -824,6 +962,8 @@ fn load_scene(bytes: &[u8]) -> Result<Scene<'_>> {
         materials: Vec::new(),
         meshes: Vec::new(),
         model_lists: Vec::new(),
+        animated: BTreeMap::new(),
+        skeletons: Vec::new(),
     };
     let mut material_chunks = 0;
     for c in &dbl.chunks {
@@ -834,6 +974,10 @@ fn load_scene(bytes: &[u8]) -> Result<Scene<'_>> {
                     s.textures = Some(TextureSet::parse(c.data)?);
                 }
             }
+            ANIMATED_TEXTURE_CHUNK => {
+                let a = mtr_formats::texture::AnimatedTexture::parse(c.data)?;
+                s.animated.insert(a.texture, a);
+            }
             MATERIAL_CHUNK => {
                 material_chunks += 1;
                 s.materials = material::parse_materials(c.data)?;
@@ -841,7 +985,14 @@ fn load_scene(bytes: &[u8]) -> Result<Scene<'_>> {
             MODEL_MATERIALS_CHUNK => s
                 .model_lists
                 .push(material::parse_model_texture_lists(c.data)?),
-            k if is_mesh_chunk(k) => s.meshes.push(mesh::parse_models(c.data)?),
+            k if is_mesh_chunk(k) => {
+                s.meshes.push(mesh::parse_models(c.data)?);
+                if k == SKINNED_MESH_CHUNK {
+                    if let Some(sk) = mtr_formats::skeleton::parse_skeleton(c.data)? {
+                        s.skeletons.push(sk);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -999,6 +1150,98 @@ fn mat_cmd(cmd: MatCmd) -> Result<()> {
             println!("  {} from models with no geometry; others:", empty.len());
             for p in other.iter().take(10) {
                 println!("  list  {p}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn skel_cmd(cmd: SkelCmd) -> Result<()> {
+    use mtr_formats::{dbl::Dbl, skeleton::parse_skeleton};
+    use std::collections::BTreeMap;
+    match cmd {
+        SkelCmd::List { file } => {
+            let bytes = read_file(&file)?;
+            let dbl = Dbl::parse(&bytes)?;
+            for (ci, c) in dbl
+                .chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.kind == SKINNED_MESH_CHUNK)
+            {
+                let Some(bones) = parse_skeleton(c.data)? else {
+                    println!("chunk {ci}: no skeleton");
+                    continue;
+                };
+                println!("chunk {ci}: {} bones", bones.len());
+                // Depth = number of parent hops to record 0 (guarding against cycles).
+                for (i, b) in bones.iter().enumerate() {
+                    let (mut depth, mut p) = (0, i);
+                    while p != 0 && depth < bones.len() {
+                        p = bones[p].parent as usize;
+                        depth += 1;
+                    }
+                    let [x, y, z] = b.position();
+                    println!(
+                        "  {i:>3} {:indent$}{:<16} grp {:>2} {}  pos ({x:>7.3}, {y:>7.3}, {z:>7.3})",
+                        "",
+                        b.name,
+                        b.group,
+                        if b.percent > 0 { format!("{:>3}%", b.percent) } else { "    ".into() },
+                        indent = depth * 2
+                    );
+                }
+            }
+        }
+        SkelCmd::Scan { dir } => {
+            let mut files = Vec::new();
+            collect_dbls(&dir, &mut files)?;
+            files.sort();
+            let (mut chunks, mut with, mut bones_total, mut max_err, mut worst) =
+                (0, 0, 0, 0f32, String::new());
+            let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut problems = Vec::new();
+            for f in &files {
+                let bytes = read_file(f)?;
+                let dbl = Dbl::parse(&bytes)?;
+                let rel = f.strip_prefix(&dir).unwrap_or(f).display().to_string();
+                for c in dbl.chunks.iter().filter(|c| c.kind == SKINNED_MESH_CHUNK) {
+                    chunks += 1;
+                    match parse_skeleton(c.data) {
+                        Ok(None) => {}
+                        Ok(Some(bones)) => {
+                            with += 1;
+                            bones_total += bones.len();
+                            *sizes.entry(bones.len() / 50 * 50).or_default() += 1;
+                            for b in &bones {
+                                // How far bind × inverse_bind is from identity.
+                                let mut err = 0f32;
+                                for i in 0..4 {
+                                    for j in 0..4 {
+                                        let v: f32 = (0..4)
+                                            .map(|k| b.bind[i][k] * b.inverse_bind[k][j])
+                                            .sum();
+                                        err = err.max((v - if i == j { 1.0 } else { 0.0 }).abs());
+                                    }
+                                }
+                                if err > max_err {
+                                    max_err = err;
+                                    worst = format!("{rel} {:?}", b.name);
+                                }
+                            }
+                        }
+                        Err(e) => problems.push(format!("{rel}: {e}")),
+                    }
+                }
+            }
+            println!(
+                "{chunks} 0x23 chunks, {with} with skeletons, {bones_total} bones, {} problems",
+                problems.len()
+            );
+            println!("bone counts (bucketed by 50): {sizes:?}");
+            println!("largest |bind × inverse_bind − I|: {max_err:.4} ({worst})");
+            for p in problems.iter().take(15) {
+                println!("  PROBLEM {p}");
             }
         }
     }

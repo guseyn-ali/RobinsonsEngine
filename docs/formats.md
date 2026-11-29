@@ -72,8 +72,8 @@ Chunk = 0x40-byte header + data
 |---|---|---|---|
 | 0x0082 | 1183 | 832 | ✅ texture set (below) |
 | 0x0104 | 690 | 0.1 | texture name → index table (`backpack.01` → 1 …) |
-| 0x0023 | 190 | 96 | ✅ meshes (skinned characters and most world geometry), followed by skeleton data (not decoded) |
-| 0x0087 | 121 | 41 | large; animation? |
+| 0x0023 | 190 | 96 | ✅ meshes (skinned characters and most world geometry), then a skeleton in 170 of them (below) |
+| 0x0087 | 121 | 41 | ✅ animated / swappable textures (below) |
 | 0x0060 | 27 | 36 | world-only; collision or scene data? |
 | 0x0022 | 265 | 30 | ✅ static meshes (below) |
 | 0x0280 | 26 | 10 | world-only |
@@ -88,7 +88,8 @@ Run `mtr dbl scan <game dir>` for the full table.
 
 ## ✅ Texture set — `.dbl` chunk `0x82`
 
-8,026 textures: 7,905 decode, 121 are animated placeholders, 0 errors.
+8,026 textures: 7,905 decode directly; the other 121 are animated placeholders whose frames
+are in `0x87` chunks (below). 0 errors.
 Reader: `crates/mtr-formats/src/texture.rs`.
 
 ```
@@ -111,7 +112,7 @@ Reader: `crates/mtr-formats/src/texture.rs`.
 | 0x1A | RGBA5551 with real cut-out alpha | leaf mask correct |
 | 0x1C | RGBA32 | |
 
-Flags: `0x40` = animated (`*_atx.tga`, pixel_offset 0, frames stored elsewhere — not yet found);
+Flags: `0x40` = animated placeholder (`*_atx.tga`, pixel_offset 0, frames in a `0x87` chunk);
 `0x4000` = unknown, every case is 256×128.
 
 Alpha uses the PS2 range: 0x80 = opaque. Decoders double it, clamped to 255.
@@ -154,8 +155,7 @@ Vertex layouts seen: position only; + colour; + colour + UV; + normal ± colour 
 a second UV set (lightmaps?); skinned = position + blend + normal + colour + UV (± UV2).
 UVs follow D3D convention (V down); the OBJ exporter flips them.
 
-Still open: what the extra parts are, the render-group flags, bone palettes, and the skeleton
-data after the models in `0x23` chunks.
+Still open: what the extra parts are, the render-group flags, and how bone palettes map draws to bones.
 
 ## ✅ Materials — `.dbl` chunks `0x67` and `0x29`
 
@@ -181,9 +181,67 @@ layer of every material the model uses — probably a preload list. They match t
 10,285 of 10,430 models. Exceptions: the 139 models with no geometry, and 6 crate /
 ground-break models that list one extra texture (likely a damaged version swapped in at runtime).
 
-Still open: the layer flag bytes and colour word, the render-group flags, and animated
-(`_ATX`) textures. Those have no pixels in the file (Wilbur's body uses one), so they show
-untextured for now.
+Still open: the layer flag bytes and colour word, and the render-group flags.
+
+Draws whose material has no layers render untextured. In every file checked that is the only
+cause (`mtr mesh png` reports it), so those surfaces are presumably vertex-coloured or invisible.
+
+## ✅ Skeletons — tail of `.dbl` chunk `0x23`
+
+Reader: `crates/mtr-formats/src/skeleton.rs`. `mtr skel scan` parses all 170 skeletons (8,045
+bones, up to 219 per character) with 0 problems. Checked by eye with `mtr mesh png --bones`:
+on Wilbur, joints land on the hips, knees, ankles, spine, neck, head, face and fingers, in front
+and side views.
+
+There is no header: bone records start where the last model ends and run to the end of the
+chunk (before the `0xEE` padding). 20 `0x23` chunks have no skeleton.
+
+```
+Bone (0xF0 bytes)
+0x00 f32[16] bind           bone -> model space; row-major, translation in the last row (D3D)
+0x40 f32[16] inverse_bind   inverse of bind; exact to ~0.005 except one bone (ant_fly "bone1")
+0x80 u32 first_child        0 = none
+0x84 u32, 0x8A u16          unknown
+0xA0 f32[4]                 bounding sphere?
+0xB0 char[16] name          truncated ("unscale thighle", "ol calfleft-40")
+0xC0 u32                    unknown link; not the next sibling
+0xC4 u32 parent             record 0 is the root
+0xC8 u8 group               body-part group: 1 root/body, 2 spine, 3 head, 8/9 right leg/foot,
+                            10/11 left leg/foot, 14 twist, 23 face, 31 helper bones
+0xC9 u8 index               the bone's own index; in record 0, the bone count
+0xCB u8 percent             NN on "ol <bone>-NN" helper bones (probably a blend weight)
+```
+
+- Parents don't always come before their children (e.g. `Chain2`).
+- Some rigs are flat: the receptionist robot's arm segments are all parented to `main`.
+- Rigs include helper bones: `unscale <bone>` and `ol <bone>-NN`, probably for scale
+  compensation and partial-follow twist.
+
+Still open: animation data (not found yet), how draws' bone palettes (part offset `0x30`) select
+bones, and the unknown fields above.
+
+## ✅ Animated textures — `.dbl` chunk `0x87`
+
+Reader: `AnimatedTexture` in `crates/mtr-formats/src/texture.rs`. `mtr tex scan` checks all of
+them: 121 chunks, one for each of the 121 `_atx` placeholders; 5,097 frames (1,122 distinct
+images) decode; every frame matches its placeholder's size; 0 problems.
+
+```
+0x00 u32 0
+0x04 u16 33   u16 33     same in every chunk: probably ms per frame (30 fps)
+0x0C u32 frame_count
+0x10 u32 texture         the placeholder's index in the file's texture set
+0x18 frame_count × 0x48-byte texture record (same layout as chunk 0x82),
+     offsets relative to this chunk
+```
+
+- Frames with identical pixels share data, so repeated records encode holds: one animation
+  has 241 frames but only 3 images.
+- Not all are animations. Some hold alternate looks picked at runtime: Wilbur's
+  `WilburQuilt_00_ATX` has 4 shirts (`mtr mesh png --frame N` shows each), and the generic kids
+  have outfit variants. How the game chooses a frame is still unknown.
+- The `.AuxImageAttr` text files next to many `.dbl`s are per-texture import settings
+  (`FilterType`, `TwoSidedFaces`, `RealTimeLit`, `MipMapping`, per-platform formats), not frames.
 
 ## ❓ Binary formats still to decode
 
