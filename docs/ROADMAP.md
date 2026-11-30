@@ -83,7 +83,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   string tables are readable.
 
 ### F2: Scripts `.sx`: bytecode and disassembler  ⭐ critical path
-- **Status:** open · **Size:** XL · **Depends:** F1
+- **Status:** in progress, stage 1 (Antigravity, branch ai/F2-sx-opcodes) · **Size:** XL · **Depends:** F1
 - **Touches:** `formats/src/sx.rs` (or `sx_ops.rs`), `tool/src/sx.rs`
 - **Inputs:** 247 loose `.sx` files under `data/` (930,560 bytecode bytes across 5,731
   functions). Bytecode is `u16` words (`0x68..s44`), with 1:1 8-byte line/debug records
