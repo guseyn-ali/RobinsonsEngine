@@ -2,6 +2,7 @@ mod anim;
 mod common;
 mod dbl;
 mod hog;
+mod light;
 mod mat;
 mod mesh;
 mod render;
@@ -62,6 +63,11 @@ enum Cmd {
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
+    },
+    /// Work with lights (0x200) and locators (0x201)
+    Light {
+        #[command(subcommand)]
+        cmd: light::LightCmd,
     },
 }
 
@@ -210,5 +216,6 @@ fn main() -> Result<()> {
         Cmd::Skel { cmd } => skel::run(cmd),
         Cmd::Anim { cmd } => anim::run(cmd),
         Cmd::World { cmd } => world::run(cmd),
+        Cmd::Light { cmd } => light::run(cmd),
     }
 }

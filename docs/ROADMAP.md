@@ -93,7 +93,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   and the doc lists the opcodes understood so far.
 
 ### F3: Lights `0x200` and locators `0x201`
-- **Status:** open · **Size:** S
+- **Status:** done (Antigravity, branch ai/F3-lights) · **Size:** S
 - **Touches:** new `formats/src/light.rs`, `tool` (world command group)
 - **Inputs:** `0x200` has names like `ingamelight_002`, colours, position, radius.
   `0x201` has named locators like `locator_frankie_platform`.

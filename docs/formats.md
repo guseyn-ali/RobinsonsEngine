@@ -517,3 +517,41 @@ With these rules, all 24 real levels open in play mode. The other two level fold
 aren't playable levels: `actionfigureviewer` (the action figure viewer) and `digdug` (a list
 of digging spots). In each of these 24 levels, a 3-second walk from the spawn keeps the player
 on the ground.
+
+## Lights and locators
+
+* Lights (`0x200`): 🔍 partly understood
+* Locators (`0x201`): ✅ decoded and tested
+* Reader: [`crates/mtr-formats/src/light.rs`](../crates/mtr-formats/src/light.rs)
+
+Evidence: `mtr light scan` parses all **27 `0x200` chunks (162 lights: 60 point, 66 directional, 36 ambient)** and all **25 `0x201` chunks (362 locators)** with **0 problems**. Locator positions were cross-checked against `mtr world list` node coordinates and inspected by eye in `mtr-viewer --screenshot` across three levels (`a1_robinson` `locator_frankie_platform` above `MR_platform_riser`, `a1_egypt` `LOC_sandDoor_up`/`LOC_sandDoor_down` bracketing `Door5`, and `a2_prometheus` `chain1_vomitTarget` next to `ANIM_CHAINS_HOT_1`).
+
+### Lights (`0x200`)
+
+Header: `u16 count`, `u16 version` (`9` in every shipped file), followed by `count × u32` offsets (`align16(4 + count × 4) + i × 0xD0`). Each `0xD0`-byte record:
+
+| Offset | Type | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | `f32[4]` | `color` | RGBA; alpha is `0.0` in all 162 records |
+| `0x10` | `f32[4]` | `color2` | Identical to `color` in all 162 records |
+| `0x20` | `f32[3]` | `position` | Level-space `(x, y, z)` |
+| `0x2C` | `f32[3]` | `position2` | Identical to `position` in all 162 records |
+| `0x38` | `f32[3]` | `direction` | Unit vector (`(0, 0, 1)` when unused) |
+| `0x44` | `f32[6]` | `reserved_44` | All `0.0` in all 162 records |
+| `0x5C` | `u32` | `kind` | `0` = point, `4` = directional, `5` = ambient |
+| `0x60` | `f32[9]` | `params` | `+0x68` typically `0.1`; `+0x70`/`+0x74` = `1.0`; `+0x78`/`+0x7C` non-zero only on point lights |
+| `0x84` | `u32` | `flags_84` | `0x70` in all 162 records |
+| `0x88` | `char[72]` | `name` | NUL-terminated ASCII name, NUL-padded |
+
+### Locators (`0x201`)
+
+Header: `u16 count`, `u16 version` (`1` in every shipped file), followed by `count × u32` offsets (`offs[0] = 4 + count × 4`). Each record is variable-length, 4-byte aligned with `0xEE` padding:
+
+| Offset | Type | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | `f32[3]` | `position` | Level-space `(x, y, z)` |
+| `0x0C` | `char[]` | `name` | NUL-terminated ASCII name, padded with `0xEE` |
+
+**Still open:**
+* Why `0x200` stores duplicate `color2`/`position2` slots, and what `reserved_44` and `flags_84` (`0x70`) represent.
+* Exact meaning of the `params` floats at `0x60..0x84` (likely attenuation/range/intensity parameters, especially `+0x68`, `+0x78`, `+0x7C` on point lights).
