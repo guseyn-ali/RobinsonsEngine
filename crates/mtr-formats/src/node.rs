@@ -137,7 +137,11 @@ pub fn parse_nodes(data: &[u8]) -> Result<Vec<Node>, NodeError> {
 /// a box or a marker. A `.dbl`-named model with real geometry (the transmogrifier
 /// keeps a full copy) is drawn. `triangles` is the model's part-0 triangle count.
 pub fn is_placeholder(model_name: &str, triangles: usize) -> bool {
-    model_name.to_ascii_lowercase().ends_with(".dbl") && triangles <= 100
+    // Named after the file it stands in for: `objects/HavocGloveSeal.dbl`, or a path
+    // without the extension (`objects/pickup_battery` in a1_robinsonhouse_ext).
+    let n = model_name.to_ascii_lowercase();
+    let path_like = n.ends_with(".dbl") || n.contains('/') || n.contains('\\');
+    path_like && triangles <= 100
 }
 
 #[cfg(test)]
@@ -204,5 +208,7 @@ mod tests {
         assert!(is_placeholder("objects/HavocGloveSeal.dbl", 12));
         assert!(!is_placeholder("objects/transmogrifier.dbl", 2319));
         assert!(!is_placeholder("DiningChairShape->seat", 12));
+        assert!(is_placeholder("objects/pickup_battery", 12));
+        assert!(!is_placeholder("polySurfaceShape12", 12));
     }
 }

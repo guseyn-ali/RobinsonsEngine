@@ -456,3 +456,64 @@ a2_oldtown2, a3_industries) have only `LightBloom.var`. The syntax is
 - **`lightbloom`:** `Threshold` (0–255) is applied to the plain colour, `ShiftPixels` is the
   blur spread, and the strength is `Brightness × Iterations`. `OffsetPixels` and `FullScreen`
   are unused. The viewer only reads this file when there is no `tonemapping.var`.
+- **Exposure cap:** the game's textures are low-range, so the measured average brightness of a
+  dark view (hedges, shade) would boost the bright pass several times over, and plain grey
+  stone would glow. The viewer caps the exposure at 1.5×. Before the cap, a1_robinsonhouse_ext's
+  concrete stairs came out as a blue-white sheen.
+
+## Pickups (viewer, `crates/mtr-viewer/src/pickups.rs`)
+
+Pickups are object nodes (kind `0x27`, once `0x3f`) whose stand-in model is named after the
+pickup's file. The name is a path, sometimes without `.dbl` (`objects/pickup_battery`). The
+same stand-in box is also borrowed by trigger and effect markers (kind `0x31`) and characters
+(`0x37`), so the node kind decides what's a pickup. Stand-ins are now recognised by any
+path-like model name with at most 100 triangles, with or without the extension.
+
+The pickups placed in levels:
+
+| Level | Pickups |
+| --- | --- |
+| a1_robinsonhouse_ext | 14 batteries |
+| a2_altfuture | 8 batteries |
+| a2_oldtown2 | 6 batteries (named `Energy…`) |
+
+`digdug` and `a1_robinson_storage` only use pickup files as markers (kind `0x31`).
+
+The viewer loads each pickup's own model from `data_dx/objects`, spins and bobs it, and collects
+it when it is within 1.2 m of the middle of Wilbur's body. The window title shows the count per
+kind. The level's spawn point now also accepts a node named `startPosition`
+(a1_robinsonhouse_ext).
+
+## Layered draws and depth
+
+Levels draw the same triangles several times with different materials. The base layers are
+solid, and later layers are blended by vertex alpha, like a terrain splat. In
+a1_robinsonhouse_ext, `Stair_baseShape Merged` draws light concrete, then dark concrete, then a
+metal layer with vertex alpha 0/115/255, all over the same 195 triangles. The depth test must
+therefore accept equal depth (Direct3D's default `LESSEQUAL`), so that each later pass paints
+over the earlier one. A strict test makes them flicker.
+
+The viewer also uses reversed depth (near = 1, far = 0, test `GREATER_EQUAL`), so nearby
+surfaces don't fight at a distance in large levels. A model placed twice with an identical
+transform, as `Stair_base` is, is drawn once.
+
+## Spawn points
+
+The viewer starts the player at the best-ranked spawn node:
+
+1. `Start_Position`, `startPosition` or `Starting_Position`
+2. `STARTPOS`
+3. `WILBUR_START…`
+4. `WILBUR`
+5. `telspawn_wilbur_on` (a2_robinson's teleporter pad)
+6. `CheckPoint1` (a2_altfuture)
+
+Four levels have no such node: a2_altfuture_warehouse, a2_altfuture_warehouse2,
+a2_magma_interior and a3_industries. In those, the player starts on the walkable collision
+triangle nearest the area-weighted middle of the level's floor. The game itself presumably
+places the player from its scripts or from the level it was entered from.
+
+With these rules, all 24 real levels open in play mode. The other two level folders
+aren't playable levels: `actionfigureviewer` (the action figure viewer) and `digdug` (a list
+of digging spots). In each of these 24 levels, a 3-second walk from the spawn keeps the player
+on the ground.

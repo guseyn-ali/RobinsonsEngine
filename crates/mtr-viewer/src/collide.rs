@@ -204,6 +204,31 @@ impl CollisionWorld {
 
     /// The highest walkable surface under (p.x, p.z) whose height is within
     /// [p.y - down, p.y + up], with its normal.
+    /// A standing spot for levels with no spawn node: the centre of the walkable triangle
+    /// closest (horizontally) to the area-weighted middle of all walkable floor, raised a
+    /// little so the player settles onto it.
+    pub fn central_floor(&self) -> Option<Vec3> {
+        let floors: Vec<(Vec3, f32)> = self
+            .tris
+            .iter()
+            .filter(|t| t.walkable())
+            .map(|t| ((t.a + t.b + t.c) / 3.0, (t.b - t.a).cross(t.c - t.a).length() * 0.5))
+            .filter(|(_, area)| *area > 0.05)
+            .collect();
+        let total: f32 = floors.iter().map(|f| f.1).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let mid = floors.iter().fold(Vec3::ZERO, |acc, (c, a)| acc + *c * *a) / total;
+        floors
+            .iter()
+            .min_by(|x, y| {
+                let d = |p: Vec3| Vec2::new(p.x - mid.x, p.z - mid.z).length_squared();
+                d(x.0).total_cmp(&d(y.0))
+            })
+            .map(|(c, _)| *c + Vec3::Y * 0.3)
+    }
+
     pub fn floor(&self, p: Vec3, up: f32, down: f32) -> Option<(f32, Vec3)> {
         let q = Vec2::new(p.x, p.z);
         self.near(q, q)

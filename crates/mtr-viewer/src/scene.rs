@@ -92,6 +92,18 @@ pub struct Scene {
     /// level space. The level collision (0x280) leaves them out; the game presumably
     /// collides with their meshes at run time.
     pub prop_triangles: Vec<[[f32; 3]; 3]>,
+    /// Level nodes that stand in for an object loaded from its own file.
+    pub placeholders: Vec<Placeholder>,
+}
+
+/// A level node drawn with a stand-in box that names the real object's file.
+#[derive(Clone, Debug)]
+pub struct Placeholder {
+    pub node: String,
+    /// The stand-in model's name: the object's file, e.g. `objects/pickup_battery`.
+    pub model: String,
+    pub kind: u32,
+    pub pos: [f32; 3],
 }
 
 /// Node kind of loose props: furniture and other objects the player bumps into.
@@ -103,10 +115,14 @@ pub const PROP_KIND: u32 = 0x27;
 pub fn spawn_rank(name: &str) -> Option<u8> {
     let n = name.to_ascii_lowercase();
     match n.as_str() {
-        "start_position" => Some(0),
+        "start_position" | "startposition" | "starting_position" => Some(0),
         "startpos" => Some(1),
         _ if n.starts_with("wilbur_start") => Some(2),
         "wilbur" => Some(3),
+        // a2_robinson: Wilbur's teleporter pad.
+        "telspawn_wilbur_on" => Some(4),
+        // a2_altfuture: the first checkpoint.
+        "checkpoint1" => Some(5),
         _ => None,
     }
 }
@@ -233,12 +249,26 @@ impl Scene {
                 .iter()
                 // Spawn markers have their own small models, which the game never draws.
                 .filter(|n| spawn_rank(&n.name).is_none())
+                // The same model placed twice with the same transform (a1_robinsonhouse_ext's
+                // `Stair_base`) would draw its blended layers twice.
+                .enumerate()
+                .filter(|(i, n)| {
+                    !nodes[..*i]
+                        .iter()
+                        .any(|m| m.model == n.model && m.transform == n.transform)
+                })
+                .map(|(_, n)| n)
                 .filter_map(|n| {
                     let m = models.get(n.model as usize)?;
                     let tris = m.parts.first().map_or(0, |p| {
                         p.draws.iter().map(|d| d.triangles(&p.indices).len()).sum()
                     });
-                    (!is_placeholder(&m.name, tris)).then_some((n.model as usize, Some(n)))
+                    // `…_fadein` models (only a1_robinsonhouse_ext's `Stair_base1Shape_fadein`)
+                    // overlap the real geometry a few centimetres off; presumably the game
+                    // shows them only while something fades in.
+                    let fade_in = m.name.to_ascii_lowercase().ends_with("_fadein");
+                    (!is_placeholder(&m.name, tris) && !fade_in)
+                        .then_some((n.model as usize, Some(n)))
                 })
                 .collect(),
             None => (0..models.len()).map(|i| (i, None)).collect(),
@@ -381,8 +411,25 @@ impl Scene {
                 })
                 .collect()
         });
+        let placeholders = nodes.as_ref().map_or_else(Vec::new, |ns| {
+            ns.iter()
+                .filter_map(|n| {
+                    let m = models.get(n.model as usize)?;
+                    let tris = m.parts.first().map_or(0, |p| {
+                        p.draws.iter().map(|d| d.triangles(&p.indices).len()).sum()
+                    });
+                    is_placeholder(&m.name, tris).then(|| Placeholder {
+                        node: n.name.clone(),
+                        model: m.name.clone(),
+                        kind: n.kind as u32,
+                        pos: n.position(),
+                    })
+                })
+                .collect()
+        });
         let collision = collision_batches(&collision_objects);
         Ok(Scene {
+            placeholders,
             prop_triangles,
             collision,
             collision_objects,
@@ -466,6 +513,9 @@ mod tests {
         assert_eq!(spawn_rank("WILBUR_START_POSITIO"), Some(2));
         assert_eq!(spawn_rank("WILBUR"), Some(3));
         assert_eq!(spawn_rank("CP2_Start"), None);
+        assert_eq!(spawn_rank("Starting_Position"), Some(0));
+        assert_eq!(spawn_rank("CheckPoint1"), Some(5));
+        assert_eq!(spawn_rank("CheckPoint2"), None);
         assert_eq!(spawn_rank("wilburroom_mesh"), None);
         let nodes = vec![
             ("WILBUR".to_string(), [1.0, 0.0, 0.0], 0.0),

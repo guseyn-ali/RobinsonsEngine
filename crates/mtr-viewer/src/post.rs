@@ -47,9 +47,14 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2125, 0.7154, 0.0721));
 }
 
+// The game's art is low-range, so a dark view (hedges, shade) would otherwise be exposed
+// several times over and everything mid-grey would bloom. Capping the boost keeps the
+// bloom to what is actually bright on screen.
+const MAX_EXPOSURE: f32 = 1.5;
+
 fn exposure() -> f32 {
     let lum = textureLoad(b, vec2<i32>(0, 0), 0).r;
-    return p.key / (lum + 0.001);
+    return min(p.key / (lum + 0.001), MAX_EXPOSURE);
 }
 
 // a = scene, b = previous adapted luminance. Log-average over a 16×16 grid, then move the

@@ -12,6 +12,7 @@
 
 mod cast;
 mod collide;
+mod pickups;
 mod look;
 mod post;
 mod gpu;
@@ -237,7 +238,10 @@ impl Camera {
 
     fn view_proj(&self, aspect: f32) -> Mat4 {
         let near = (self.speed * 0.01).clamp(0.003, 0.1);
-        Mat4::perspective_rh(self.fov.to_radians(), aspect, near, self.far)
+        // Reversed depth (near maps to 1, far to 0): floating-point depth then keeps its
+        // precision far away, so surfaces a few centimetres apart in big levels (stairs over
+        // terrain) don't fight. The renderer clears depth to 0 and keeps the greater value.
+        Mat4::perspective_rh(self.fov.to_radians(), aspect, self.far, near)
             * Mat4::look_at_rh(self.pos, self.pos + self.forward(), Vec3::Y)
     }
 }
@@ -317,9 +321,10 @@ fn main() -> Result<()> {
     }
     if let Some(p) = &play {
         println!(
-            "playing as {} at {:.2?}; {} collision triangles",
+            "playing as {} at {:.2?} ({}); {} collision triangles",
             p.model_name,
             p.player.pos.to_array(),
+            p.spawn_name,
             p.world.tris.len()
         );
     }
@@ -329,9 +334,10 @@ fn main() -> Result<()> {
     } else {
         load_level_cast(&cli.file, &scene)
     };
+    let pickups = load_level_pickups(&cli.file, &scene);
 
     if let Some(out) = &cli.screenshot {
-        return screenshot(&scene, &cli, clip, out, play, &cast);
+        return screenshot(&scene, &cli, clip, out, play, &cast, &pickups);
     }
 
     let music = start_music(&cli);
@@ -347,6 +353,8 @@ fn main() -> Result<()> {
         fly,
         cast,
         cast_time: 0.0,
+        pickups,
+        collected: Default::default(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -384,8 +392,50 @@ fn upload_cast(r: &mut gpu::Renderer, cast: &[cast::CastMember]) {
     }
 }
 
-fn posed_cast(cast: &[cast::CastMember], seconds: f32) -> Vec<Vec<scene::GpuVertex>> {
-    cast.iter().flat_map(|m| m.posed(seconds)).collect()
+/// Uploads the cast, then the pickups, as one list of animated models.
+fn upload_movers(r: &mut gpu::Renderer, cast: &[cast::CastMember], pickups: &[pickups::Pickup]) {
+    upload_cast(r, cast);
+    let mut bases: Vec<(*const Scene, usize)> = Vec::new();
+    for p in pickups {
+        let key = std::rc::Rc::as_ptr(&p.scene);
+        let known = bases.iter().find(|b| b.0 == key).map(|b| b.1);
+        let base = r.add_cast_member(&p.scene, known);
+        if known.is_none() {
+            bases.push((key, base));
+        }
+    }
+}
+
+/// Vertices for [`upload_movers`]' list at `seconds`.
+fn posed_movers(
+    cast: &[cast::CastMember],
+    pickups: &[pickups::Pickup],
+    seconds: f32,
+) -> Vec<Vec<scene::GpuVertex>> {
+    cast.iter()
+        .flat_map(|m| m.posed(seconds))
+        .chain(pickups.iter().flat_map(|p| p.posed(seconds)))
+        .collect()
+}
+
+/// The level's pickups, at their nodes.
+fn load_level_pickups(file: &Path, scene: &Scene) -> Vec<pickups::Pickup> {
+    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let Some(root) = music::game_root(&file) else {
+        return Vec::new();
+    };
+    let (list, notes) = pickups::load_pickups(&root, &scene.placeholders);
+    if !list.is_empty() {
+        let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+        for p in &list {
+            *kinds.entry(&p.kind).or_default() += 1;
+        }
+        println!("pickups: {kinds:?}");
+    }
+    for n in notes {
+        eprintln!("pickups: {n}");
+    }
+    list
 }
 
 /// The background, fog and bloom settings next to the level file (`--plain` for none).
@@ -441,7 +491,9 @@ fn screenshot(
     out: &PathBuf,
     mut play: Option<play::Play>,
     cast: &[cast::CastMember],
+    pickups: &[pickups::Pickup],
 ) -> Result<()> {
+    let mut pickups: Vec<pickups::Pickup> = pickups.to_vec();
     let (w, h) = parse_size(&cli.size)?;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let (_adapter, device, queue) = pollster::block_on(gpu::device_for(&instance, None))?;
@@ -449,8 +501,7 @@ fn screenshot(
     r.look = level_look(cli);
     r.show_collision = cli.collision;
     r.update_vertices(&scene.posed_vertices(clip, cli.time));
-    upload_cast(&mut r, cast);
-    r.update_cast_vertices(&posed_cast(cast, cli.walk));
+    upload_movers(&mut r, cast, &pickups);
     let mut cam = Camera::frame(scene, cli);
     if let Some(p) = play.as_mut() {
         // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
@@ -463,8 +514,13 @@ fn screenshot(
             [KeyCode::KeyW].into()
         };
         let steps = (cli.walk * 60.0).round() as usize;
+        let mut got = 0;
         for _ in 0..steps {
             p.step(1.0 / 60.0, intent_from_keys(&keys, &cam));
+            got += pickups::collect(&mut pickups, p.player.pos).len();
+        }
+        if !pickups.is_empty() {
+            println!("collected {got} of {} pickups", pickups.len());
         }
         // Let the animation settle into the current motion for a moment.
         p.step(
@@ -483,6 +539,7 @@ fn screenshot(
         r.update_actor_vertices(&p.posed_actor());
         cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
     }
+    r.update_cast_vertices(&posed_movers(cast, &pickups, cli.walk));
     cam.fov = r.look.fov;
     r.eye = cam.pos.to_array();
     let rgba = r.screenshot(w, h, cam.view_proj(w as f32 / h as f32))?;
@@ -525,6 +582,9 @@ struct App {
     /// The level's characters and their animation clock (seconds).
     cast: Vec<cast::CastMember>,
     cast_time: f32,
+    pickups: Vec<pickups::Pickup>,
+    /// Pickups collected so far, by kind.
+    collected: std::collections::BTreeMap<String, u32>,
 }
 
 impl App {
@@ -540,8 +600,21 @@ impl App {
             None => name,
         };
         if self.play.is_some() && !self.fly {
+            let got: Vec<String> = self
+                .collected
+                .iter()
+                .map(|(k, n)| {
+                    let total = self.pickups.iter().filter(|p| &p.kind == k).count();
+                    format!("{k} {n}/{total}")
+                })
+                .collect();
+            let got = if got.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", got.join(", "))
+            };
             return format!(
-                "{name} — WASD walk, Shift run, Space jump, click + mouse to look, F free camera"
+                "{name}{got} — WASD walk, Shift run, Space jump, click + mouse to look, F free camera"
             );
         }
         match self.clip {
@@ -584,8 +657,8 @@ impl ApplicationHandler for App {
         let mut renderer = gpu::Renderer::new(device, queue, config.format, &self.scene);
         renderer.look = level_look(&self.cli);
         renderer.show_collision = self.cli.collision;
-        upload_cast(&mut renderer, &self.cast);
-        renderer.update_cast_vertices(&posed_cast(&self.cast, 0.0));
+        upload_movers(&mut renderer, &self.cast, &self.pickups);
+        renderer.update_cast_vertices(&posed_movers(&self.cast, &self.pickups, 0.0));
         let mut camera = Camera::frame(&self.scene, &self.cli);
         if let Some(p) = &self.play {
             renderer.set_actor(p.actor());
@@ -698,15 +771,24 @@ impl ApplicationHandler for App {
                 // Cap the step so a stall (e.g. dragging the window) doesn't jump the camera.
                 let dt = now.duration_since(s.last_frame).as_secs_f32().min(0.1);
                 s.last_frame = now;
-                if !self.cast.is_empty() {
+                if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
-                    s.renderer
-                        .update_cast_vertices(&posed_cast(&self.cast, self.cast_time));
+                    s.renderer.update_cast_vertices(&posed_movers(
+                        &self.cast,
+                        &self.pickups,
+                        self.cast_time,
+                    ));
                 }
                 match self.play.as_mut() {
                     Some(p) if !self.fly => {
                         let intent = intent_from_keys(&s.keys, &s.camera);
                         p.step(dt, intent);
+                        for (kind, _) in pickups::collect(&mut self.pickups, p.player.pos) {
+                            let n = self.collected.entry(kind.clone()).or_default();
+                            *n += 1;
+                            let left = self.pickups.iter().filter(|q| q.kind == kind && !q.taken).count();
+                            println!("picked up {kind}: {n} ({left} left)");
+                        }
                         s.renderer.update_actor_vertices(&p.posed_actor());
                         // Orbit: keep the camera from looking too far under or over him.
                         s.camera.pitch = s.camera.pitch.clamp(-0.5, 1.3);

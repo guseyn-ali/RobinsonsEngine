@@ -267,7 +267,12 @@ impl Renderer {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: opaque,
-                    depth_compare: wgpu::CompareFunction::Less,
+                    // Or-equal, like Direct3D's default LESSEQUAL: levels draw the same
+                    // triangles several times with different materials (base, then blended
+                    // layers), and each later pass must paint over the earlier one; a strict
+                    // test makes the equal depths flicker. Greater because depth is reversed
+                    // (see the camera's projection).
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -511,7 +516,7 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,

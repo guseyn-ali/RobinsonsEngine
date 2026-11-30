@@ -25,6 +25,8 @@ pub struct Play {
     motion: Motion,
     clip_time: f32,
     pub model_name: String,
+    /// The node the player started at, or a note that none was found.
+    pub spawn_name: String,
 }
 
 fn motion_slot(m: Motion) -> usize {
@@ -72,9 +74,16 @@ impl Play {
         if level.collision_objects.is_empty() {
             return Ok(None);
         }
-        let Some(spawn) = crate::scene::find_spawn(&level.node_positions) else {
-            return Ok(None);
-        };
+        let world = CollisionWorld::with_props(&level.collision_objects, &level.prop_triangles);
+        // A named spawn node, else a spot on the floor near the middle of the level.
+        let (spawn_pos, spawn_facing, spawn_name) =
+            match crate::scene::find_spawn(&level.node_positions) {
+                Some(n) => (Vec3::from(n.1), n.2, n.0.clone()),
+                None => match world.central_floor() {
+                    Some(p) => (p, 0.0, "middle of the level's floor".to_string()),
+                    None => return Ok(None),
+                },
+            };
         let file = std::fs::canonicalize(level_file).unwrap_or_else(|_| level_file.to_path_buf());
         let root =
             crate::music::game_root(&file).context("can't find the game folder above the level")?;
@@ -101,8 +110,7 @@ impl Play {
         let clip = |action: &str| actor.find_action(action);
         let clips = [clip("STANCE"), clip("WALK"), clip("RUN"), clip("JUMPSMALL")];
 
-        let world = CollisionWorld::with_props(&level.collision_objects, &level.prop_triangles);
-        let mut player = Player::new(Vec3::from(spawn.1), spawn.2);
+        let mut player = Player::new(spawn_pos, spawn_facing);
         player.settle(&world);
         Ok(Some(Play {
             player,
@@ -112,6 +120,7 @@ impl Play {
             motion: Motion::Idle,
             clip_time: 0.0,
             model_name: model,
+            spawn_name,
         }))
     }
 
