@@ -20,7 +20,7 @@ arm, one `pub mod` line).
 | Level music, level look (`.var`), `WorldDatabase.txt` | ✅ |
 | Viewer: render levels, play as Wilbur (walk/run/jump), collision, bloom/fog | ✅ working |
 | Viewer: characters standing in levels | 🔍 4 levels, hand-made name table |
-| Viewer: pickups | 🔍 in progress (owner, uncommitted) |
+| Viewer: pickups (batteries in 3 levels; spin, bob, collect on touch) | ✅ |
 | Scripts `.sx` (game logic), particles, sound effects, cutscenes, UI, video | ❓ not started |
 
 Without the `.sx` scripts we have levels you can walk around, but no game: no doors,
