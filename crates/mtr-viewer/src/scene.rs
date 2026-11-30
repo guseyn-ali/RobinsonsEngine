@@ -25,7 +25,12 @@ pub struct GpuVertex {
     /// 1.0 when `normal` is real (shade it); 0.0 for geometry with no normals, whose
     /// lighting is already baked into the vertex colour (levels, sky).
     pub lit: f32,
+    /// 1.0 when distance fog applies; 0.0 for the sky and distant backdrops.
+    pub fog: f32,
 }
+
+/// Scene node flag on the sky dome and far backdrops, which the fog leaves alone.
+pub const NODE_SKY: u32 = 0x200;
 
 /// A decoded RGBA8 texture.
 pub struct Image {
@@ -42,7 +47,30 @@ pub struct Batch {
     pub bones: Option<Vec<usize>>,
     /// Index into [`Scene::images`].
     pub image: Option<usize>,
+    pub blend: Blend,
+    /// Back faces are culled (draw-group flag [`GROUP_CULL`]); otherwise two-sided.
+    pub cull: bool,
 }
+
+/// Draw-group flag (group record +0x00) on single-sided geometry.
+pub const GROUP_CULL: u32 = 0x08;
+
+/// How a batch combines with what is already drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    /// Solid, with alpha-to-coverage cut-outs.
+    #[default]
+    Opaque,
+    /// Mixed by texture alpha × vertex alpha: shadow decals, whose vertex alpha fades
+    /// them out towards the edges.
+    Alpha,
+    /// Added to what is behind: glass and reflections (node flag [`NODE_GLASS`]), whose
+    /// texture is black where nothing is reflected.
+    Additive,
+}
+
+/// Scene node flag on windows, glass and reflection shells.
+pub const NODE_GLASS: u32 = 0x04;
 
 pub struct Scene {
     pub batches: Vec<Batch>,
@@ -60,7 +88,14 @@ pub struct Scene {
     /// Level collision (chunk 0x280), one untextured batch per surface type,
     /// coloured so the types can be told apart.
     pub collision: Vec<Batch>,
+    /// Triangles of the level's props (nodes of kind [`PROP_KIND`]: tables, chairs, vases),
+    /// level space. The level collision (0x280) leaves them out; the game presumably
+    /// collides with their meshes at run time.
+    pub prop_triangles: Vec<[[f32; 3]; 3]>,
 }
+
+/// Node kind of loose props: furniture and other objects the player bumps into.
+pub const PROP_KIND: u32 = 0x27;
 
 /// How a node name ranks as the player's spawn point, best first. Levels name it
 /// `Start_Position`, `STARTPOS`, `WILBUR_START_POSITIO` (cut to the name field's length)
@@ -110,6 +145,7 @@ fn collision_batches(objects: &[collision::CollisionObject]) -> Vec<Batch> {
                 color: surface_colour(t.surface()),
                 normal: t.normal,
                 lit: 1.0,
+                fog: 1.0,
             });
         }
     }
@@ -119,6 +155,8 @@ fn collision_batches(objects: &[collision::CollisionObject]) -> Vec<Batch> {
             vertices,
             bones: None,
             image: None,
+            blend: Blend::Opaque,
+            cull: false,
         })
         .collect()
 }
@@ -207,6 +245,7 @@ impl Scene {
         };
 
         let mut batches = Vec::new();
+        let mut prop_triangles = Vec::new();
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for (mi, node) in placements {
             let m = &models[mi];
@@ -224,10 +263,12 @@ impl Scene {
                     .groups
                     .get(d.group as usize)
                     .and_then(|g| materials.get(g.material as usize));
-                // In levels, draws with an empty material are editor/helper surfaces
-                // (occluders, portals, blockers): flat white or magenta panels the game
-                // does not show.
-                if node.is_some() && material.is_some_and(|m| m.layers.is_empty()) {
+                // In levels, empty materials (no layers) are used two ways. Editor/helper
+                // surfaces (occluders, portals, help volumes) have no normals: flat white or
+                // magenta panels the game does not show. Real untextured geometry (fridge
+                // trim, couch backs, room panels) has normals and is drawn plain and lit.
+                let has_normals = vb.vertices.first().is_some_and(|v| v.normal.is_some());
+                if node.is_some() && material.is_some_and(|m| m.layers.is_empty()) && !has_normals {
                     continue;
                 }
                 let texture = material.and_then(|mat| mat.base_texture());
@@ -260,14 +301,43 @@ impl Scene {
                             color: v.color.map_or([1.0; 4], d3dcolor_to_rgba),
                             normal: normal.unwrap_or([0.0, 1.0, 0.0]),
                             lit: if normal.is_some() { 1.0 } else { 0.0 },
+                            fog: if node.is_some_and(|n| n.flags as u32 & NODE_SKY != 0) {
+                                0.0
+                            } else {
+                                1.0
+                            },
                         });
                         if skinned {
                             bones.push(part.vertex_bone(d, v).unwrap_or(0));
                         }
                     }
                 }
+                if node.is_some_and(|n| n.kind as u32 == PROP_KIND) {
+                    prop_triangles.extend(
+                        vertices
+                            .chunks_exact(3)
+                            .map(|t| [t[0].position, t[1].position, t[2].position]),
+                    );
+                }
                 if !vertices.is_empty() {
+                    let blend = if node.is_some_and(|n| n.flags as u32 & NODE_GLASS != 0) {
+                        Blend::Additive
+                    } else if node.is_some() && vertices.iter().any(|v| v.color[3] < 0.99) {
+                        Blend::Alpha
+                    } else {
+                        Blend::Opaque
+                    };
+                    // Not enabled: the flag's meaning is unconfirmed, and culling showed no
+                    // difference in a1_robinson with the right winding.
+                    let cull = false
+                        && node.is_some()
+                        && part
+                            .groups
+                            .get(d.group as usize)
+                            .is_some_and(|g| g.flags as u32 & GROUP_CULL != 0);
                     batches.push(Batch {
+                        cull,
+                        blend,
                         vertices,
                         bones: skinned.then_some(bones),
                         image,
@@ -313,6 +383,7 @@ impl Scene {
         });
         let collision = collision_batches(&collision_objects);
         Ok(Scene {
+            prop_triangles,
             collision,
             collision_objects,
             actions,

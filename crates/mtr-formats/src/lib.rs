@@ -12,4 +12,5 @@ pub mod mesh;
 pub mod node;
 pub mod skeleton;
 pub mod texture;
+pub mod var;
 pub mod worlddb;

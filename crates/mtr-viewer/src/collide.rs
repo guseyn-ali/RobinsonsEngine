@@ -117,6 +117,31 @@ impl CollisionWorld {
         Self::from_tris(tris)
     }
 
+    /// Level collision plus extra solid triangles (props), whose normals are worked out
+    /// from the winding and turned to face up, so their tops can be stood on.
+    pub fn with_props(objects: &[CollisionObject], props: &[[[f32; 3]; 3]]) -> Self {
+        let mut world = Self::new(objects);
+        if props.is_empty() {
+            return world;
+        }
+        let mut tris = std::mem::take(&mut world.tris);
+        tris.extend(props.iter().filter_map(|t| {
+            let [a, b, c] = t.map(Vec3::from);
+            let n = (b - a).cross(c - a);
+            if n.length_squared() < 1e-12 {
+                return None;
+            }
+            let n = n.normalize();
+            Some(Tri {
+                a,
+                b,
+                c,
+                n: if n.y < 0.0 { -n } else { n },
+            })
+        }));
+        Self::from_tris(tris)
+    }
+
     pub fn from_tris(tris: Vec<Tri>) -> Self {
         let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for t in &tris {

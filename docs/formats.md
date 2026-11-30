@@ -371,3 +371,88 @@ images) decode; every frame matches its placeholder's size; 0 problems.
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
 - `.dba` sound banks, `.mdb`, `.cut`, `.var`, `.sc`/`.sc7`/`.sct`/`.sdt`, `.fnt`.
+
+## Level characters (viewer, `crates/mtr-viewer/src/cast.rs`)
+
+Character nodes in a level's `0x60` table point at shared placeholder boxes. For example, `franny`,
+`unclelazlo` and `grandpabud` all use the Grandpa Bud box, so the box doesn't say who
+stands there. The node name does. The viewer maps node names to model files in `data_dx/characters`:
+a hand-made table keyed by the name with trailing digits and `_N` removed (`zumzat_3` → `zumzats`,
+`dimitri2` → `spike_hi`). The game's own mapping is presumably in its scripts, which aren't
+decoded.
+
+The viewer picks the animation file by scanning every `.mdb` in `data/{characters,avatars,objects}`.
+Only files that animate at least half of the model's skeleton bones are considered. Those are
+ranked by:
+
+1. A file named after the node or the model (`frogbass.mdb` for `Frog_Bass`,
+   `encounterNPClazlo.mdb` for `unclelazlo`).
+2. A file that has a `…Stance` clip.
+3. Bone coverage.
+
+Bone names alone can't decide: all human characters share one biped rig, so they match about
+equally (55–65%). The bones no file ever animates are helper bones (`ol …`, `olxyz …`,
+`unscale …`), presumably driven at run time.
+
+The idle clip is the one mapped to the `STANCE` action, else a clip named `…Stance` or `…idle`.
+A character with neither stays in its bind pose. Spike's `STANCE` is `Spike__Hiding`, a
+two-frame clip with no tracks.
+
+Characters are placed in 4 levels: a1_robinson (24), a2_robinson (19), a3_robinson (14) and
+a1_robinson_trainroom (1). Other levels name their characters differently, and the table doesn't
+cover them yet.
+
+## Props, glass, decals and untextured geometry (viewer)
+
+- **Props.** Nodes of kind `0x27` are loose props: tables, chairs, vases and food. They are
+  often articulated (`DiningChair11seat`, `…chairback`). The level collision (`0x280`) leaves them
+  out; a1_robinson has no collision triangles at the dining table. The viewer adds the props'
+  render triangles to the collision world, turning their normals to face up, so the player
+  bumps into furniture and can stand on it. The 11 `0x284` chunks look like small convex hulls
+  (vertex, face and edge tables). They aren't decoded yet and may be the game's own prop shapes.
+- **Glass.** Node flag `0x04` marks windows, glass and reflection shells (`dr_window1`,
+  `N_Foyer_glass`, `teletube_reflect*`). Their texture is often plain black (`black.tga`), and
+  their vertex alpha is 0xFF. Drawing them additively makes them see-through, which matches the
+  black texture: black means nothing is reflected. The dining room window then shows the
+  garden outside.
+- **Decals.** Shadow decals (`shadow_diningtable`, `dimitri_shadow*`) also use `black.tga`. Their
+  vertex alpha runs from 0 to 0x7C, so they are blended by texture alpha × vertex alpha. Any level
+  draw with vertex alpha below 1 is treated this way, without writing depth.
+- **Empty materials.** Materials with no layers are used two ways:
+  - Helpers (occluders, help volumes, in a1_robinson materials 225, 240 and 170) have no
+    normals and are hidden.
+  - Real untextured geometry (fridge trim, couch backs, a dining room panel; material 1) has
+    normals and is drawn plain and lit.
+
+## Level look: `scene.var`, `tonemapping.var`, `LightBloom.var`
+
+Every level folder has a plain-text `scene.var`. Twelve have a `tonemapping.var` and 13 have a
+`LightBloom.var`; eight have both. Five levels (a2_altfuture, a2_lizzy_boss, a2_oldtown,
+a2_oldtown2, a3_industries) have only `LightBloom.var`. The syntax is
+`context <name>` … `Key value` … `end`, with `#` comments. Numbers can be written `1.` or
+`.75`, and flags as `True`/`False` or `0`/`1` (parser: `mtr_formats::var`).
+
+- **`scene`:**
+  - `clearColorR/G/B` (0–255) is the background colour.
+  - Linear fog runs from `fogNear` to `fogFar` (metres) towards `fogColorR/G/B`. `fogDensity`
+    is always 1 in the files, which suggests linear rather than exponential fog.
+  - `baseFOV` is the field of view (65 in every level). The viewer uses it as the vertical angle.
+  - `clipNear`/`clipFar`, `fadeSpan`, `defaultShutdownDistance`, `deathPlaneY` and
+    `fallToDeathDistance` are not used yet. `clipFar` (75) is shorter than `fogFar`, so the game
+    presumably streams or fades distant geometry.
+- **Scene node flag `0x200`** marks the sky dome and far backdrops (`skydome_*`,
+  `city_facade*`). The viewer leaves them out of the fog.
+- **`tonemapping`:** the key names are those of the DirectX SDK's HDRLighting sample, and the
+  viewer follows that sample's formulas:
+  - The log-average luminance is measured each frame and adapted towards at
+    `AdaptationSpeed`.
+  - Exposure is `MiddleGrayKey / luminance`.
+  - The bright pass is `max(c·exposure − BrightPassThreshold, 0)`, then `c / (BrightPassOffset + c)`.
+  - The bright pass is blurred at quarter resolution, with a spread of `BloomSize`, and added
+    with a strength of `BloomBrightness × BloomScale × BloomAmount`.
+  - `ToneAmount` mixes in the Reinhard tone-mapped image. Only three files set it, so the
+    viewer treats a missing value as 0. Full tone mapping of these low-range textures would
+    grey them out.
+- **`lightbloom`:** `Threshold` (0–255) is applied to the plain colour, `ShiftPixels` is the
+  blur spread, and the strength is `Brightness × Iterations`. `OffsetPixels` and `FullScreen`
+  are unused. The viewer only reads this file when there is no `tonemapping.var`.

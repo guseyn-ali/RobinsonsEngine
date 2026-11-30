@@ -1,0 +1,371 @@
+//! The level's cast: characters standing at their scene nodes, playing an idle animation.
+//!
+//! Character nodes point at shared placeholder boxes (`franny`, `unclelazlo` and
+//! `grandpabud` all use the Grandpa Bud box), so the *node name* says who it is. Which model
+//! file a name means comes from the hand-made table below, read off the names; the game's
+//! own mapping is presumably in its scripts. Which animation file goes with a model is not
+//! guessed: every `.mdb` lists the bones it animates, and the one whose bone names best
+//! match the model's skeleton is used.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use anyhow::Result;
+use mtr_formats::{anim, dbl::Dbl};
+
+use crate::scene::{GpuVertex, Scene};
+
+/// Node name (lower case, trailing digits and `_N` removed) -> model file in
+/// `data_dx/characters`, without extension.
+const CHARACTERS: &[(&str, &str)] = &[
+    ("grandpabud", "GrandpaBud_low"),
+    ("unclelazlo", "Lazlo_Hi"),
+    ("unclegaston", "UncleGaston_low"),
+    ("unclejoe", "Unclejoe_Hi"),
+    ("uncleart", "UncleArt_low"),
+    ("auntbilly", "AuntBilly_Hi"),
+    ("tallulah", "Tallulah_Hi"),
+    ("franny", "franny_Hi"),
+    ("carl", "carl_low"),
+    ("spike", "spike_hi"),
+    ("dimitri", "spike_hi"),
+    ("zumzat", "zumzats"),
+    ("frog_frankie", "Frankie_Hi"),
+    ("frog_drum", "Frankie_Hi"),
+    ("frog_bass", "Frankie_Hi"),
+    ("frog_piano", "Frankie_Hi"),
+    ("frog_gen", "Frankie_Hi"),
+    ("cornelius", "Cornelius_Hi"),
+    ("lizzy", "lizzy_low"),
+    ("doris", "Doris_Hi"),
+];
+
+/// Share of the model's skeleton bones the chosen `.mdb` must animate.
+const MIN_BONE_MATCH: f32 = 0.5;
+/// Key time units per second.
+const TICKS_PER_SECOND: f32 = 300.0;
+
+/// `zumzat_3` -> `zumzat`, `spike1` -> `spike`, `Frog_Gen2` -> `frog_gen`.
+pub fn base_name(node: &str) -> String {
+    let n = node.to_ascii_lowercase();
+    n.trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end_matches('_')
+        .to_string()
+}
+
+/// The model file for a node name, if it names a known character.
+pub fn model_for(node: &str) -> Option<&'static str> {
+    let base = base_name(node);
+    CHARACTERS.iter().find(|(n, _)| *n == base).map(|(_, m)| *m)
+}
+
+/// How well an animation file's bones cover a skeleton: matched / skeleton bones.
+pub fn bone_match(skeleton: &[String], anim_bones: &HashSet<String>) -> f32 {
+    if skeleton.is_empty() {
+        return 0.0;
+    }
+    let hits = skeleton
+        .iter()
+        .filter(|b| anim_bones.contains(b.as_str()))
+        .count();
+    hits as f32 / skeleton.len() as f32
+}
+
+pub struct CastMember {
+    pub node: String,
+    pub model: String,
+    pub anim_file: String,
+    pub pos: [f32; 3],
+    pub facing: f32,
+    pub scene: Rc<Scene>,
+    clip: Option<usize>,
+    /// Start offset so identical characters don't move in lockstep.
+    phase: f32,
+}
+
+impl CastMember {
+    /// Vertices posed at `time` seconds, turned to face `facing` and placed at `pos`.
+    pub fn posed(&self, time: f32) -> Vec<Vec<GpuVertex>> {
+        let end = self.clip.map_or(1.0, |c| self.scene.clip_end(c).max(1.0));
+        let t = (time * TICKS_PER_SECOND + self.phase) % end;
+        place(
+            self.scene.posed_vertices(self.clip, t),
+            self.pos,
+            self.facing,
+        )
+    }
+}
+
+/// Rotates model-space vertices (facing +Z) to `facing` around Y and moves them to `pos`.
+pub fn place(batches: Vec<Vec<GpuVertex>>, pos: [f32; 3], facing: f32) -> Vec<Vec<GpuVertex>> {
+    let (s, c) = facing.sin_cos();
+    let turn = |v: [f32; 3]| [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+    batches
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|v| {
+                    let p = turn(v.position);
+                    GpuVertex {
+                        position: [p[0] + pos[0], p[1] + pos[1], p[2] + pos[2]],
+                        normal: turn(v.normal),
+                        ..v
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+struct AnimFile {
+    path: PathBuf,
+    /// Lower-case names of the bones it animates.
+    bones: HashSet<String>,
+    /// Whether any clip is a standing idle (named `…Stance`).
+    has_stance: bool,
+}
+
+fn is_stance(clip: &str) -> bool {
+    clip.to_ascii_lowercase().ends_with("stance")
+}
+
+/// Every `.mdb` in the game's character/avatar/object folders, with its bone names.
+fn animation_files(root: &Path) -> Vec<AnimFile> {
+    let mut out = Vec::new();
+    for dir in ["characters", "avatars", "objects"] {
+        let Ok(entries) = std::fs::read_dir(root.join("data").join(dir)) else {
+            continue;
+        };
+        for p in entries.flatten().map(|e| e.path()) {
+            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mdb")) {
+                continue;
+            }
+            let file = (|| -> Result<AnimFile> {
+                let bytes = std::fs::read(&p)?;
+                let dbl = Dbl::parse(&bytes)?;
+                let c = dbl
+                    .chunks
+                    .iter()
+                    .find(|c| c.kind == 0x100)
+                    .ok_or_else(|| anyhow::anyhow!("no 0x100"))?;
+                let set = anim::parse_animations(c.data)?;
+                Ok(AnimFile {
+                    path: p.clone(),
+                    has_stance: set.anims.iter().any(|a| is_stance(&a.name)),
+                    bones: set
+                        .bones
+                        .into_iter()
+                        .map(|b| b.name.to_ascii_lowercase())
+                        .collect(),
+                })
+            })();
+            if let Ok(file) = file {
+                out.push(file);
+            }
+        }
+    }
+    out
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        })
+}
+
+/// Words in a node name that can name its animation file: `Frog_Bass` -> `frogbass`,
+/// `frog`, `bass`; `unclelazlo` -> `unclelazlo`, `lazlo`.
+fn name_keys(node: &str) -> Vec<String> {
+    let base = base_name(node);
+    let mut keys = vec![base.replace('_', "")];
+    keys.extend(base.split('_').map(str::to_string));
+    for prefix in ["uncle", "aunt"] {
+        if let Some(rest) = base.strip_prefix(prefix) {
+            keys.push(rest.to_string());
+        }
+    }
+    keys.retain(|k| k.len() >= 3);
+    keys
+}
+
+/// How strongly an animation file's name matches a node: 2 for the whole name
+/// (`frogbass.mdb` for `Frog_Bass`), 1 for a word of it (`encounterNPClazlo.mdb` for
+/// `unclelazlo`), 0 otherwise.
+pub fn name_match(node: &str, anim_file: &str) -> u8 {
+    let stem = anim_file.to_ascii_lowercase();
+    let stem = stem.trim_end_matches(".mdb");
+    let stem = stem.strip_prefix("encounternpc").unwrap_or(stem);
+    let keys = name_keys(node);
+    if keys.first().is_some_and(|k| k == stem) {
+        2
+    } else if keys
+        .iter()
+        .any(|k| stem == k || (stem.len() >= 4 && k.starts_with(stem)))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Loads the characters for a level's nodes. Returns the cast plus notes about any node
+/// that names a character but could not be loaded (missing file, no matching animations).
+///
+/// The animation file is the one named after the node (see [`name_match`]) among those
+/// that animate at least [`MIN_BONE_MATCH`] of the model's bones, else the one that
+/// animates the most of them: many characters share bone names, so bones alone can't tell
+/// Lazlo's file from Spike's.
+pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMember>, Vec<String>) {
+    let mut notes = Vec::new();
+    let wanted: Vec<_> = nodes
+        .iter()
+        .filter_map(|n| model_for(&n.0).map(|m| (n, m)))
+        .collect();
+    if wanted.is_empty() {
+        return (Vec::new(), notes);
+    }
+    let anims = animation_files(root);
+    let dir = root.join("data_dx").join("characters");
+    // Model file -> (bytes, skeleton bone names), loaded once.
+    let mut models: BTreeMap<&str, Option<(Vec<u8>, Vec<String>)>> = BTreeMap::new();
+    // (model, animation file) -> scene, loaded once.
+    let mut scenes: BTreeMap<(&str, Option<usize>), Option<Rc<Scene>>> = BTreeMap::new();
+    let mut cast = Vec::new();
+    for (i, (node, model)) in wanted.into_iter().enumerate() {
+        let entry = models.entry(model).or_insert_with(|| {
+            let Some(path) = find_file(&dir, &format!("{model}.dbl")) else {
+                notes.push(format!("{model}: model file not found"));
+                return None;
+            };
+            let bytes = std::fs::read(&path).ok()?;
+            let bare = Scene::load(&bytes, None, None).ok()?;
+            let skeleton = bare
+                .skeleton
+                .as_ref()
+                .map(|s| s.iter().map(|b| b.name.to_ascii_lowercase()).collect())
+                .unwrap_or_default();
+            Some((bytes, skeleton))
+        });
+        let Some((bytes, skeleton)) = entry.as_ref() else {
+            continue;
+        };
+        let file_name = |a: usize| {
+            anims[a]
+                .path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        // Rank: named after the node or model (`dimitri` uses Spike's), then has a stance clip, then bone coverage.
+        let pick = anims
+            .iter()
+            .enumerate()
+            .map(|(a, f)| {
+                (
+                    a,
+                    bone_match(skeleton, &f.bones),
+                    name_match(&node.0, &file_name(a)).max(name_match(model, &file_name(a))),
+                    f.has_stance,
+                )
+            })
+            .filter(|&(_, score, _, _)| score >= MIN_BONE_MATCH)
+            .max_by(|x, y| (x.2, x.3, x.1).partial_cmp(&(y.2, y.3, y.1)).unwrap())
+            .map(|(a, score, _, _)| (a, score));
+        if pick.is_none() && !skeleton.is_empty() {
+            notes.push(format!(
+                "{}: no animation file fits {model}; shown unanimated",
+                node.0
+            ));
+        }
+        let scene = scenes
+            .entry((model, pick.map(|p| p.0)))
+            .or_insert_with(|| {
+                let mdb = pick.and_then(|(a, _)| std::fs::read(&anims[a].path).ok());
+                Scene::load(bytes, mdb.as_deref(), None).ok().map(Rc::new)
+            })
+            .clone();
+        let Some(scene) = scene else {
+            notes.push(format!("{}: {model} failed to load", node.0));
+            continue;
+        };
+        let anim_file = pick.map_or_else(
+            || "none".to_string(),
+            |(a, score)| format!("{} ({:.0}% of bones)", file_name(a), score * 100.0),
+        );
+        // Idle: the STANCE action, else a clip named `…Stance`, else one named like an idle;
+        // with none, the bind pose.
+        let names = scene.clip_names();
+        let clip = scene
+            .find_action("STANCE")
+            .or_else(|| names.iter().position(|n| is_stance(n)))
+            .or_else(|| {
+                names
+                    .iter()
+                    .position(|n| n.to_ascii_lowercase().contains("idle"))
+            });
+        let anim_file = match clip {
+            Some(c) => format!("{anim_file}, clip {}", scene.clip_names()[c]),
+            None => anim_file,
+        };
+        cast.push(CastMember {
+            node: node.0.clone(),
+            model: model.to_string(),
+            anim_file,
+            pos: node.1,
+            facing: node.2,
+            scene,
+            clip,
+            phase: i as f32 * 37.0,
+        });
+    }
+    (cast, notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_names_map_to_models() {
+        assert_eq!(base_name("zumzat_3"), "zumzat");
+        assert_eq!(base_name("spike1"), "spike");
+        assert_eq!(base_name("Frog_Gen2"), "frog_gen");
+        assert_eq!(model_for("dimitri2"), Some("spike_hi"));
+        assert_eq!(model_for("Frog_Piano"), Some("Frankie_Hi"));
+        assert_eq!(model_for("unclelazlo"), Some("Lazlo_Hi"));
+        assert_eq!(model_for("WalkTrigger_lazlo"), None);
+        assert_eq!(model_for("cannon3"), None);
+    }
+
+    #[test]
+    fn bone_match_is_the_share_of_skeleton_bones_animated() {
+        let skel: Vec<String> = ["main", "body", "head", "tail"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let anim: HashSet<String> = ["main", "body", "head", "wing"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(bone_match(&skel, &anim), 0.75);
+        assert_eq!(bone_match(&[], &anim), 0.0);
+    }
+
+    #[test]
+    fn animation_files_named_after_the_node_win() {
+        assert_eq!(name_match("Frog_Bass", "frogbass.mdb"), 2);
+        assert_eq!(name_match("Frog_Bass", "frog.mdb"), 1);
+        assert_eq!(name_match("unclelazlo", "encounterNPClazlo.mdb"), 1);
+        assert_eq!(name_match("grandpabud", "grandpa.mdb"), 1);
+        assert_eq!(name_match("spike2", "spike.mdb"), 2);
+        assert_eq!(name_match("franny", "spike.mdb"), 0);
+    }
+}

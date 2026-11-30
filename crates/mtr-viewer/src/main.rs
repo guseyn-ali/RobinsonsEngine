@@ -10,7 +10,10 @@
 //! Everywhere: [ ] previous/next clip (models) · P pause · M mute music · C collision view ·
 //! Esc releases the mouse, again to quit. Levels play their own music track.
 
+mod cast;
 mod collide;
+mod look;
+mod post;
 mod gpu;
 mod music;
 mod play;
@@ -18,7 +21,7 @@ mod player;
 mod scene;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -69,6 +72,12 @@ struct Cli {
     /// Camera distance as a multiple of the model's size (or metres, with --at)
     #[arg(long)]
     zoom: Option<f32>,
+    /// Ignore the level's scene.var/tonemapping.var (no fog, bloom or sky colour)
+    #[arg(long)]
+    plain: bool,
+    /// Leave out the level's characters
+    #[arg(long)]
+    no_cast: bool,
     /// Centre the camera on the scene node with this name (levels default to Start_Position)
     #[arg(long)]
     at: Option<String>,
@@ -131,6 +140,8 @@ struct Camera {
     /// Movement speed in world units per second.
     speed: f32,
     far: f32,
+    /// Vertical field of view, degrees.
+    fov: f32,
 }
 
 /// Radians of turn per pixel of mouse movement.
@@ -166,6 +177,7 @@ impl Camera {
             pitch: cli.pitch.to_radians(),
             speed,
             far: (distance + radius * 4.0).max(10.0),
+            fov: 60.0,
         };
         cam.pos = target - cam.forward() * distance;
         cam
@@ -225,7 +237,7 @@ impl Camera {
 
     fn view_proj(&self, aspect: f32) -> Mat4 {
         let near = (self.speed * 0.01).clamp(0.003, 0.1);
-        Mat4::perspective_rh(60f32.to_radians(), aspect, near, self.far)
+        Mat4::perspective_rh(self.fov.to_radians(), aspect, near, self.far)
             * Mat4::look_at_rh(self.pos, self.pos + self.forward(), Vec3::Y)
     }
 }
@@ -278,7 +290,7 @@ fn main() -> Result<()> {
     );
 
     // Levels with a spawn point and collision open as Wilbur, unless --fly.
-    let play = if cli.fly {
+    let mut play = if cli.fly {
         None
     } else {
         match play::Play::load(&cli.file, &scene) {
@@ -289,6 +301,20 @@ fn main() -> Result<()> {
             }
         }
     };
+    // --at in play mode: start at that node instead of the level's spawn point.
+    if let (Some(p), Some(at)) = (play.as_mut(), cli.at.as_deref()) {
+        match scene
+            .node_positions
+            .iter()
+            .find(|n| n.0.eq_ignore_ascii_case(at))
+        {
+            Some(n) => {
+                p.player = player::Player::new(glam::Vec3::from(n.1), n.2);
+                p.player.settle(&p.world);
+            }
+            None => eprintln!("no node named {at}"),
+        }
+    }
     if let Some(p) = &play {
         println!(
             "playing as {} at {:.2?}; {} collision triangles",
@@ -298,8 +324,14 @@ fn main() -> Result<()> {
         );
     }
 
+    let cast = if cli.no_cast {
+        Vec::new()
+    } else {
+        load_level_cast(&cli.file, &scene)
+    };
+
     if let Some(out) = &cli.screenshot {
-        return screenshot(&scene, &cli, clip, out, play);
+        return screenshot(&scene, &cli, clip, out, play, &cast);
     }
 
     let music = start_music(&cli);
@@ -313,9 +345,65 @@ fn main() -> Result<()> {
         music,
         play,
         fly,
+        cast,
+        cast_time: 0.0,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// The level's characters, placed at their nodes. Problems are reported, not fatal.
+fn load_level_cast(file: &Path, scene: &Scene) -> Vec<cast::CastMember> {
+    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let Some(root) = music::game_root(&file) else {
+        return Vec::new();
+    };
+    let (cast, notes) = cast::load_cast(&root, &scene.node_positions);
+    for m in &cast {
+        println!(
+            "cast: {} as {} (animations: {})",
+            m.node, m.model, m.anim_file
+        );
+    }
+    for n in notes {
+        eprintln!("cast: {n}");
+    }
+    cast
+}
+
+/// Uploads the cast, sharing textures between members that use the same model.
+fn upload_cast(r: &mut gpu::Renderer, cast: &[cast::CastMember]) {
+    let mut bases: Vec<(*const Scene, usize)> = Vec::new();
+    for m in cast {
+        let key = std::rc::Rc::as_ptr(&m.scene);
+        let known = bases.iter().find(|b| b.0 == key).map(|b| b.1);
+        let base = r.add_cast_member(&m.scene, known);
+        if known.is_none() {
+            bases.push((key, base));
+        }
+    }
+}
+
+fn posed_cast(cast: &[cast::CastMember], seconds: f32) -> Vec<Vec<scene::GpuVertex>> {
+    cast.iter().flat_map(|m| m.posed(seconds)).collect()
+}
+
+/// The background, fog and bloom settings next to the level file (`--plain` for none).
+fn level_look(cli: &Cli) -> look::Look {
+    if cli.plain {
+        return look::Look::default();
+    }
+    let look = cli
+        .file
+        .parent()
+        .map_or_else(look::Look::default, look::Look::load);
+    println!(
+        "look: fog {}, bloom {}, fov {}",
+        look.fog.map_or("off".into(), |f| format!("{:.0}-{:.0} m", f.near, f.far)),
+        if look.tone.is_some() { "on" } else { "off" },
+        look.fov
+    );
+    look
 }
 
 /// Starts the level's music (or the `--music` track). Problems are reported, not fatal:
@@ -352,13 +440,17 @@ fn screenshot(
     clip: Option<usize>,
     out: &PathBuf,
     mut play: Option<play::Play>,
+    cast: &[cast::CastMember],
 ) -> Result<()> {
     let (w, h) = parse_size(&cli.size)?;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let (_adapter, device, queue) = pollster::block_on(gpu::device_for(&instance, None))?;
     let mut r = gpu::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb, scene);
+    r.look = level_look(cli);
     r.show_collision = cli.collision;
     r.update_vertices(&scene.posed_vertices(clip, cli.time));
+    upload_cast(&mut r, cast);
+    r.update_cast_vertices(&posed_cast(cast, cli.walk));
     let mut cam = Camera::frame(scene, cli);
     if let Some(p) = play.as_mut() {
         // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
@@ -391,6 +483,8 @@ fn screenshot(
         r.update_actor_vertices(&p.posed_actor());
         cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
     }
+    cam.fov = r.look.fov;
+    r.eye = cam.pos.to_array();
     let rgba = r.screenshot(w, h, cam.view_proj(w as f32 / h as f32))?;
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
@@ -428,6 +522,9 @@ struct App {
     play: Option<play::Play>,
     /// Free camera instead of following Wilbur.
     fly: bool,
+    /// The level's characters and their animation clock (seconds).
+    cast: Vec<cast::CastMember>,
+    cast_time: f32,
 }
 
 impl App {
@@ -485,7 +582,10 @@ impl ApplicationHandler for App {
         }
         surface.configure(&device, &config);
         let mut renderer = gpu::Renderer::new(device, queue, config.format, &self.scene);
+        renderer.look = level_look(&self.cli);
         renderer.show_collision = self.cli.collision;
+        upload_cast(&mut renderer, &self.cast);
+        renderer.update_cast_vertices(&posed_cast(&self.cast, 0.0));
         let mut camera = Camera::frame(&self.scene, &self.cli);
         if let Some(p) = &self.play {
             renderer.set_actor(p.actor());
@@ -598,6 +698,11 @@ impl ApplicationHandler for App {
                 // Cap the step so a stall (e.g. dragging the window) doesn't jump the camera.
                 let dt = now.duration_since(s.last_frame).as_secs_f32().min(0.1);
                 s.last_frame = now;
+                if !self.cast.is_empty() {
+                    self.cast_time += dt;
+                    s.renderer
+                        .update_cast_vertices(&posed_cast(&self.cast, self.cast_time));
+                }
                 match self.play.as_mut() {
                     Some(p) if !self.fly => {
                         let intent = intent_from_keys(&s.keys, &s.camera);
@@ -624,6 +729,9 @@ impl ApplicationHandler for App {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
                         let aspect = s.config.width as f32 / s.config.height as f32;
+                        s.camera.fov = s.renderer.look.fov;
+                        s.renderer.eye = s.camera.pos.to_array();
+                        s.renderer.frame_dt = Some(dt);
                         s.renderer.draw(
                             &view,
                             s.config.width,
@@ -684,6 +792,7 @@ mod tests {
             pitch: 0.2,
             speed: 2.0,
             far: 100.0,
+            fov: 60.0,
         }
     }
 

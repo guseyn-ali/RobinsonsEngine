@@ -101,7 +101,7 @@ impl Play {
         let clip = |action: &str| actor.find_action(action);
         let clips = [clip("STANCE"), clip("WALK"), clip("RUN"), clip("JUMPSMALL")];
 
-        let world = CollisionWorld::new(&level.collision_objects);
+        let world = CollisionWorld::with_props(&level.collision_objects, &level.prop_triangles);
         let mut player = Player::new(Vec3::from(spawn.1), spawn.2);
         player.settle(&world);
         Ok(Some(Play {

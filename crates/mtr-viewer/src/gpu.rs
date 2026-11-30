@@ -6,12 +6,19 @@ use anyhow::{Context, Result};
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
-use crate::scene::{GpuVertex, Scene};
+use crate::look::Look;
+use crate::post::{Post, HDR_FORMAT};
+use crate::scene::{Blend, GpuVertex, Scene};
 
 const SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
     light: vec4<f32>,
+    // xyz camera position.
+    eye: vec4<f32>,
+    // near, far, enabled (0/1).
+    fog: vec4<f32>,
+    fog_color: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -23,6 +30,7 @@ struct VsIn {
     @location(2) color: vec4<f32>,
     @location(3) normal: vec3<f32>,
     @location(4) lit: f32,
+    @location(5) fog: f32,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -30,6 +38,8 @@ struct VsOut {
     @location(1) color: vec4<f32>,
     @location(2) normal: vec3<f32>,
     @location(3) lit: f32,
+    // 0 = no fog, 1 = full fog.
+    @location(4) fog: f32,
 };
 
 @vertex
@@ -40,6 +50,8 @@ fn vs_main(v: VsIn) -> VsOut {
     o.color = v.color;
     o.normal = v.normal;
     o.lit = v.lit;
+    let d = distance(v.pos, u.eye.xyz);
+    o.fog = v.fog * u.fog.z * clamp((d - u.fog.x) / max(u.fog.y - u.fog.x, 0.001), 0.0, 1.0);
     return o;
 }
 
@@ -52,7 +64,19 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     let lambert = 0.55 + 0.45 * abs(dot(n, normalize(u.light.xyz)));
     let shade = mix(1.0, lambert, i.lit);
     // Alpha drives alpha-to-coverage: soft cut-out edges under MSAA.
-    return vec4<f32>(t.rgb * i.color.rgb * shade, t.a);
+    return vec4<f32>(mix(t.rgb * i.color.rgb * shade, u.fog_color.rgb, i.fog), t.a);
+}
+
+// Blended draws (decals, glass): vertex alpha counts too.
+@fragment
+fn fs_blend(i: VsOut) -> @location(0) vec4<f32> {
+    let t = textureSample(tex, samp, i.uv);
+    let n = normalize(i.normal);
+    let lambert = 0.55 + 0.45 * abs(dot(n, normalize(u.light.xyz)));
+    let shade = mix(1.0, lambert, i.lit);
+    // Fog fades additive glass towards nothing, other blends towards the fog colour.
+    let fogged = mix(t.rgb * i.color.rgb * shade, u.fog_color.rgb * u.fog_color.a, i.fog);
+    return vec4<f32>(fogged, t.a * i.color.a);
 }
 "#;
 
@@ -61,19 +85,25 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light: [f32; 4],
+    eye: [f32; 4],
+    fog: [f32; 4],
+    fog_color: [f32; 4],
 }
 
 struct GpuBatch {
     buffer: wgpu::Buffer,
     count: u32,
     bind_group: usize,
+    blend: Blend,
+    cull: bool,
 }
 
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub format: wgpu::TextureFormat,
-    pipeline: wgpu::RenderPipeline,
+    /// One pipeline per [`Blend`] mode and culling, indexed `[blend as usize][cull]`.
+    pipelines: [[wgpu::RenderPipeline; 2]; 3],
     uniforms: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
@@ -86,11 +116,20 @@ pub struct Renderer {
     collision: Vec<GpuBatch>,
     /// The player model, drawn in both normal and collision views.
     actor: Vec<GpuBatch>,
+    /// Level characters, every member's batches one after another.
+    cast: Vec<GpuBatch>,
     /// Draw the collision mesh instead of the visible geometry.
     pub show_collision: bool,
     depth: Option<(wgpu::TextureView, u32, u32)>,
-    /// Multisampled colour target, resolved into the real target each frame.
+    /// Multisampled colour target, resolved into the HDR texture each frame.
     msaa: Option<(wgpu::TextureView, u32, u32)>,
+    post: Post,
+    /// Background, fog and bloom settings of the level.
+    pub look: Look,
+    /// Seconds since the last frame, for eye adaptation; `None` adapts at once.
+    pub frame_dt: Option<f32>,
+    /// Camera position, for fog distance.
+    pub eye: [f32; 3],
 }
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -173,50 +212,76 @@ impl Renderer {
             bind_group_layouts: &[&uniform_layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mtr"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3, 4 => Float32
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: SAMPLES,
-                mask: !0,
-                alpha_to_coverage_enabled: true,
-            },
-            multiview: None,
-            cache: None,
-        });
+        let make = |blend: Blend, cull: bool| {
+            let (state, entry) = match blend {
+                Blend::Opaque => (None, "fs_main"),
+                Blend::Alpha => (Some(wgpu::BlendState::ALPHA_BLENDING), "fs_blend"),
+                Blend::Additive => (
+                    Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    "fs_blend",
+                ),
+            };
+            let opaque = blend == Blend::Opaque;
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mtr"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3, 4 => Float32,
+                        5 => Float32
+                        ],
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: state,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    // Counter-clockwise is the front for this camera (the right-handed view
+                    // mirrors D3D's clockwise convention).
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: cull.then_some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                // Blended draws test depth but don't write it, so they never hide what
+                // is drawn after them.
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: opaque,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: opaque,
+                },
+                multiview: None,
+                cache: None,
+            })
+        };
+        let pipelines =
+            [Blend::Opaque, Blend::Alpha, Blend::Additive].map(|b| [make(b, false), make(b, true)]);
 
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
@@ -242,11 +307,12 @@ impl Renderer {
             anisotropy_clamp: 16,
             ..Default::default()
         });
+        let post = Post::new(&device, format);
         let mut r = Renderer {
             device,
             queue,
             format,
-            pipeline,
+            pipelines,
             uniforms,
             uniform_bg,
             texture_layout,
@@ -256,9 +322,14 @@ impl Renderer {
             batches: Vec::new(),
             collision: Vec::new(),
             actor: Vec::new(),
+            cast: Vec::new(),
             show_collision: false,
             depth: None,
             msaa: None,
+            post,
+            look: Look::default(),
+            frame_dt: None,
+            eye: [0.0; 3],
         };
         let white = crate::scene::Image {
             width: 1,
@@ -329,6 +400,8 @@ impl Renderer {
                     }),
                 count: b.vertices.len() as u32,
                 bind_group: b.image.map_or(self.white_bg, |i| image_base + i),
+                blend: b.blend,
+                cull: b.cull,
             })
             .collect()
     }
@@ -338,6 +411,20 @@ impl Renderer {
     pub fn set_actor(&mut self, actor: &Scene) {
         let base = self.upload_images(&actor.images);
         self.actor = self.upload_batches(&actor.batches, base);
+    }
+
+    /// Adds one level character. Its textures are uploaded unless `image_base` says where
+    /// an earlier member using the same model put them; returns that base for reuse.
+    pub fn add_cast_member(&mut self, model: &Scene, image_base: Option<usize>) -> usize {
+        let base = image_base.unwrap_or_else(|| self.upload_images(&model.images));
+        let batches = self.upload_batches(&model.batches, base);
+        self.cast.extend(batches);
+        base
+    }
+
+    /// Replaces every cast member's vertices, in the order they were added.
+    pub fn update_cast_vertices(&self, posed: &[Vec<GpuVertex>]) {
+        Self::write(&self.queue, &self.cast, posed);
     }
 
     /// Replaces vertex data (e.g. after skinning). `posed[i]` must match batch `i`'s length.
@@ -389,23 +476,33 @@ impl Renderer {
         let u = Uniforms {
             view_proj: view_proj.to_cols_array_2d(),
             light: [0.4, 0.8, -0.5, 0.0],
+            eye: [self.eye[0], self.eye[1], self.eye[2], 0.0],
+            fog: match &self.look.fog {
+                Some(f) => [f.near, f.far, 1.0, 0.0],
+                None => [0.0, 1.0, 0.0, 0.0],
+            },
+            fog_color: match &self.look.fog {
+                Some(f) => [f.color[0], f.color[1], f.color[2], 1.0],
+                None => [0.0; 4],
+            },
         };
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         let depth = Self::target(&self.device, &mut self.depth, DEPTH_FORMAT, width, height);
-        let msaa = Self::target(&self.device, &mut self.msaa, self.format, width, height);
+        let msaa = Self::target(&self.device, &mut self.msaa, HDR_FORMAT, width, height);
+        let hdr = self.post.hdr(&self.device, width, height);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &msaa,
-                    resolve_target: Some(target),
+                    resolve_target: Some(&hdr),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.03,
-                            g: 0.035,
-                            b: 0.05,
+                            r: self.look.clear[0] as f64,
+                            g: self.look.clear[1] as f64,
+                            b: self.look.clear[2] as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Discard,
@@ -422,19 +519,30 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.uniform_bg, &[]);
             let list = if self.show_collision {
                 &self.collision
             } else {
                 &self.batches
             };
-            for b in list.iter().chain(&self.actor) {
-                pass.set_bind_group(1, &self.texture_bgs[b.bind_group], &[]);
-                pass.set_vertex_buffer(0, b.buffer.slice(..));
-                pass.draw(0..b.count, 0..1);
+            // Solid geometry first, then decals, then glass on top of both.
+            for blend in [Blend::Opaque, Blend::Alpha, Blend::Additive] {
+                for b in list
+                    .iter()
+                    .chain(&self.actor)
+                    .chain(&self.cast)
+                    .filter(|b| b.blend == blend)
+                {
+                    pass.set_pipeline(&self.pipelines[blend as usize][b.cull as usize]);
+                    pass.set_bind_group(1, &self.texture_bgs[b.bind_group], &[]);
+                    pass.set_vertex_buffer(0, b.buffer.slice(..));
+                    pass.draw(0..b.count, 0..1);
+                }
             }
         }
+        let tone = self.look.tone;
+        self.post
+            .run(&self.queue, &mut enc, target, tone.as_ref(), self.frame_dt);
         self.queue.submit([enc.finish()]);
     }
 
