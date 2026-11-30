@@ -1,3 +1,4 @@
+mod light;
 mod render;
 
 use std::fs::{self, File};
@@ -56,6 +57,11 @@ enum Cmd {
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
+    },
+    /// Work with lights (0x200) and locators (0x201)
+    Light {
+        #[command(subcommand)]
+        cmd: light::LightCmd,
     },
 }
 
@@ -267,6 +273,7 @@ fn main() -> Result<()> {
         Cmd::Skel { cmd } => skel_cmd(cmd)?,
         Cmd::Anim { cmd } => anim_cmd(cmd)?,
         Cmd::World { cmd } => world_cmd(cmd)?,
+        Cmd::Light { cmd } => light::run(cmd)?,
     }
     Ok(())
 }

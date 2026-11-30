@@ -7,6 +7,7 @@ pub mod anim;
 pub mod collision;
 pub mod dbl;
 pub mod hog;
+pub mod light;
 pub mod material;
 pub mod mesh;
 pub mod node;
