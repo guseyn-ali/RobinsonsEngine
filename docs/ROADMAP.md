@@ -73,7 +73,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 (add your own section; don't rewrite others).
 
 ### F1: Scripts `.sx`: container and tables  ⭐ critical path
-- **Status:** open · **Size:** L
+- **Status:** in progress (Antigravity, branch ai/F1-sx-container) · **Size:** L
 - **Touches:** new `formats/src/sx.rs`, new `tool/src/sx.rs`
 - **Inputs:** `data/scripts/*.sx` (247). Magic `SLNG`, then `0x12345678`, then a header of
   offsets and counts. Visible strings include function and node names.
