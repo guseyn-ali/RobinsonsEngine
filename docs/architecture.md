@@ -28,6 +28,7 @@ mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
 | `collision` | chunk `0x280` level collision | Collision |
 | `light` | chunks `0x200` lights, `0x201` locators | Lights and locators |
 | `sx` | `.sx` compiled script containers (`SLNG`) | Scripts (`.sx`): container |
+| `sx_ops` | `.sx` bytecode opcode table and disassembler | Scripts (`.sx`): bytecode |
 | `var` | `scene.var`, `tonemapping.var`, `LightBloom.var` | Level look |
 | `worlddb` | `data/WorldDatabase.txt` | Level music |
 

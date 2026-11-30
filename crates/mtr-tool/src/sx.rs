@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -8,6 +8,7 @@ use mtr_formats::dbl::Dbl;
 use mtr_formats::light::{parse_lights, parse_locators, LIGHT_CHUNK, LOCATOR_CHUNK};
 use mtr_formats::node::parse_nodes;
 use mtr_formats::sx::SxScript;
+use mtr_formats::sx_ops::{disassemble, Operand};
 
 use crate::common::{collect_dbls, collect_ext, read_file};
 
@@ -18,6 +19,13 @@ const ACTION_NAMES_CHUNK: u16 = 0x102;
 pub enum SxCmd {
     /// Inspect a compiled .sx script container
     List { file: PathBuf },
+    /// Disassemble functions in a .sx script
+    Disasm {
+        file: PathBuf,
+        /// Only show functions whose name contains this text
+        #[arg(long)]
+        function: Option<String>,
+    },
     /// Parse every .sx script under a directory and cross-check string names
     Scan { dir: PathBuf },
 }
@@ -65,6 +73,73 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 );
             }
         }
+        SxCmd::Disasm { file, function } => {
+            let bytes = read_file(&file)?;
+            let sx = SxScript::parse(&bytes)?;
+            let func_at: BTreeMap<u16, &str> = sx
+                .functions
+                .iter()
+                .map(|f| (f.code_start_word as u16, f.name.as_str()))
+                .collect();
+            for fd in disassemble(&sx) {
+                if let Some(filter) = &function {
+                    if !fd.name.contains(filter.as_str()) {
+                        continue;
+                    }
+                }
+                println!(
+                    "fn {} (words {}..{}, {} B):",
+                    fd.name,
+                    fd.start_word,
+                    fd.end_word,
+                    (fd.end_word - fd.start_word) * 2
+                );
+                match fd.result {
+                    Ok(instrs) => {
+                        for ins in instrs {
+                            let raw_str: String = ins
+                                .raw
+                                .iter()
+                                .map(|w| format!("{w:04x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let op_str = match ins.operand {
+                                Operand::None => String::new(),
+                                Operand::I32(v) => format!("{v}"),
+                                Operand::F32(v) => format!("{v}"),
+                                Operand::Str(idx) => {
+                                    let s = sx
+                                        .strings
+                                        .get(idx as usize)
+                                        .map_or("<oob>", String::as_str);
+                                    format!("#{idx} {s:?}")
+                                }
+                                Operand::Jump(t) => {
+                                    if let Some(fname) = func_at.get(&t) {
+                                        format!("w{t} ({fname})")
+                                    } else {
+                                        format!("w{t}")
+                                    }
+                                }
+                                Operand::Call(t) => {
+                                    let fname = func_at.get(&t).copied().unwrap_or("?");
+                                    format!("w{t} ({fname})")
+                                }
+                                Operand::ExtCall(idx) => format!("ext#{idx}"),
+                                Operand::Word(w) => format!("{w:#x}"),
+                            };
+                            println!(
+                                "  {:<5}  {:<14}  {:<10}  {op_str}",
+                                format!("w{}", ins.word_offset),
+                                raw_str,
+                                ins.name
+                            );
+                        }
+                    }
+                    Err(e) => println!("  DECODE ERROR: {e}"),
+                }
+            }
+        }
         SxCmd::Scan { dir } => {
             let mut sx_files = Vec::new();
             collect_ext(&dir, "sx", &mut sx_files)?;
@@ -73,6 +148,11 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             let (mut total_bytes, mut accounted_bytes) = (0usize, 0usize);
             let (mut total_funcs, mut total_strings, mut total_scopes, mut total_code_bytes) =
                 (0usize, 0usize, 0usize, 0usize);
+            let (mut fn_ranges_total, mut fn_ranges_ok) = (0usize, 0usize);
+            let (mut jumps_total, mut jumps_in_fn, mut jumps_in_script) = (0usize, 0usize, 0usize);
+            let (mut strs_total, mut strs_ok) = (0usize, 0usize);
+            let (mut words_total, mut words_once) = (0usize, 0usize);
+            let mut op_hist: BTreeMap<u16, (&'static str, usize)> = BTreeMap::new();
             let mut script_strings: BTreeSet<String> = BTreeSet::new();
             let mut problems = Vec::new();
 
@@ -87,11 +167,76 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                         total_strings += sx.strings.len();
                         total_scopes += sx.scopes.len();
                         total_code_bytes += sx.bytecode.len();
-                        for s in sx.strings {
+                        for s in &sx.strings {
                             if !s.is_empty() {
-                                script_strings.insert(s);
+                                script_strings.insert(s.clone());
                             }
                         }
+
+                        // Stage 1 bytecode checks (a-d).
+                        let total_w = sx.header.code_words as usize;
+                        words_total += total_w;
+                        let mut word_hits = vec![0u32; total_w];
+                        let dis = disassemble(&sx);
+                        let mut all_starts = BTreeSet::new();
+                        let mut per_fn = Vec::new();
+                        for fd in dis {
+                            fn_ranges_total += 1;
+                            match fd.result {
+                                Ok(instrs) => {
+                                    fn_ranges_ok += 1;
+                                    let mut fn_starts = BTreeSet::new();
+                                    for ins in &instrs {
+                                        fn_starts.insert(ins.word_offset);
+                                        all_starts.insert(ins.word_offset);
+                                        let entry =
+                                            op_hist.entry(ins.opcode).or_insert((ins.name, 0));
+                                        entry.1 += 1;
+                                        for k in 0..ins.raw.len() {
+                                            if let Some(slot) =
+                                                word_hits.get_mut(ins.word_offset + k)
+                                            {
+                                                *slot += 1;
+                                            }
+                                        }
+                                        if let Operand::Str(idx) = ins.operand {
+                                            strs_total += 1;
+                                            if (idx as usize) < sx.strings.len() {
+                                                strs_ok += 1;
+                                            } else {
+                                                problems.push(format!(
+                                                    "{rel} {}: str #{idx} >= {}",
+                                                    fd.name,
+                                                    sx.strings.len()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    per_fn.push((fd.name, fd.end_word, fn_starts, instrs));
+                                }
+                                Err(e) => problems.push(format!("{rel} {}: {e}", fd.name)),
+                            }
+                        }
+                        for (fname, fend, fn_starts, instrs) in per_fn {
+                            for ins in instrs {
+                                if let Operand::Jump(t) = ins.operand {
+                                    jumps_total += 1;
+                                    let tu = t as usize;
+                                    if fn_starts.contains(&tu) {
+                                        jumps_in_fn += 1;
+                                        jumps_in_script += 1;
+                                    } else if all_starts.contains(&tu) || tu == fend {
+                                        jumps_in_script += 1;
+                                    } else {
+                                        problems.push(format!(
+                                            "{rel} {fname} w{}: jump target w{t} not on instruction start",
+                                            ins.word_offset
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        words_once += word_hits.iter().filter(|&&c| c == 1).count();
                     }
                     Err(e) => problems.push(format!("{rel}: {e}")),
                 }
@@ -154,6 +299,18 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 sx_files.len(),
                 script_strings.len(),
                 problems.len()
+            );
+            println!(
+                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)"
+            );
+            println!(
+                "opcodes ({} distinct): {}",
+                op_hist.len(),
+                op_hist
+                    .iter()
+                    .map(|(op, (name, n))| format!("{op:#04x}({name}):{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             );
             println!(
                 "name cross-check: {node_hits}/{} scene nodes, {action_hits}/{} anim actions, {light_hits}/{} lights, {locator_hits}/{} locators",

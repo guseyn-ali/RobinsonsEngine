@@ -586,3 +586,40 @@ Following `string_offsets` (`string_count × u32` self-relative pointers) are th
 * Exact semantics of the intermediate tables (`0x44` line/debug records, `0x4C`, `0x50`, `0x54` constants/globals, and `0x58`/`0x60` variable hash/records).
 * The `0x48` "scope" table is a guess at a name: only 47 of the 5,731 function entry points (`0x5C`) equal a record's `start_word`, so the records are probably not function or block scopes. Don't build F2 on that name.
 * The function-table `name_hash` algorithm (not yet checked against the names).
+
+## Scripts (`.sx`): bytecode
+
+* Status: 🔍 stage 1 decoded (instruction lengths and disassembler; full semantics open)
+* Reader: [`crates/mtr-formats/src/sx_ops.rs`](../crates/mtr-formats/src/sx_ops.rs)
+
+Evidence (`mtr sx scan` across all 247 `.sx` files):
+* **a. Function/range decode:** **5,934 / 5,934** ranges (all 5,731 `0x5C` functions plus `<entry_0>`/`<main>` blocks) decode to their exact end with **0** unknown opcodes and **0** overruns.
+* **b. Jump targets:** **28,103 / 28,103** jump operands (`0x22..0x26`, `0x2B`) land on valid instruction starts (or `end_word` for 71 end-of-function conditional branches), with **22,863** within the same function and **0** invalid targets. All **7,911 / 7,911** `0x27` (`call`) targets match `0x5C` function entry points.
+* **c. String operands:** **19,903 / 19,903** `0x04` (`push_str`) operands are `< string_count`.
+* **d. Word coverage:** **465,280 / 465,280** code words (930,560 bytes) belong to **exactly one** instruction.
+
+### Line/debug table (`0x44`) finding
+Each `u16` code word `w` has one 8-byte record `(file_ptr: u32, line: u32)` at `s44 + w * 8`. When `line > 0`, `file_ptr` resolves (via `rec_off + 1 + file_ptr`) to the source `.sla` filename string; compiler-generated epilogues (`ret`) have `(0, 0)`. Multi-word instructions share the same `(file_ptr, line)` across their opcode and operand words, so `0x44` maps words to `.sla` source lines rather than marking instruction boundaries.
+
+### Opcode table (48 observed opcodes)
+Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, lo16]`):
+
+| Opcode | Len (words) | Operand | Count | Meaning / Evidence |
+| --- | --- | --- | --- | --- |
+| `0x00` | 2 | `u16` | 34,461 | `load_var` (guess: variable/slot index) |
+| `0x01`, `0x06`, `0x07`, `0x08`, `0x0A`, `0x2A` | 2 | `u16` | 32,046 | `0x06` (`store_var`, 30,145, guess); others unknown |
+| `0x02` | 3 | `i32` (`hi,lo`) | 36,829 | `push_i32` (proven: e.g. `0x0001, 0x869F` = `99999`) |
+| `0x03` | 3 | `f32` (`hi,lo`) | 7,159 | `push_f32` (proven: e.g. `0x4000, 0x0000` = `2.0`) |
+| `0x04` | 2 | `str_idx` | 19,903 | `push_str` (proven: all `< string_count`) |
+| `0x05`, `0x09`, `0x0B..0x21` | 1 | — | 23,546 | `0x0B` (`push_self`, 5,175, guess); `0x10` (`eq`, 3,728, guess); others arithmetic/logic/stack |
+| `0x22`, `0x23`, `0x24`, `0x25`, `0x2B` | 2 | `word` | 14,736 | Conditional branches (`0x23` = `jz`, 11,596, guess); all land on instruction starts |
+| `0x26` | 2 | `word` | 13,367 | `jmp` (proven: unconditional jump within script) |
+| `0x27` | 2 | `word` | 7,911 | `call` (proven: all 7,911 target `0x5C` function entries) |
+| `0x28` | 2 | `u16` | 25,194 | `call_ext` (proven: all 25,194 `< table_54_count`) |
+| `0x29`, `0x2C`, `0x2D`, `0x2E`, `0x2F`, `0x30`, `0x32` | 1 | — | 12,767 | `0x2E` (`ret`, 346, guess: at function ends); `0x2F`/`0x32` (2,316 each, guess: wait/yield) |
+
+Example (`holobri.sx`, `Init`, 5 words): `push_i32 0`, `op_0x2f`, `op_0x32`.
+
+**Still open:**
+* Exact stack effects and semantics of `0x00..0x21`, `0x29..0x32`, and how `call_ext` (`0x28`) resolves native function names via `table_54` (`0x54`).
+* Identifying the specific native calls that spawn characters, open doors, change levels, and play cutscenes (F2 stage 2).
