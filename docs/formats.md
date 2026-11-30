@@ -87,7 +87,7 @@ Chunk = 0x40-byte header + data
 | 0x0087 | 121 | 41 | ✅ animated / swappable textures (below) |
 | 0x0060 | 27 | 36 | ✅ level scene nodes: places every model (below) |
 | 0x0022 | 265 | 30 | ✅ static meshes (below) |
-| 0x0280 | 26 | 10 | world-only |
+| 0x0280 | 26 | 10 | ✅ level collision: objects of triangles (below) |
 | 0x0067 | 455 | <1 | ✅ materials (below) |
 | 0x0029 | 455 | <1 | ✅ per-model texture lists (below) |
 | 0x0101 / 0x0103 | 1 | — | `objects/boneinfo.dbl` skeleton info |
@@ -172,6 +172,29 @@ a second UV set (lightmaps?); skinned = position + blend + normal + colour + UV 
 UVs follow D3D convention (V down); the OBJ exporter flips them.
 
 Still open: what the extra parts are, the render-group flags, and how bone palettes map draws to bones.
+
+## ✅ Collision — `.dbl` chunk `0x280`
+
+Reader: `crates/mtr-formats/src/collision.rs`. `mtr world scan` checks all of it: 26 levels have a
+collision chunk, holding 123 objects and 142,858 triangles. Every triangle has a unit normal, none
+is degenerate, every normal agrees with its vertex winding (all the same way), and every triangle
+lies inside its object's bounding box.
+
+**Layout:**
+
+- `0x00`: `u32 object_size[32]` (0 = unused slot). Objects follow back to back from `0x80`.
+- **Object:** a `0x44`-byte descriptor, then its triangles, then its spatial tree (not decoded).
+  - Descriptor: flags (`0x10000` in all 123), bounding box, bounding sphere, triangle count at
+    `+0x30`, and a small number at `+0x34` (3–6, probably the tree depth).
+  - Triangle, 56 bytes: `u32 tag`, unit normal, three vertices, `u32` (usually 0). The tag's high
+    byte takes six values (0, 1, 2, 4, 5, 6), probably surface types; their meaning isn't known yet.
+
+**Placement:** collision is stored directly in level space, with no node transforms. Checked: the
+collision floor is 0.24 below `Start_Position` in `a1_robinson`, and 1.5 cm from a dining chair's
+base. It is much coarser than the visible mesh: stairs are ramps, for example.
+
+Object 0 is the level itself (`a1_egypt`: 7,040 triangles); the others are small separate pieces.
+`0x283` holds two bounding boxes covering the collision; `0x281` and `0x284` are not decoded yet.
 
 ## ✅ Level layout — `.dbl` chunk `0x60`
 

@@ -76,9 +76,18 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
-    /// One per scene image, plus a final white 1×1 for untextured draws.
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Texture bind groups for every uploaded image (level and actor).
     texture_bgs: Vec<wgpu::BindGroup>,
+    /// A white 1×1 texture for untextured draws.
+    white_bg: usize,
     batches: Vec<GpuBatch>,
+    collision: Vec<GpuBatch>,
+    /// The player model, drawn in both normal and collision views.
+    actor: Vec<GpuBatch>,
+    /// Draw the collision mesh instead of the visible geometry.
+    pub show_collision: bool,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     /// Multisampled colour target, resolved into the real target each frame.
     msaa: Option<(wgpu::TextureView, u32, u32)>,
@@ -233,40 +242,65 @@ impl Renderer {
             anisotropy_clamp: 16,
             ..Default::default()
         });
+        let mut r = Renderer {
+            device,
+            queue,
+            format,
+            pipeline,
+            uniforms,
+            uniform_bg,
+            texture_layout,
+            sampler,
+            texture_bgs: Vec::new(),
+            white_bg: 0,
+            batches: Vec::new(),
+            collision: Vec::new(),
+            actor: Vec::new(),
+            show_collision: false,
+            depth: None,
+            msaa: None,
+        };
         let white = crate::scene::Image {
             width: 1,
             height: 1,
             rgba: vec![255; 4],
         };
-        let texture_bgs = scene
-            .images
-            .iter()
-            .chain(std::iter::once(&white))
-            .map(|img| {
-                let mips = mip_chain(img.width, img.height, &img.rgba);
-                let tex = device.create_texture_with_data(
-                    &queue,
-                    &wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width: img.width,
-                            height: img.height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: mips.len() as u32,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    &mips.concat(),
-                );
-                let view = tex.create_view(&Default::default());
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
+        r.white_bg = r.upload_images(std::slice::from_ref(&white));
+        let base = r.upload_images(&scene.images);
+        r.batches = r.upload_batches(&scene.batches, base);
+        r.collision = r.upload_batches(&scene.collision, base);
+        r
+    }
+
+    /// Uploads textures (with mipmaps) and returns the bind-group index of the first one.
+    fn upload_images(&mut self, images: &[crate::scene::Image]) -> usize {
+        let base = self.texture_bgs.len();
+        for img in images {
+            let mips = mip_chain(img.width, img.height, &img.rgba);
+            let tex = self.device.create_texture_with_data(
+                &self.queue,
+                &wgpu::TextureDescriptor {
                     label: None,
-                    layout: &texture_layout,
+                    size: wgpu::Extent3d {
+                        width: img.width,
+                        height: img.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: mips.len() as u32,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &mips.concat(),
+            );
+            let view = tex.create_view(&Default::default());
+            self.texture_bgs
+                .push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.texture_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -274,47 +308,51 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
                         },
                     ],
-                })
-            })
-            .collect::<Vec<_>>();
-        let white_bg = texture_bgs.len() - 1;
-
-        let batches = scene
-            .batches
-            .iter()
-            .map(|b| GpuBatch {
-                buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: None,
-                    contents: bytemuck::cast_slice(&b.vertices),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                }),
-                count: b.vertices.len() as u32,
-                bind_group: b.image.unwrap_or(white_bg),
-            })
-            .collect();
-
-        Renderer {
-            device,
-            queue,
-            format,
-            pipeline,
-            uniforms,
-            uniform_bg,
-            texture_bgs,
-            batches,
-            depth: None,
-            msaa: None,
+                }));
         }
+        base
+    }
+
+    /// Uploads batches whose image indices are relative to bind group `image_base`.
+    fn upload_batches(&self, list: &[crate::scene::Batch], image_base: usize) -> Vec<GpuBatch> {
+        list.iter()
+            .map(|b| GpuBatch {
+                buffer: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: None,
+                        contents: bytemuck::cast_slice(&b.vertices),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    }),
+                count: b.vertices.len() as u32,
+                bind_group: b.image.map_or(self.white_bg, |i| image_base + i),
+            })
+            .collect()
+    }
+
+    /// Adds a second model (the player) drawn on top of the level every frame. Its vertices
+    /// are replaced each frame with [`Renderer::update_actor_vertices`].
+    pub fn set_actor(&mut self, actor: &Scene) {
+        let base = self.upload_images(&actor.images);
+        self.actor = self.upload_batches(&actor.batches, base);
     }
 
     /// Replaces vertex data (e.g. after skinning). `posed[i]` must match batch `i`'s length.
     pub fn update_vertices(&self, posed: &[Vec<GpuVertex>]) {
-        for (b, v) in self.batches.iter().zip(posed) {
-            self.queue
-                .write_buffer(&b.buffer, 0, bytemuck::cast_slice(v));
+        Self::write(&self.queue, &self.batches, posed);
+    }
+
+    /// Replaces the actor's vertices (already posed and placed in level space).
+    pub fn update_actor_vertices(&self, posed: &[Vec<GpuVertex>]) {
+        Self::write(&self.queue, &self.actor, posed);
+    }
+
+    fn write(queue: &wgpu::Queue, batches: &[GpuBatch], posed: &[Vec<GpuVertex>]) {
+        for (b, v) in batches.iter().zip(posed) {
+            queue.write_buffer(&b.buffer, 0, bytemuck::cast_slice(v));
         }
     }
 
@@ -386,7 +424,12 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.uniform_bg, &[]);
-            for b in &self.batches {
+            let list = if self.show_collision {
+                &self.collision
+            } else {
+                &self.batches
+            };
+            for b in list.iter().chain(&self.actor) {
                 pass.set_bind_group(1, &self.texture_bgs[b.bind_group], &[]);
                 pass.set_vertex_buffer(0, b.buffer.slice(..));
                 pass.draw(0..b.count, 0..1);

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Context, Result};
 use mtr_formats::{
     anim::{self, AnimSet},
+    collision,
     dbl::Dbl,
     material, mesh,
     node::{self, is_placeholder, Node},
@@ -50,14 +51,83 @@ pub struct Scene {
     pub anims: Option<AnimSet>,
     /// Axis-aligned bounds of all bind-pose vertices.
     pub bounds: ([f32; 3], [f32; 3]),
-    /// Level scene nodes (name, position), for placing the camera.
-    pub node_positions: Vec<(String, [f32; 3])>,
+    /// Level scene nodes (name, position, facing angle around Y; 0 faces +Z).
+    pub node_positions: Vec<(String, [f32; 3], f32)>,
+    /// Level collision triangles (chunk 0x280), for play mode.
+    pub collision_objects: Vec<collision::CollisionObject>,
+    /// Gameplay action names from the .mdb (`STANCE`, `WALK`, …), one per animation.
+    pub actions: Vec<String>,
+    /// Level collision (chunk 0x280), one untextured batch per surface type,
+    /// coloured so the types can be told apart.
+    pub collision: Vec<Batch>,
+}
+
+/// How a node name ranks as the player's spawn point, best first. Levels name it
+/// `Start_Position`, `STARTPOS`, `WILBUR_START_POSITIO` (cut to the name field's length)
+/// or just `WILBUR`; `CP…_Start` nodes are later checkpoints and don't count.
+pub fn spawn_rank(name: &str) -> Option<u8> {
+    let n = name.to_ascii_lowercase();
+    match n.as_str() {
+        "start_position" => Some(0),
+        "startpos" => Some(1),
+        _ if n.starts_with("wilbur_start") => Some(2),
+        "wilbur" => Some(3),
+        _ => None,
+    }
+}
+
+/// The level's spawn node (name, position, facing), if it has one.
+pub fn find_spawn(nodes: &[(String, [f32; 3], f32)]) -> Option<&(String, [f32; 3], f32)> {
+    nodes
+        .iter()
+        .filter_map(|n| spawn_rank(&n.0).map(|r| (r, n)))
+        .min_by_key(|(r, _)| *r)
+        .map(|(_, n)| n)
+}
+
+/// Display colour for a collision surface type (the triangle tag's high byte).
+fn surface_colour(surface: u8) -> [f32; 4] {
+    match surface {
+        0 => [0.70, 0.70, 0.70, 1.0],
+        1 => [0.35, 0.75, 0.40, 1.0],
+        2 => [0.35, 0.55, 0.95, 1.0],
+        4 => [0.95, 0.60, 0.25, 1.0],
+        5 => [0.75, 0.40, 0.90, 1.0],
+        6 => [0.95, 0.85, 0.30, 1.0],
+        _ => [1.0, 0.2, 0.2, 1.0],
+    }
+}
+
+/// Collision triangles grouped by surface type, lit by their stored normals.
+fn collision_batches(objects: &[collision::CollisionObject]) -> Vec<Batch> {
+    let mut by_surface: std::collections::BTreeMap<u8, Vec<GpuVertex>> = Default::default();
+    for t in objects.iter().flat_map(|o| &o.triangles) {
+        let out = by_surface.entry(t.surface()).or_default();
+        for v in t.vertices {
+            out.push(GpuVertex {
+                position: v,
+                uv: [0.0, 0.0],
+                color: surface_colour(t.surface()),
+                normal: t.normal,
+                lit: 1.0,
+            });
+        }
+    }
+    by_surface
+        .into_values()
+        .map(|vertices| Batch {
+            vertices,
+            bones: None,
+            image: None,
+        })
+        .collect()
 }
 
 const TEXTURES: u16 = 0x82;
 const ANIMATED: u16 = 0x87;
 const MATERIALS: u16 = 0x67;
 const NODES: u16 = 0x60;
+const COLLISION: u16 = 0x280;
 
 fn d3dcolor_to_rgba(c: u32) -> [f32; 4] {
     let b = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
@@ -74,6 +144,7 @@ impl Scene {
         let mut models = Vec::new();
         let mut skel = None;
         let mut nodes: Option<Vec<Node>> = None;
+        let mut collision_objects = Vec::new();
         for c in &dbl.chunks {
             match c.kind {
                 TEXTURES if textures.is_none() => textures = Some(TextureSet::parse(c.data)?),
@@ -83,6 +154,7 @@ impl Scene {
                 }
                 MATERIALS => materials = material::parse_materials(c.data)?,
                 NODES => nodes = Some(node::parse_nodes(c.data)?),
+                COLLISION => collision_objects = collision::parse_collision(c.data)?,
                 0x22 | 0x23 => {
                     models.extend(mesh::parse_models(c.data)?);
                     if c.kind == 0x23 && skel.is_none() {
@@ -121,8 +193,8 @@ impl Scene {
         let placements: Vec<(usize, Option<&Node>)> = match &nodes {
             Some(nodes) => nodes
                 .iter()
-                // The spawn marker has its own small cube model, which the game never draws.
-                .filter(|n| !n.name.eq_ignore_ascii_case("Start_Position"))
+                // Spawn markers have their own small models, which the game never draws.
+                .filter(|n| spawn_rank(&n.name).is_none())
                 .filter_map(|n| {
                     let m = models.get(n.model as usize)?;
                     let tris = m.parts.first().map_or(0, |p| {
@@ -207,6 +279,16 @@ impl Scene {
             bail!("no geometry matched");
         }
 
+        let actions = match mdb_bytes {
+            Some(b) => Dbl::parse(b)?
+                .chunks
+                .iter()
+                .find(|c| c.kind == 0x102)
+                .map(|c| anim::parse_action_names(c.data))
+                .transpose()?
+                .map_or_else(Vec::new, |a| a.into_iter().map(|(_, n)| n).collect()),
+            None => Vec::new(),
+        };
         let anims = match mdb_bytes {
             Some(b) => {
                 let dbl = Dbl::parse(b)?;
@@ -221,9 +303,19 @@ impl Scene {
         };
 
         let node_positions = nodes.as_ref().map_or_else(Vec::new, |ns| {
-            ns.iter().map(|n| (n.name.clone(), n.position())).collect()
+            ns.iter()
+                .map(|n| {
+                    // Facing from the node's Z axis (third row of the transform).
+                    let z = n.transform[2];
+                    (n.name.clone(), n.position(), z[0].atan2(z[2]))
+                })
+                .collect()
         });
+        let collision = collision_batches(&collision_objects);
         Ok(Scene {
+            collision,
+            collision_objects,
+            actions,
             batches,
             images,
             skeleton: skel,
@@ -277,10 +369,38 @@ impl Scene {
         })
     }
 
+    /// The animation for a gameplay action name (`WALK`), case-insensitive.
+    pub fn find_action(&self, action: &str) -> Option<usize> {
+        self.actions
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(action))
+    }
+
     pub fn clip_end(&self, clip: usize) -> f32 {
         self.anims
             .as_ref()
             .and_then(|s| s.anims.get(clip))
             .map_or(0.0, |a| a.end_time() as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_spawn, spawn_rank};
+
+    #[test]
+    fn spawn_names_rank_in_order() {
+        assert_eq!(spawn_rank("Start_Position"), Some(0));
+        assert_eq!(spawn_rank("STARTPOS"), Some(1));
+        assert_eq!(spawn_rank("WILBUR_START_POSITIO"), Some(2));
+        assert_eq!(spawn_rank("WILBUR"), Some(3));
+        assert_eq!(spawn_rank("CP2_Start"), None);
+        assert_eq!(spawn_rank("wilburroom_mesh"), None);
+        let nodes = vec![
+            ("WILBUR".to_string(), [1.0, 0.0, 0.0], 0.0),
+            ("STARTPOS".to_string(), [2.0, 0.0, 0.0], 0.0),
+            ("CP1_Start".to_string(), [3.0, 0.0, 0.0], 0.0),
+        ];
+        assert_eq!(find_spawn(&nodes).unwrap().0, "STARTPOS");
     }
 }

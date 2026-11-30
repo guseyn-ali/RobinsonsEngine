@@ -46,12 +46,22 @@ cargo run --release -p mtr-viewer -- "/path/to/Meet the Robinson/data_dx/avatars
 cargo run --release -p mtr-viewer -- "/path/to/Meet the Robinson/data_dx/Worlds/a1_robinson/a1_robinson.DBL"
 ```
 
-Controls (first person):
+**Levels open as Wilbur** (the level's own costume, from `WorldDatabase.txt`) at the spawn point,
+walking on the level's collision with his real stand/walk/run animations:
 
-- **Click** the window to capture the mouse, then **move the mouse** to look around.
-- **W/A/S/D** move where you are looking, **E/Q** go up/down, hold **Shift** to go faster.
-- **Scroll** changes movement speed.
-- **`[` `]`** previous/next animation, **P** pause, **R** reset the camera.
+- **W/A/S/D** walk (relative to the camera), hold **Shift** to run, **Space** to jump.
+- **Click** the window to capture the mouse, then **move the mouse** to orbit the camera;
+  **scroll** zooms it in and out.
+- **R** respawns him, **F** switches to the free camera and back (`--fly` starts in it).
+
+Free camera (and models): click, then move the mouse to look; **W/A/S/D** move, **E/Q**
+up/down, **Shift** faster, **scroll** changes speed, **R** resets the camera.
+
+Everywhere:
+
+- **`[` `]`** previous/next animation (models), **P** pause.
+- **C** switches to the level's collision mesh (coloured by surface type) and back;
+  `--collision` starts in that view.
 - **M** mutes the music. Levels play their own track (as listed in `WorldDatabase.txt`);
   `--music FRANKIE` picks any track from `music.hog`, `--music none` turns it off.
 - **Esc** releases the mouse; press it again to quit.
@@ -61,3 +71,5 @@ Levels start at the player spawn (`Start_Position`); `--at <node name>` starts e
 
 `--screenshot out.png --size 1280x720` renders one frame off-screen instead of opening a window
 (`--time`, `--yaw`, `--pitch`, `--zoom` set the pose and camera).
+In levels, `--walk 3` (and `--run`) first simulates holding W for 3 seconds, and prints how far
+Wilbur went.

@@ -1528,6 +1528,89 @@ fn anim_cmd(cmd: AnimCmd) -> Result<()> {
 }
 
 const NODES_CHUNK: u16 = 0x60;
+const COLLISION_CHUNK: u16 = 0x280;
+
+/// Sanity counts over collision triangles, for `world scan`.
+#[derive(Default)]
+struct CollisionStats {
+    levels: usize,
+    objects: usize,
+    triangles: usize,
+    normal_not_unit: usize,
+    degenerate: usize,
+    normal_disagrees: usize,
+    outside_bbox: usize,
+    winding_matches_normal: usize,
+    winding_opposes_normal: usize,
+    object_flags: std::collections::BTreeMap<u32, usize>,
+    surfaces: std::collections::BTreeMap<u8, usize>,
+    objects_per_level: std::collections::BTreeMap<usize, usize>,
+}
+
+impl CollisionStats {
+    fn add_level(&mut self, objs: &[mtr_formats::collision::CollisionObject]) {
+        self.levels += 1;
+        *self.objects_per_level.entry(objs.len()).or_default() += 1;
+        for o in objs {
+            self.objects += 1;
+            *self.object_flags.entry(o.flags).or_default() += 1;
+            for tri in &o.triangles {
+                self.triangles += 1;
+                *self.surfaces.entry(tri.surface()).or_default() += 1;
+                let n = tri.normal;
+                if ((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() - 1.0).abs() > 1e-3 {
+                    self.normal_not_unit += 1;
+                }
+                let [a, b, c] = tri.vertices;
+                let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let x = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let xl = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+                if xl < 1e-9 {
+                    self.degenerate += 1;
+                } else {
+                    let d = (x[0] * n[0] + x[1] * n[1] + x[2] * n[2]) / xl;
+                    if d > 0.99 {
+                        self.winding_matches_normal += 1;
+                    } else if d < -0.99 {
+                        self.winding_opposes_normal += 1;
+                    } else {
+                        self.normal_disagrees += 1;
+                    }
+                }
+                let eps = 0.01;
+                let outside = tri.vertices.iter().any(|v| {
+                    (0..3).any(|k| v[k] < o.bbox_min[k] - eps || v[k] > o.bbox_max[k] + eps)
+                });
+                if outside {
+                    self.outside_bbox += 1;
+                }
+            }
+        }
+    }
+
+    fn print(&self) {
+        println!(
+            "collision: {} levels, {} objects, {} triangles",
+            self.levels, self.objects, self.triangles
+        );
+        println!(
+            "  normal not unit {}, degenerate {}, normal disagrees with vertices {}, outside object bbox {}",
+            self.normal_not_unit, self.degenerate, self.normal_disagrees, self.outside_bbox
+        );
+        println!(
+            "  vertex winding vs normal: matches {}, opposite {}",
+            self.winding_matches_normal, self.winding_opposes_normal
+        );
+        println!("  object flags {:x?}", self.object_flags);
+        println!("  objects per level {:?}", self.objects_per_level);
+        println!("  surface byte (tag >> 24): {:?}", self.surfaces);
+    }
+}
 
 /// A level's nodes and models (all mesh chunks, concatenated in file order).
 fn load_world(
@@ -1581,6 +1664,7 @@ fn world_cmd(cmd: WorldCmd) -> Result<()> {
             files.sort();
             let (mut levels, mut nodes_total, mut drawn, mut placeholders, mut no_model) =
                 (0, 0, 0, 0, 0);
+            let mut col = CollisionStats::default();
             let mut problems = Vec::new();
             for f in &files {
                 let rel = f.strip_prefix(&dir).unwrap_or(f).display().to_string();
@@ -1621,6 +1705,14 @@ fn world_cmd(cmd: WorldCmd) -> Result<()> {
                         ));
                     }
                 }
+                // Collision (chunk 0x280): geometry checks on every triangle.
+                let dbl = mtr_formats::dbl::Dbl::parse(&bytes)?;
+                if let Some(c) = dbl.chunks.iter().find(|c| c.kind == COLLISION_CHUNK) {
+                    match mtr_formats::collision::parse_collision(c.data) {
+                        Ok(objs) => col.add_level(&objs),
+                        Err(e) => problems.push(format!("{rel}: collision: {e}")),
+                    }
+                }
                 let unused = used.iter().filter(|u| !**u).count();
                 if unused > 0 {
                     problems.push(format!(
@@ -1633,6 +1725,7 @@ fn world_cmd(cmd: WorldCmd) -> Result<()> {
                 "{levels} levels, {nodes_total} nodes: {drawn} place drawable models, {placeholders} place placeholders, {no_model} have no model; {} problems",
                 problems.len()
             );
+            col.print();
             for p in problems.iter().take(20) {
                 println!("  PROBLEM {p}");
             }

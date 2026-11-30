@@ -1,0 +1,356 @@
+//! Collision queries against a level's collision triangles (chunk 0x280), bucketed into a
+//! grid over the ground plane so each query only looks at nearby triangles.
+
+use glam::{Vec2, Vec3};
+use mtr_formats::collision::CollisionObject;
+
+/// Surfaces at most this steep (normal.y at least this) can be stood on: about 60°.
+pub const WALKABLE_NORMAL_Y: f32 = 0.5;
+const CELL: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tri {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub c: Vec3,
+    pub n: Vec3,
+}
+
+impl Tri {
+    pub fn walkable(&self) -> bool {
+        self.n.y >= WALKABLE_NORMAL_Y
+    }
+
+    /// Closest point on the triangle to `p` (Ericson, Real-Time Collision Detection 5.1.5).
+    pub fn closest_point(&self, p: Vec3) -> Vec3 {
+        let (a, b, c) = (self.a, self.b, self.c);
+        let (ab, ac, ap) = (b - a, c - a, p - a);
+        let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+        if d1 <= 0.0 && d2 <= 0.0 {
+            return a;
+        }
+        let bp = p - b;
+        let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+        if d3 >= 0.0 && d4 <= d3 {
+            return b;
+        }
+        let vc = d1 * d4 - d3 * d2;
+        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            return a + ab * (d1 / (d1 - d3));
+        }
+        let cp = p - c;
+        let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+        if d6 >= 0.0 && d5 <= d6 {
+            return c;
+        }
+        let vb = d5 * d2 - d1 * d6;
+        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            return a + ac * (d2 / (d2 - d6));
+        }
+        let va = d3 * d6 - d5 * d4;
+        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+            return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        }
+        let denom = 1.0 / (va + vb + vc);
+        a + ab * (vb * denom) + ac * (vc * denom)
+    }
+
+    /// Height of the triangle's plane above (x, z) if (x, z) lies inside it seen from above.
+    pub fn height_at(&self, x: f32, z: f32) -> Option<f32> {
+        let (a, b, c) = (self.a, self.b, self.c);
+        let det = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+        if det.abs() < 1e-9 {
+            return None;
+        }
+        let u = ((x - a.x) * (c.z - a.z) - (c.x - a.x) * (z - a.z)) / det;
+        let v = ((b.x - a.x) * (z - a.z) - (x - a.x) * (b.z - a.z)) / det;
+        (u >= -1e-5 && v >= -1e-5 && u + v <= 1.0 + 1e-5)
+            .then(|| a.y + u * (b.y - a.y) + v * (c.y - a.y))
+    }
+
+    /// Distance along `dir` (unit) from `origin` to the triangle, if hit within `max`.
+    pub fn ray(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let (e1, e2) = (self.b - self.a, self.c - self.a);
+        let p = dir.cross(e2);
+        let det = e1.dot(p);
+        if det.abs() < 1e-9 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let s = origin - self.a;
+        let u = s.dot(p) * inv;
+        if !(0.0..=1.0).contains(&u) {
+            return None;
+        }
+        let q = s.cross(e1);
+        let v = dir.dot(q) * inv;
+        if v < 0.0 || u + v > 1.0 {
+            return None;
+        }
+        let t = e2.dot(q) * inv;
+        (t >= 0.0 && t <= max).then_some(t)
+    }
+}
+
+pub struct CollisionWorld {
+    pub tris: Vec<Tri>,
+    origin: Vec2,
+    nx: usize,
+    nz: usize,
+    cells: Vec<Vec<u32>>,
+    /// Lowest corner of all triangles (falling far below it means "fell out of the level").
+    pub min: Vec3,
+}
+
+impl CollisionWorld {
+    pub fn new(objects: &[CollisionObject]) -> Self {
+        let tris: Vec<Tri> = objects
+            .iter()
+            .flat_map(|o| &o.triangles)
+            .map(|t| Tri {
+                a: Vec3::from(t.vertices[0]),
+                b: Vec3::from(t.vertices[1]),
+                c: Vec3::from(t.vertices[2]),
+                n: Vec3::from(t.normal),
+            })
+            .collect();
+        Self::from_tris(tris)
+    }
+
+    pub fn from_tris(tris: Vec<Tri>) -> Self {
+        let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for t in &tris {
+            for v in [t.a, t.b, t.c] {
+                min = min.min(v);
+                max = max.max(v);
+            }
+        }
+        if tris.is_empty() {
+            (min, max) = (Vec3::ZERO, Vec3::ZERO);
+        }
+        let origin = Vec2::new(min.x, min.z);
+        let nx = (((max.x - min.x) / CELL).ceil() as usize).max(1);
+        let nz = (((max.z - min.z) / CELL).ceil() as usize).max(1);
+        let mut cells = vec![Vec::new(); nx * nz];
+        let mut w = CollisionWorld {
+            tris: Vec::new(),
+            origin,
+            nx,
+            nz,
+            cells: Vec::new(),
+            min,
+        };
+        for (i, t) in tris.iter().enumerate() {
+            let lo = Vec2::new(t.a.x.min(t.b.x).min(t.c.x), t.a.z.min(t.b.z).min(t.c.z));
+            let hi = Vec2::new(t.a.x.max(t.b.x).max(t.c.x), t.a.z.max(t.b.z).max(t.c.z));
+            let ((x0, z0), (x1, z1)) = (w.cell(lo), w.cell(hi));
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    cells[z * nx + x].push(i as u32);
+                }
+            }
+        }
+        w.tris = tris;
+        w.cells = cells;
+        w
+    }
+
+    fn cell(&self, p: Vec2) -> (usize, usize) {
+        let c = ((p - self.origin) / CELL).floor();
+        (
+            (c.x.max(0.0) as usize).min(self.nx - 1),
+            (c.y.max(0.0) as usize).min(self.nz - 1),
+        )
+    }
+
+    /// Indices of triangles whose cells overlap the ground-plane box [lo, hi] (deduplicated).
+    fn near(&self, lo: Vec2, hi: Vec2) -> Vec<u32> {
+        let ((x0, z0), (x1, z1)) = (self.cell(lo), self.cell(hi));
+        let mut out: Vec<u32> = Vec::new();
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                out.extend(&self.cells[z * self.nx + x]);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The highest walkable surface under (p.x, p.z) whose height is within
+    /// [p.y - down, p.y + up], with its normal.
+    pub fn floor(&self, p: Vec3, up: f32, down: f32) -> Option<(f32, Vec3)> {
+        let q = Vec2::new(p.x, p.z);
+        self.near(q, q)
+            .into_iter()
+            .map(|i| self.tris[i as usize])
+            .filter(Tri::walkable)
+            .filter_map(|t| t.height_at(p.x, p.z).map(|y| (y, t.n)))
+            .filter(|(y, _)| *y <= p.y + up && *y >= p.y - down)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Moves a sphere out of non-walkable surfaces (walls), horizontally only.
+    /// Returns the corrected centre.
+    pub fn push_out(&self, mut center: Vec3, radius: f32) -> Vec3 {
+        let r = Vec2::splat(radius);
+        let q = Vec2::new(center.x, center.z);
+        let near = self.near(q - r, q + r);
+        for _ in 0..4 {
+            let mut moved = false;
+            for &i in &near {
+                let t = self.tris[i as usize];
+                if t.walkable() {
+                    continue;
+                }
+                // Contact is decided in 3D (a low step's riser below the sphere doesn't
+                // touch it); the push is horizontal only, so walls never lift or sink us.
+                let cp = t.closest_point(center);
+                let dist = center.distance(cp);
+                if dist < radius {
+                    let flat = Vec3::new(center.x - cp.x, 0.0, center.z - cp.z);
+                    let dir = if flat.length() > 1e-6 {
+                        flat.normalize()
+                    } else {
+                        // Exactly on the wall: use its own normal.
+                        Vec3::new(t.n.x, 0.0, t.n.z).normalize_or_zero()
+                    };
+                    let overlap = radius - dist + 1e-4;
+                    // Push far enough horizontally to clear the overlap in 3D.
+                    let horizontal_share = (flat.length() / dist.max(1e-6)).max(0.2);
+                    center += dir * (overlap / horizontal_share).min(radius);
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        center
+    }
+
+    /// Distance to the first triangle hit going from `from` to `to`, if any.
+    pub fn ray(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let delta = to - from;
+        let len = delta.length();
+        if len < 1e-6 {
+            return None;
+        }
+        let dir = delta / len;
+        let (lo, hi) = (from.min(to), from.max(to));
+        self.near(Vec2::new(lo.x, lo.z), Vec2::new(hi.x, hi.z))
+            .into_iter()
+            .filter_map(|i| self.tris[i as usize].ray(from, dir, len))
+            .min_by(|a, b| a.total_cmp(b))
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A 20 m floor at y = 0 split in two triangles, normal up.
+    pub fn floor(y: f32) -> Vec<Tri> {
+        let (a, b, c, d) = (
+            Vec3::new(-10.0, y, -10.0),
+            Vec3::new(10.0, y, -10.0),
+            Vec3::new(10.0, y, 10.0),
+            Vec3::new(-10.0, y, 10.0),
+        );
+        vec![
+            Tri {
+                a,
+                b: d,
+                c: b,
+                n: Vec3::Y,
+            },
+            Tri {
+                a: b,
+                b: d,
+                c,
+                n: Vec3::Y,
+            },
+        ]
+    }
+
+    /// A wall in the plane x = `x`, facing -X, 3 m tall.
+    pub fn wall(x: f32) -> Vec<Tri> {
+        let (a, b, c, d) = (
+            Vec3::new(x, 0.0, -10.0),
+            Vec3::new(x, 0.0, 10.0),
+            Vec3::new(x, 3.0, 10.0),
+            Vec3::new(x, 3.0, -10.0),
+        );
+        vec![
+            Tri {
+                a,
+                b,
+                c,
+                n: Vec3::NEG_X,
+            },
+            Tri {
+                a,
+                b: c,
+                c: d,
+                n: Vec3::NEG_X,
+            },
+        ]
+    }
+
+    #[test]
+    fn floor_query_finds_the_highest_walkable_surface_in_range() {
+        let mut tris = floor(0.0);
+        tris.extend(floor(2.0));
+        let w = CollisionWorld::from_tris(tris);
+        let (y, n) = w.floor(Vec3::new(1.0, 0.3, 1.0), 0.5, 1.0).unwrap();
+        assert_eq!((y, n), (0.0, Vec3::Y), "the upper floor is out of reach");
+        assert_eq!(w.floor(Vec3::new(1.0, 2.2, 1.0), 0.5, 3.0).unwrap().0, 2.0);
+        assert!(
+            w.floor(Vec3::new(50.0, 0.0, 0.0), 1.0, 1.0).is_none(),
+            "off the map"
+        );
+    }
+
+    #[test]
+    fn walls_push_spheres_out_but_floors_do_not() {
+        let mut tris = floor(0.0);
+        tris.extend(wall(2.0));
+        let w = CollisionWorld::from_tris(tris);
+        let p = w.push_out(Vec3::new(1.9, 0.5, 0.0), 0.3);
+        assert!(
+            (p.x - 1.7).abs() < 1e-3,
+            "pushed back to radius distance: {p}"
+        );
+        let free = Vec3::new(0.0, 0.5, 0.0);
+        assert_eq!(w.push_out(free, 0.3), free, "the floor alone never pushes");
+    }
+
+    #[test]
+    fn rays_hit_the_nearest_triangle() {
+        let mut tris = wall(2.0);
+        tris.extend(wall(5.0));
+        let w = CollisionWorld::from_tris(tris);
+        let t = w
+            .ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(10.0, 1.0, 0.0))
+            .unwrap();
+        assert!((t - 2.0).abs() < 1e-4);
+        assert!(w
+            .ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0))
+            .is_none());
+    }
+
+    #[test]
+    fn closest_point_on_triangle_regions() {
+        let t = Tri {
+            a: Vec3::ZERO,
+            b: Vec3::X,
+            c: Vec3::Z,
+            n: Vec3::Y,
+        };
+        assert!(t
+            .closest_point(Vec3::new(0.2, 1.0, 0.2))
+            .abs_diff_eq(Vec3::new(0.2, 0.0, 0.2), 1e-6));
+        assert_eq!(t.closest_point(Vec3::new(-1.0, 0.0, -1.0)), Vec3::ZERO);
+        assert_eq!(t.closest_point(Vec3::new(2.0, 0.0, -1.0)), Vec3::X);
+    }
+}

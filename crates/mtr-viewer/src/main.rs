@@ -1,12 +1,20 @@
 //! Real-time viewer for Meet the Robinsons models, levels and animations.
 //!
-//! Controls (first person): click the window to capture the mouse, then move the mouse to
-//! look around · W/A/S/D move · E/Q up/down · Shift faster · scroll changes speed ·
-//! [ ] previous/next clip · P pause · M mute music · R reset camera · Esc releases the
-//! mouse, again to quit. Levels play their own music track.
+//! Levels open in play mode: Wilbur at the spawn point, W/A/S/D to walk (relative to the
+//! camera), Shift to run, Space to jump, mouse to orbit the camera (click to capture it),
+//! scroll to zoom, R to respawn, F to switch to a free-flying camera and back.
+//!
+//! Free camera: move the mouse to look · W/A/S/D move · E/Q up/down · Shift faster · scroll
+//! changes speed · R reset camera.
+//!
+//! Everywhere: [ ] previous/next clip (models) · P pause · M mute music · C collision view ·
+//! Esc releases the mouse, again to quit. Levels play their own music track.
 
+mod collide;
 mod gpu;
 mod music;
+mod play;
+mod player;
 mod scene;
 
 use std::collections::HashSet;
@@ -67,6 +75,48 @@ struct Cli {
     /// Music track from music.hog (e.g. FRANKIE), or "none". Levels default to their own track.
     #[arg(long)]
     music: Option<String>,
+    /// Show the level's collision mesh instead of its visible geometry (C toggles)
+    #[arg(long)]
+    collision: bool,
+    /// Open levels with the free camera instead of playing as Wilbur (F toggles)
+    #[arg(long)]
+    fly: bool,
+    /// Screenshots in play mode: hold W for this many seconds first
+    #[arg(long, default_value_t = 0.0)]
+    walk: f32,
+    /// Screenshots in play mode: run (hold Shift) while walking
+    #[arg(long)]
+    run: bool,
+}
+
+/// Default distance of the third-person camera from Wilbur (metres).
+const ORBIT_DISTANCE: f32 = 3.5;
+/// Starting pitch of the third-person camera (radians, looking slightly down).
+const ORBIT_PITCH: f32 = 0.3;
+
+/// Play-mode input: movement relative to where the camera looks, on the ground plane.
+fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
+    let held = |k| keys.contains(&k);
+    let forward = Vec3::new(cam.yaw.sin(), 0.0, cam.yaw.cos());
+    let right = cam.right();
+    let mut dir = Vec3::ZERO;
+    if held(KeyCode::KeyW) {
+        dir += forward;
+    }
+    if held(KeyCode::KeyS) {
+        dir -= forward;
+    }
+    if held(KeyCode::KeyD) {
+        dir += right;
+    }
+    if held(KeyCode::KeyA) {
+        dir -= right;
+    }
+    player::Intent {
+        direction: dir.normalize_or_zero(),
+        run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
+        jump: held(KeyCode::Space),
+    }
 }
 
 /// First-person camera. The data is Y-up and reads correctly in a right-handed view: with
@@ -94,12 +144,14 @@ impl Camera {
         let (lo, hi) = scene.bounds;
         let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
         let radius = ((hi - lo).length() / 2.0).max(0.01);
-        let wanted = cli.at.as_deref().unwrap_or("Start_Position");
-        let node = scene
-            .node_positions
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
-            .map(|(_, p)| Vec3::from(*p));
+        let node = match cli.at.as_deref() {
+            Some(wanted) => scene
+                .node_positions
+                .iter()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(wanted)),
+            None => scene::find_spawn(&scene.node_positions),
+        }
+        .map(|(_, p, _)| Vec3::from(*p));
         let (target, distance, speed) = match node {
             Some(p) => (p + Vec3::Y, cli.zoom.unwrap_or(4.0), 4.0),
             None => (
@@ -225,18 +277,42 @@ fn main() -> Result<()> {
         }
     );
 
+    // Levels with a spawn point and collision open as Wilbur, unless --fly.
+    let play = if cli.fly {
+        None
+    } else {
+        match play::Play::load(&cli.file, &scene) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("play mode unavailable: {e:#}");
+                None
+            }
+        }
+    };
+    if let Some(p) = &play {
+        println!(
+            "playing as {} at {:.2?}; {} collision triangles",
+            p.model_name,
+            p.player.pos.to_array(),
+            p.world.tris.len()
+        );
+    }
+
     if let Some(out) = &cli.screenshot {
-        return screenshot(&scene, &cli, clip, out);
+        return screenshot(&scene, &cli, clip, out, play);
     }
 
     let music = start_music(&cli);
     let event_loop = EventLoop::new()?;
+    let fly = play.is_none();
     let mut app = App {
         cli,
         scene,
         clip,
         state: None,
         music,
+        play,
+        fly,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -270,13 +346,51 @@ fn start_music(cli: &Cli) -> Option<music::Music> {
     }
 }
 
-fn screenshot(scene: &Scene, cli: &Cli, clip: Option<usize>, out: &PathBuf) -> Result<()> {
+fn screenshot(
+    scene: &Scene,
+    cli: &Cli,
+    clip: Option<usize>,
+    out: &PathBuf,
+    mut play: Option<play::Play>,
+) -> Result<()> {
     let (w, h) = parse_size(&cli.size)?;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let (_adapter, device, queue) = pollster::block_on(gpu::device_for(&instance, None))?;
     let mut r = gpu::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb, scene);
+    r.show_collision = cli.collision;
     r.update_vertices(&scene.posed_vertices(clip, cli.time));
-    let cam = Camera::frame(scene, cli);
+    let mut cam = Camera::frame(scene, cli);
+    if let Some(p) = play.as_mut() {
+        // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
+        cam.yaw = p.player.facing;
+        cam.pitch = ORBIT_PITCH;
+        let start = p.player.pos;
+        let keys: HashSet<KeyCode> = if cli.run {
+            [KeyCode::KeyW, KeyCode::ShiftLeft].into()
+        } else {
+            [KeyCode::KeyW].into()
+        };
+        let steps = (cli.walk * 60.0).round() as usize;
+        for _ in 0..steps {
+            p.step(1.0 / 60.0, intent_from_keys(&keys, &cam));
+        }
+        // Let the animation settle into the current motion for a moment.
+        p.step(
+            1.0 / 60.0,
+            intent_from_keys(&if steps > 0 { keys } else { HashSet::new() }, &cam),
+        );
+        println!(
+            "after {:.1}s: Wilbur moved {:.2} m to {:.2?}, motion {:?}, on ground {}",
+            cli.walk,
+            p.player.pos.distance(start),
+            p.player.pos.to_array(),
+            p.motion(),
+            p.player.on_ground
+        );
+        r.set_actor(p.actor());
+        r.update_actor_vertices(&p.posed_actor());
+        cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
+    }
     let rgba = r.screenshot(w, h, cam.view_proj(w as f32 / h as f32))?;
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
@@ -300,6 +414,8 @@ struct WindowState {
     playing: bool,
     time: f32,
     last_frame: Instant,
+    /// Third-person camera distance in play mode.
+    orbit: f32,
 }
 
 struct App {
@@ -308,6 +424,10 @@ struct App {
     clip: Option<usize>,
     state: Option<WindowState>,
     music: Option<music::Music>,
+    /// Play mode (levels): Wilbur and the collision world.
+    play: Option<play::Play>,
+    /// Free camera instead of following Wilbur.
+    fly: bool,
 }
 
 impl App {
@@ -322,6 +442,11 @@ impl App {
             Some(m) => format!("{name} — ♪ {} (M mutes)", m.track),
             None => name,
         };
+        if self.play.is_some() && !self.fly {
+            return format!(
+                "{name} — WASD walk, Shift run, Space jump, click + mouse to look, F free camera"
+            );
+        }
         match self.clip {
             Some(c) => format!(
                 "{name} — {} ({}/{})  click to look, WASD move, [ ] clips, P pause",
@@ -359,8 +484,15 @@ impl ApplicationHandler for App {
             config.format = *f;
         }
         surface.configure(&device, &config);
-        let renderer = gpu::Renderer::new(device, queue, config.format, &self.scene);
-        let camera = Camera::frame(&self.scene, &self.cli);
+        let mut renderer = gpu::Renderer::new(device, queue, config.format, &self.scene);
+        renderer.show_collision = self.cli.collision;
+        let mut camera = Camera::frame(&self.scene, &self.cli);
+        if let Some(p) = &self.play {
+            renderer.set_actor(p.actor());
+            renderer.update_actor_vertices(&p.posed_actor());
+            camera.yaw = p.player.facing;
+            camera.pitch = ORBIT_PITCH;
+        }
         self.state = Some(WindowState {
             window,
             surface,
@@ -373,6 +505,7 @@ impl ApplicationHandler for App {
             playing: true,
             time: self.cli.time,
             last_frame: Instant::now(),
+            orbit: self.cli.zoom.unwrap_or(ORBIT_DISTANCE),
         });
     }
 
@@ -410,7 +543,11 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                s.camera.speed = (s.camera.speed * 1.15f32.powf(d)).clamp(0.01, 1000.0);
+                if self.play.is_some() && !self.fly {
+                    s.orbit = (s.orbit * 0.9f32.powf(d)).clamp(1.0, 12.0);
+                } else {
+                    s.camera.speed = (s.camera.speed * 1.15f32.powf(d)).clamp(0.01, 1000.0);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {
@@ -427,8 +564,13 @@ impl ApplicationHandler for App {
                 match code {
                     KeyCode::Escape if s.captured => release(s),
                     KeyCode::Escape => event_loop.exit(),
-                    KeyCode::KeyR => s.camera = s.home,
+                    KeyCode::KeyR => match self.play.as_mut() {
+                        Some(p) if !self.fly => p.player.respawn(),
+                        _ => s.camera = s.home,
+                    },
+                    KeyCode::KeyF if self.play.is_some() => self.fly = !self.fly,
                     KeyCode::KeyP => s.playing = !s.playing,
+                    KeyCode::KeyC => s.renderer.show_collision = !s.renderer.show_collision,
                     // The window title follows on the next redraw.
                     KeyCode::KeyM => {
                         if let Some(m) = &self.music {
@@ -456,7 +598,17 @@ impl ApplicationHandler for App {
                 // Cap the step so a stall (e.g. dragging the window) doesn't jump the camera.
                 let dt = now.duration_since(s.last_frame).as_secs_f32().min(0.1);
                 s.last_frame = now;
-                s.camera.fly(&s.keys, dt);
+                match self.play.as_mut() {
+                    Some(p) if !self.fly => {
+                        let intent = intent_from_keys(&s.keys, &s.camera);
+                        p.step(dt, intent);
+                        s.renderer.update_actor_vertices(&p.posed_actor());
+                        // Orbit: keep the camera from looking too far under or over him.
+                        s.camera.pitch = s.camera.pitch.clamp(-0.5, 1.3);
+                        s.camera.pos = p.camera_position(s.camera.forward(), s.orbit);
+                    }
+                    _ => s.camera.fly(&s.keys, dt),
+                }
                 if let Some(c) = self.clip {
                     if s.playing {
                         s.time += dt * TICKS_PER_SECOND;

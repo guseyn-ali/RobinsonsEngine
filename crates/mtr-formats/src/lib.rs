@@ -4,6 +4,7 @@
 //! see `docs/formats.md` for the byte layouts.
 
 pub mod anim;
+pub mod collision;
 pub mod dbl;
 pub mod hog;
 pub mod material;
