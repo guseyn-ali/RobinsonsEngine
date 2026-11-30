@@ -12,6 +12,9 @@ the tools read files from your install directory.
 - `crates/mtr-tool`: the `mtr` command-line inspector
 - `crates/mtr-viewer`: real-time viewer (wgpu → Metal) for models, levels and animations
 - `docs/formats.md`: reverse-engineering notes
+- **Contributing (humans and AI agents): start with [AGENTS.md](AGENTS.md)**, then
+  [docs/ROADMAP.md](docs/ROADMAP.md) (task cards), [docs/reverse-engineering.md](docs/reverse-engineering.md)
+  and [docs/architecture.md](docs/architecture.md). `scripts/scan-all.sh` checks the whole install.
 
 ## Usage
 

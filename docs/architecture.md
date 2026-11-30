@@ -1,0 +1,66 @@
+# Architecture
+
+Three crates. Data flows one way: **bytes → `mtr-formats` → tools / viewer**.
+
+```
+game install (read-only)
+   │  .dbl .mdb .hog .var WorldDatabase.txt
+   ▼
+mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
+   │
+   ├──► mtr-tool     `mtr` CLI: list / scan / export / software render (inspection + regression)
+   │
+   └──► mtr-viewer   real-time proto-engine: wgpu (Metal), winit, rodio
+```
+
+## `crates/mtr-formats`: one module per format
+
+| Module | Reads | Doc section |
+|---|---|---|
+| `hog` | `.hog` archives (configs, Ogg audio) | `.hog` |
+| `dbl` | `.dbl` / `.mdb` chunk container | `.dbl` |
+| `texture` | chunk `0x82` textures, `0x87` animated textures | Texture set, Animated textures |
+| `mesh` | chunks `0x22` / `0x23`: models, parts, vertex buffers, draws | Meshes |
+| `material` | chunks `0x67` materials, `0x29` texture lists | Materials |
+| `skeleton` | bone records after the models in `0x23` | Skeletons |
+| `anim` | `.mdb` chunks `0x100` / `0x102`, plus `pose()` | Animations |
+| `node` | chunk `0x60` level scene nodes | Level layout |
+| `collision` | chunk `0x280` level collision | Collision |
+| `var` | `scene.var`, `tonemapping.var`, `LightBloom.var` | Level look |
+| `worlddb` | `data/WorldDatabase.txt` | Level music |
+
+Rules: parsers take byte slices and return `Result`; they never panic on bad input, never
+touch the file system, and carry their byte layout in the module's `//!` docs.
+
+## `crates/mtr-tool`: the `mtr` inspector
+
+Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`. Each has `list`
+(one file) and `scan` (the whole install, with a problem count); some can export (PNG, OBJ).
+`render.rs` is a small orthographic software rasteriser, used by `mtr mesh png` to check
+geometry, textures and poses without a GPU.
+
+## `crates/mtr-viewer`: proto-engine
+
+| Module | Role |
+|---|---|
+| `main.rs` | CLI flags, winit event loop, input, cameras, mode switching (play / free / model / collision view) |
+| `scene.rs` | `Scene::load(dbl, mdb)`: turns a file into GPU-ready batches and images, places level geometry through nodes, CPU skinning (`posed_vertices`), spawn-point ranking |
+| `gpu.rs` | `Renderer`: wgpu pipeline (MSAA, mipmaps, alpha-to-coverage, blending modes, reversed depth), uploads, `draw`, off-screen `screenshot` |
+| `post.rs` | Exposure adaptation, bright pass, blur, bloom composite, tone mapping (DirectX HDR sample formulas) |
+| `look.rs` | Reads a level's `.var` files: clear colour, fog, FOV, bloom settings |
+| `play.rs` | Play mode: Wilbur's model and animations, driven by `player.rs` |
+| `player.rs` | Character controller: walk, run, steps, gravity, jump; which animation to show |
+| `collide.rs` | `CollisionWorld`: a grid of collision triangles (level + props); floor, ray and push-out queries |
+| `cast.rs` | Characters standing in levels: a node name → model + idle animation table |
+| `pickups.rs` | Pickup models at their nodes: spinning, bobbing, collected on touch |
+| `music.rs` | Level music: `WorldDatabase.txt` → `music.hog` → looped with rodio |
+
+Frame loop (play mode): input → `Play::step` (controller against `CollisionWorld`, animation
+time) → CPU-pose the actor and cast → upload vertices → `Renderer::draw` (scene pass) → `post`.
+
+## Where new things go
+
+- New format → `mtr-formats/src/<name>.rs` + `mtr-tool` `list`/`scan` + `docs/formats.md`.
+- New runtime system (sound, particles, scripts VM, UI) → its own module in `mtr-viewer`,
+  wired into `main.rs` with as few lines as possible. Once the viewer becomes a game, systems
+  may move to a new `mtr-engine` crate. Discuss that with the owner first.

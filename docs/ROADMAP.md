@@ -1,0 +1,237 @@
+# Roadmap and task cards
+
+Goal: play *Meet the Robinsons* natively on macOS, from the user's own game files.
+
+Read [AGENTS.md](../AGENTS.md) first. To claim a card, set its **Status** to
+`in progress (<agent>, branch ai/<id>-…)` in your branch's first commit.
+Two cards can run at the same time only if their **Touches** lists don't overlap.
+`shared` means a hot file: change as little as possible there (one enum variant, one match
+arm, one `pub mod` line).
+
+## Where we are (2026-11-30)
+
+| Area | Status |
+|---|---|
+| Archives `.hog`, bundles `.dbl` / `.mdb` | ✅ decoded, whole install scanned |
+| Textures, animated textures | ✅ |
+| Meshes (static + skinned), materials | ✅ |
+| Skeletons, animations, skinning | ✅ |
+| Level layout (scene nodes), collision | ✅ |
+| Level music, level look (`.var`), `WorldDatabase.txt` | ✅ |
+| Viewer: render levels, play as Wilbur (walk/run/jump), collision, bloom/fog | ✅ working |
+| Viewer: characters standing in levels | 🔍 4 levels, hand-made name table |
+| Viewer: pickups | 🔍 in progress (owner, uncommitted) |
+| Scripts `.sx` (game logic), particles, sound effects, cutscenes, UI, video | ❓ not started |
+
+Without the `.sx` scripts we have levels you can walk around, but no game: no doors,
+triggers, missions, enemies or level transitions. **F1/F2 are the critical path.**
+
+## Order of work
+
+1. **Q2 first, alone.** It splits `mtr-tool/src/main.rs`, which nearly every format card touches.
+2. Then in parallel: F1 (scripts), plus any of F3–F17 and E1/E12/Q1/Q3, picking cards whose
+   **Touches** don't overlap.
+3. Engine cards (E…) follow the format cards they depend on.
+
+---
+
+## Quality
+
+### Q1: Clean up clippy warnings
+- **Status:** open · **Size:** S
+- **Touches:** any file with a warning (check `git status` for files others are editing first)
+- **Done when:** `cargo clippy --all-targets` prints no warnings; tests still pass.
+
+### Q2: Split the `mtr` CLI into per-format files
+- **Status:** open · **Size:** M · **Do this before other format cards**
+- **Touches:** `crates/mtr-tool/src/*` (all of it)
+- **Goal:** `main.rs` (≈1,700 lines) keeps only the clap enums and dispatch. Each command
+  group (`hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`) moves to its own file.
+  Pure refactor: same output.
+- **Done when:** `scripts/scan-all.sh` reports are byte-identical before and after.
+
+### Q3: CI
+- **Status:** open · **Size:** S
+- **Touches:** `.github/workflows/ci.yml` (new)
+- **Goal:** GitHub Actions on macOS: `cargo fmt --check`, `cargo clippy`, `cargo test`. No
+  game data in CI.
+
+### Q4: Regression baselines
+- **Status:** open · **Size:** M · **Depends:** Q2 helps
+- **Touches:** `scripts/`, `crates/mtr-tool/src/*` (shared)
+- **Goal:** make every `scan` print a stable machine-readable summary line, and add
+  `scripts/scan-all.sh --compare <old dir>` to diff the totals. Commit the format of the summary,
+  never the game-derived output.
+
+---
+
+## Formats (reverse engineering)
+
+Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` commands in
+`crates/mtr-tool/`, a section in `docs/formats.md`. Shared files for all of them:
+`crates/mtr-formats/src/lib.rs`, `crates/mtr-tool/src/main.rs`, `docs/formats.md`
+(add your own section; don't rewrite others).
+
+### F1: Scripts `.sx`: container and tables  ⭐ critical path
+- **Status:** open · **Size:** L
+- **Touches:** new `formats/src/sx.rs`, new `tool/src/sx.rs`
+- **Inputs:** `data/scripts/*.sx` (247). Magic `SLNG`, then `0x12345678`, then a header of
+  offsets and counts. Visible strings include function and node names.
+- **Goal:** parse the header, sections, string/constant tables, function or event tables.
+  Leave bytecode as raw bytes per function.
+- **Done when:** `mtr sx scan` accounts for every byte of all 247 files, and the
+  string tables are readable.
+
+### F2: Scripts `.sx`: bytecode and disassembler  ⭐ critical path
+- **Status:** open · **Size:** XL · **Depends:** F1
+- **Touches:** `formats/src/sx.rs` (or `sx_ops.rs`), `tool/src/sx.rs`
+- **Goal:** opcode table (size and operands of each opcode), `mtr sx disasm <file>`. Use
+  cross-references: strings that are node names (from `0x60`), animation action names
+  (`0x102`), sound names. Then identify the calls that spawn characters, open doors, change
+  level and play cutscenes.
+- **Done when:** every function of every script disassembles with no unknown-length opcode,
+  and the doc lists the opcodes understood so far.
+
+### F3: Lights `0x200` and locators `0x201`
+- **Status:** open · **Size:** S
+- **Touches:** new `formats/src/light.rs`, `tool` (world command group)
+- **Inputs:** `0x200` has names like `ingamelight_002`, colours, position, radius.
+  `0x201` has named locators like `locator_frankie_platform`.
+- **Done when:** scanned in all levels, and positions checked against level geometry (screenshot).
+
+### F4: Camera paths `0x203` / `0x210`
+- **Status:** open · **Size:** M
+- **Touches:** new `formats/src/campath.rs`, `tool`
+- **Inputs:** names like `MR_campath`. Probably splines plus trigger volumes.
+- **Done when:** all levels scan; paths drawn over a top view line up with corridors.
+
+### F5: Per-model properties `0x209`
+- **Status:** open · **Size:** S
+- **Touches:** new `formats/src/props.rs`, `tool`
+- **Inputs:** key/value strings per model: `instance_index`, `texture_transform_uvel`
+  (scrolling textures), …
+- **Done when:** every key in the game is listed with its value types and counts.
+
+### F6: Particle systems `0x64`–`0x6D`, `0x84`–`0x8C`
+- **Status:** open · **Size:** L
+- **Touches:** new `formats/src/particle.rs`, `tool`
+- **Inputs:** `data_dx/particles/*.dbl` (one per level plus effects). Chunk version is `0x0A`,
+  not `0x0E`. Limits per level are in `WorldDatabase.txt` (`maxparticles`, …).
+- **Done when:** every particle chunk parses; emitters, textures and key parameters are named.
+
+### F7: Sound: banks `.dba`, emitters `0x600` / `0x601`, `say.hog`
+- **Status:** open · **Size:** M–L
+- **Touches:** new `formats/src/sound.rs`, `tool`
+- **Inputs:** `data_dx/sound/*.dba` (29). Emitters have names like `fire_loop`. `.say` files
+  in `data/say.hog` are text (volume, pitch). `data/soundocc.txt`.
+- **Done when:** banks list their sounds and decode to PCM (check by listening to an exported
+  WAV); emitters scanned in all levels.
+
+### F8: Collision extras
+- **Status:** open · **Size:** M
+- **Touches:** `formats/src/collision.rs`, `tool` (world group)
+- **Goal:** the per-object spatial tree, the triangle tag's surface types (6 values), the
+  `0x281` chunk, and the convex hulls in `0x284`.
+- **Done when:** documented with evidence. For example, the tags line up with water, ladder
+  and death surfaces in the viewer's collision view.
+
+### F9: Material and render-group flags
+- **Status:** open · **Size:** M
+- **Touches:** `formats/src/material.rs`, `formats/src/mesh.rs`
+- **Goal:** the layer flag bytes, the colour word, environment-map layers, render-group flags,
+  and the mesh `list1` records. Cross-check with the `.AuxImageAttr` text files (`TwoSidedFaces`,
+  `RealTimeLit`, …).
+
+### F10: Mesh open questions
+- **Status:** open · **Size:** S–M
+- **Touches:** `formats/src/mesh.rs`
+- **Goal:** what extra model parts are (LOD? damage states? up to 68 per model), and the
+  model header flags.
+
+### F11: Cutscenes `.cut`
+- **Status:** open · **Size:** M–L
+- **Touches:** new `formats/src/cut.rs`, `tool`
+- **Inputs:** `data/cutscene/` (47 `.cut`), `data/CutPreview.cut`.
+
+### F12: UI screens and fonts
+- **Status:** open · **Size:** L
+- **Touches:** new `formats/src/screen.rs`, `formats/src/font.rs`, `tool`
+- **Inputs:** `data/screens/*.sc`, `.sc7` (41 each), `.sct`, `.sdt` (40 each), with `.h` ID headers;
+  `.fnt` (15); `data_dx/FrontEnd`, `data_dx/newhud`.
+
+### F13: Bink video: decide the approach
+- **Status:** open · **Size:** M (research)
+- **Touches:** `docs/` only, until a decision is made
+- **Inputs:** 26 `.bik` files in `data_dx/fmv`.
+- **Goal:** compare options: our own Rust decoder; linking FFmpeg's Bink decoder (LGPL)
+  dynamically; converting once on the user's machine. Write up licensing, effort and
+  playback quality. The owner decides.
+
+### F14: Localisation
+- **Status:** open · **Size:** S–M
+- **Touches:** new `formats/src/lang.rs`, `tool`
+- **Inputs:** `data/*.gfg` (XML), `data/lang/`. Many names in the data are string IDs
+  (`LevelName_a1_egypt`).
+
+### F15: Game data tables
+- **Status:** open · **Size:** M
+- **Touches:** new modules, `tool`
+- **Inputs:** `data/inventoryInfo`, `scannerMissionInfo`, `transmogrifierInfo`, `collect.hog`,
+  `mission.hog`, `scanner.hog`, `data/tables`, `playerdb.txt`.
+
+---
+
+## Engine (viewer → game)
+
+`crates/mtr-viewer/src/main.rs` is shared and hot. Keep new features in their own modules.
+
+### E1: Gamepad input
+- **Status:** open · **Size:** S
+- **Touches:** new `viewer/src/input.rs`, `player.rs`, `main.rs` (shared)
+- **Goal:** `gilrs`. Left stick moves, right stick orbits the camera, A jumps; works alongside
+  the keyboard.
+
+### E2: Sound effects and ambient emitters
+- **Status:** blocked · **Depends:** F7
+
+### E3: Particle rendering
+- **Status:** blocked · **Depends:** F6
+
+### E4: Scrolling and animated textures in levels
+- **Status:** open after F5 · **Size:** S–M
+- **Touches:** `viewer/src/scene.rs`, `gpu.rs`
+- **Goal:** apply `texture_transform_uvel` (F5) and play `0x87` animated-texture frames.
+
+### E5: Characters in every level
+- **Status:** open · **Size:** M (better after F1/F2)
+- **Touches:** `viewer/src/cast.rs`
+- **Goal:** extend the name→model table beyond the 4 levels covered, or derive it from
+  the scripts once F2 lands.
+
+### E6: Load levels the way the game does
+- **Status:** open · **Size:** M
+- **Touches:** new `viewer/src/loader.rs`, `scene.rs`
+- **Goal:** follow `data/FileList.txt`: load `[permanent]` files once, then each world's file
+  list, giving shared objects, particles and sounds.
+
+### E7: Doors, triggers, level transitions
+- **Status:** blocked · **Depends:** F2 · **Size:** L
+
+### E8: Game camera
+- **Status:** blocked · **Depends:** F4 · **Size:** M
+
+### E9: Wilbur's moves: ledge grab, climbing, charge ball, Havoc gloves
+- **Status:** open (animations exist; behaviour needs F2 to match the game) · **Size:** XL
+- **Touches:** `viewer/src/player.rs`, `play.rs`
+
+### E10: Menus and HUD
+- **Status:** blocked · **Depends:** F12, F14
+
+### E11: Cutscene player
+- **Status:** blocked · **Depends:** F11, F13
+
+### E12: macOS app packaging
+- **Status:** open · **Size:** M
+- **Touches:** new `packaging/`, small change to viewer start-up
+- **Goal:** a `.app` bundle that asks for the game folder on first launch and remembers it.
+  Never bundle game files.
