@@ -634,7 +634,7 @@ mod tests {
         buf.extend_from_slice(b"test.sx\0");
         let p_sla = buf.len();
         buf.extend_from_slice(b"test.sla\0");
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
 

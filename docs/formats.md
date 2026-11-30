@@ -584,3 +584,5 @@ Following `string_offsets` (`string_count × u32` self-relative pointers) are th
 **Still open:**
 * Bytecode instruction encoding inside `0x68..s44` (F2).
 * Exact semantics of the intermediate tables (`0x44` line/debug records, `0x4C`, `0x50`, `0x54` constants/globals, and `0x58`/`0x60` variable hash/records).
+* The `0x48` "scope" table is a guess at a name: only 47 of the 5,731 function entry points (`0x5C`) equal a record's `start_word`, so the records are probably not function or block scopes. Don't build F2 on that name.
+* The function-table `name_hash` algorithm (not yet checked against the names).
