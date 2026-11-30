@@ -7,6 +7,7 @@ mod mat;
 mod mesh;
 mod render;
 mod skel;
+mod sx;
 mod tex;
 mod world;
 
@@ -68,6 +69,11 @@ enum Cmd {
     Light {
         #[command(subcommand)]
         cmd: light::LightCmd,
+    },
+    /// Work with compiled .sx scripts (SLNG)
+    Sx {
+        #[command(subcommand)]
+        cmd: sx::SxCmd,
     },
 }
 
@@ -217,5 +223,6 @@ fn main() -> Result<()> {
         Cmd::Anim { cmd } => anim::run(cmd),
         Cmd::World { cmd } => world::run(cmd),
         Cmd::Light { cmd } => light::run(cmd),
+        Cmd::Sx { cmd } => sx::run(cmd),
     }
 }

@@ -555,3 +555,32 @@ Header: `u16 count`, `u16 version` (`1` in every shipped file), followed by `cou
 **Still open:**
 * Why `0x200` stores duplicate `color2`/`position2` slots, and what `reserved_44` and `flags_84` (`0x70`) represent.
 * Exact meaning of the `params` floats at `0x60..0x84` (likely attenuation/range/intensity parameters, especially `+0x68`, `+0x78`, `+0x7C` on point lights).
+
+## Scripts (`.sx`): container
+
+* Status: 🔍 container and tables decoded (bytecode opcodes are F2)
+* Reader: [`crates/mtr-formats/src/sx.rs`](../crates/mtr-formats/src/sx.rs)
+
+Evidence: `mtr sx scan` parses all **247 `.sx` files** (loose files under `data/scripts/`, `data/objects/`, `data/actors/`, `data/characters/`, `data/avatars/`) and accounts for **5,869,584 / 5,869,584 bytes** (5,731 functions, 3,900 scopes, 32,439 strings / 10,817 unique, 930,560 bytecode bytes) with **0 problems**. Cross-checking the string tables against the rest of the install matches **111 / 18,079** scene nodes, **638 / 701** animation action names, **0 / 128** lights, and **19 / 335** locators.
+
+Every pointer in the format is self-relative using `target = field_offset + 1 + u32_value`.
+
+| Offset | Type | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | `[u8; 4]` | `magic` | `"SLNG"` |
+| `0x04` | `u32` | `version` | `0x100A` in all 247 files |
+| `0x08` | `u32` | `endian_check` | `0x12345678` |
+| `0x0C` | `u32` | `file_size` | Exact byte length of the file |
+| `0x10` | `u32` | `source_sx_ptr` | Self-relative ptr → source `.sx` path |
+| `0x14` | `u32` | `sla_name_ptr` | Self-relative ptr → `.sla` filename |
+| `0x18` | `u32` | `code_words` | `u16` bytecode unit count (`0x68..s44`) |
+| `0x1C` | `u32` | `line_count` | 8-byte debug/line records (`== code_words`) |
+| `0x20` | `u32` | `scope_count` | 8-byte scope records (`parent, start_word, end_word, flags`) |
+| `0x24..0x3C` | `u32[7]` | table counts | Counts for `0x4C` (12 B), `0x50` (16 B), `0x54` (16 B), strings (4 B ptrs), `0x58` (8 B), `0x5C` (12 B function hash slots), `0x60` (8 B) |
+| `0x40..0x64` | `u32[10]` | section ptrs | Self-relative ptrs tiling `0x68..string_pool` contiguously |
+
+Following `string_offsets` (`string_count × u32` self-relative pointers) are the NUL-terminated string pool, `source_sx`, `sla_name`, and `0..3` NUL alignment bytes to EOF.
+
+**Still open:**
+* Bytecode instruction encoding inside `0x68..s44` (F2).
+* Exact semantics of the intermediate tables (`0x44` line/debug records, `0x4C`, `0x50`, `0x54` constants/globals, and `0x58`/`0x60` variable hash/records).

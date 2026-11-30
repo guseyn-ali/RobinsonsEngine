@@ -73,7 +73,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 (add your own section; don't rewrite others).
 
 ### F1: Scripts `.sx`: container and tables  ⭐ critical path
-- **Status:** in progress (Antigravity, branch ai/F1-sx-container) · **Size:** L
+- **Status:** done (Antigravity, branch ai/F1-sx-container) · **Size:** L
 - **Touches:** new `formats/src/sx.rs`, new `tool/src/sx.rs`
 - **Inputs:** `data/scripts/*.sx` (247). Magic `SLNG`, then `0x12345678`, then a header of
   offsets and counts. Visible strings include function and node names.
@@ -85,6 +85,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 ### F2: Scripts `.sx`: bytecode and disassembler  ⭐ critical path
 - **Status:** open · **Size:** XL · **Depends:** F1
 - **Touches:** `formats/src/sx.rs` (or `sx_ops.rs`), `tool/src/sx.rs`
+- **Inputs:** 247 loose `.sx` files under `data/` (930,560 bytecode bytes across 5,731
+  functions). Bytecode is `u16` words (`0x68..s44`), with 1:1 8-byte line/debug records
+  (`s44`), lexical scopes (`0x48`), and named entry points in `0x5C`. All pointers use
+  `field_offset + 1 + u32_val`. String tables match 638/701 anim actions, 111 scene nodes,
+  and 19 locators.
 - **Goal:** opcode table (size and operands of each opcode), `mtr sx disasm <file>`. Use
   cross-references: strings that are node names (from `0x60`), animation action names
   (`0x102`), sound names. Then identify the calls that spawn characters, open doors, change

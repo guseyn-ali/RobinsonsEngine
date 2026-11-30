@@ -27,6 +27,7 @@ mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
 | `node` | chunk `0x60` level scene nodes | Level layout |
 | `collision` | chunk `0x280` level collision | Collision |
 | `light` | chunks `0x200` lights, `0x201` locators | Lights and locators |
+| `sx` | `.sx` compiled script containers (`SLNG`) | Scripts (`.sx`): container |
 | `var` | `scene.var`, `tonemapping.var`, `LightBloom.var` | Level look |
 | `worlddb` | `data/WorldDatabase.txt` | Level music |
 
@@ -35,7 +36,7 @@ touch the file system, and carry their byte layout in the module's `//!` docs.
 
 ## `crates/mtr-tool`: the `mtr` inspector
 
-Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`. Each has `list`
+Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `sx`. Each has `list`
 (one file) and `scan` (the whole install, with a problem count); some can export (PNG, OBJ).
 `render.rs` is a small orthographic software rasteriser, used by `mtr mesh png` to check
 geometry, textures and poses without a GPU.
