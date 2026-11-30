@@ -623,3 +623,15 @@ Example (`holobri.sx`, `Init`, 5 words): `push_i32 0`, `op_0x2f`, `op_0x32`.
 **Still open:**
 * Exact stack effects and semantics of `0x00..0x21`, `0x29..0x32`, and how `call_ext` (`0x28`) resolves native function names via `table_54` (`0x54`).
 * Identifying the specific native calls that spawn characters, open doors, change levels, and play cutscenes (F2 stage 2).
+
+**Review notes (independent re-decode):** with each opcode's length changed by ±1 in turn, the
+decode checks (jump targets on instruction starts, `call` targets on function entries, operand
+words sharing the opcode word's `0x44` record) catch 63 of 68 changes. The 5 they don't catch:
+
+* `0x21`, `0x31`: never appear in shipped scripts; their length (1) is a guess.
+* `0x08` is always followed by `0x05` (458 of 458), and `0x2F` by `0x32` (2,316 of 2,316), so
+  each pair may be a single longer instruction; the data can't tell these apart.
+* `0x19`: only 2 occurrences; its length is weakly supported.
+
+Matching counts hint at compound constructs worth checking in stage 2: `0x1B` and `0x25`
+(2,290 each), `0x1C` and `0x24` (704 each), `0x2B`, `0x2C` and `0x2D` (122 each).
