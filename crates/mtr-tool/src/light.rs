@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use mtr_formats::dbl::Dbl;
 use mtr_formats::light::{parse_lights, parse_locators, LightKind, LIGHT_CHUNK, LOCATOR_CHUNK};
+
+use crate::common::collect_dbls;
 
 #[derive(Subcommand)]
 pub enum LightCmd {
@@ -13,21 +15,6 @@ pub enum LightCmd {
     List { file: PathBuf },
     /// Parse every 0x200 and 0x201 chunk under a directory and report problems
     Scan { dir: PathBuf },
-}
-
-fn collect_dbls(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_dbls(&path, out)?;
-        } else if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("dbl"))
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 pub fn run(cmd: LightCmd) -> Result<()> {

@@ -372,7 +372,10 @@ mod tests {
         }
     }
 
-    fn build_light_chunk(entries: &[(&str, LightKind, [f32; 4], [f32; 3], [f32; 3])]) -> Vec<u8> {
+    /// (name, kind, colour, position, direction)
+    type TestLight<'a> = (&'a str, LightKind, [f32; 4], [f32; 3], [f32; 3]);
+
+    fn build_light_chunk(entries: &[TestLight]) -> Vec<u8> {
         let count = entries.len();
         let first_off = (4 + count * 4 + 15) & !15;
         let mut out = Vec::new();
