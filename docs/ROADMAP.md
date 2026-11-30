@@ -43,7 +43,7 @@ triggers, missions, enemies or level transitions. **F1/F2 are the critical path.
 - **Done when:** `cargo clippy --all-targets` prints no warnings; tests still pass.
 
 ### Q2: Split the `mtr` CLI into per-format files
-- **Status:** in progress (Antigravity, branch ai/Q2-split-mtr-cli) · **Size:** M · **Do this before other format cards**
+- **Status:** done (Antigravity, branch ai/Q2-split-mtr-cli) · **Size:** M · **Do this before other format cards**
 - **Touches:** `crates/mtr-tool/src/*` (all of it)
 - **Goal:** `main.rs` (≈1,700 lines) keeps only the clap enums and dispatch. Each command
   group (`hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`) moves to its own file.
