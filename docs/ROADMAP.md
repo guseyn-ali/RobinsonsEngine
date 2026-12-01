@@ -220,10 +220,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   list, giving shared objects, particles and sounds.
 
 ### E7: Doors, triggers, level transitions
-- **Status:** blocked · **Depends:** F2 · **Size:** L
+- **Status:** open (F2 done) · **Depends:** F2 · **Size:** L
 
 ### E8: Game camera
-- **Status:** blocked · **Depends:** F4 · **Size:** M
+- **Status:** open (F4 done) · **Depends:** F4 · **Size:** M
 
 ### E9: Wilbur's moves: ledge grab, climbing, charge ball, Havoc gloves
 - **Status:** open (animations exist; behaviour needs F2 to match the game) · **Size:** XL
@@ -283,3 +283,9 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** `crates/mtr-vm/src/{commands,world_host}.rs`, `crates/mtr-formats/src/{sound,campath}.rs`, `crates/mtr-tool/src/*`, `crates/mtr-viewer/src/{scripts,scene,gpu,collide,pickups,music,sfx,cast,main}.rs`
 - **Goal:** Phase A: `.AP` command blocks (`constVel`/`constRot`/`moveRel`/`slaveTo`, `collisionOn`/`Off`, `visibilityInstance`, `actorActivate`/`Deactivate`, `overrideOBB`, `setSurfaceType`, `eventN`/`commandN`/`deathcmd`/`expcmd`/`eopcmd`/`trigcmd`/`activateCmd`/`allReceivedCmd`, `spawnPickups`, music triggers & teleporters); Phase B: prop `.mdb` playback & animated doors/levers with collision updates; Phase C: `.dba` sound banks, `SfxPlay`/`.say`/`soundocc.txt`, `0x600`/`0x601` ambient emitters; Phase D: camera paths `0x203`/`0x210` & docs/verification.
 - **Progress:** K1–K12 done (all 4 phases complete: `.AP` commands, prop `.mdb` animations & door collision, `.dba`/`.say`/`0x600`/`0x601` sound, `0x203`/`0x210` camera paths, docs & full verification)
+
+### E19: Game camera
+- **Status:** in progress (Antigravity, branch ai/E19-game-camera) · **Size:** XL · **Depends:** E18
+- **Touches:** `crates/mtr-viewer/src/{gamecam(new),main,scripts,gpu}.rs`, `crates/mtr-vm/src/world_host.rs`, `crates/mtr-formats/src/{campath,sound}.rs`, `crates/mtr-tool/src/{camera(new),campath,sound}.rs`, `docs/*`
+- **Goal:** Replace the viewer's simple chase camera with the game's camera driven by camera volumes, camera paths (`0x203`/`0x210`), named camera actors, and camera/path natives; fix E18 review loose ends (`.dba` via `Dbl::parse`, magnifier model & empty sound name checks, house-style docs).
+- **Progress:** starting K1
