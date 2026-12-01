@@ -23,6 +23,8 @@ pub struct ActorState {
     pub rot_y: f32,
     pub ang_vel_y: f32,
     pub rot_target: Option<(f32, f32, f32, f32)>,
+    pub health: f32,
+    pub max_health: f32,
 }
 
 impl ActorState {
@@ -39,6 +41,8 @@ impl ActorState {
             rot_y: 0.0,
             ang_vel_y: 0.0,
             rot_target: None,
+            health: 100.0,
+            max_health: 100.0,
         }
     }
 }
@@ -105,6 +109,17 @@ pub enum HostAction {
     },
     SwitchLevel {
         level: String,
+    },
+    HealthChanged {
+        actor: u32,
+        health: f32,
+        max_health: f32,
+    },
+    ActorDied {
+        actor: u32,
+    },
+    SetCheckpoint {
+        pos: [f32; 3],
     },
 }
 
@@ -365,7 +380,7 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Handle(self.avatar_handle)]
             }
-            "Players_GetActor" => {
+            "Players_GetActor" | "Players_GetActorHandle" => {
                 self.record_call(name, ImplKind::Real);
                 let idx = args.first().map(Value::as_i32).unwrap_or(0);
                 let h = if idx == 0 { self.avatar_handle } else { 0 };
@@ -745,9 +760,97 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Float(self.last_dt)]
             }
-            "GetHealth" | "GetMaxHealth" => {
+            "GetHealth" => {
                 self.record_call(name, ImplKind::Real);
-                vec![Value::Float(100.0)]
+                let h = args
+                    .first()
+                    .map(Value::as_handle)
+                    .unwrap_or(self.avatar_handle);
+                let hp = self.actors.get(&h).map(|a| a.health).unwrap_or(100.0);
+                vec![Value::Float(hp)]
+            }
+            "GetMaxHealth" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args
+                    .first()
+                    .map(Value::as_handle)
+                    .unwrap_or(self.avatar_handle);
+                let max_hp = self.actors.get(&h).map(|a| a.max_health).unwrap_or(100.0);
+                vec![Value::Float(max_hp)]
+            }
+            "AddHealth" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args
+                    .first()
+                    .map(Value::as_handle)
+                    .unwrap_or(self.avatar_handle);
+                let delta = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.health = (a.health + delta).clamp(0.0, a.max_health);
+                    self.pending_actions.push(HostAction::HealthChanged {
+                        actor: h,
+                        health: a.health,
+                        max_health: a.max_health,
+                    });
+                    if a.health <= 0.0 {
+                        self.pending_actions
+                            .push(HostAction::ActorDied { actor: h });
+                    }
+                }
+                Vec::new()
+            }
+            "Kill" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args
+                    .first()
+                    .map(Value::as_handle)
+                    .unwrap_or(self.avatar_handle);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.health = 0.0;
+                    self.pending_actions.push(HostAction::HealthChanged {
+                        actor: h,
+                        health: 0.0,
+                        max_health: a.max_health,
+                    });
+                    self.pending_actions
+                        .push(HostAction::ActorDied { actor: h });
+                }
+                Vec::new()
+            }
+            "DamageRadius" => {
+                self.record_call(name, ImplKind::Real);
+                let center = read_vec3(args, 0);
+                let radius = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                let dmg = args.get(4).map(Value::as_f32).unwrap_or(0.0);
+                let av = self.avatar_handle;
+                if let Some(a) = self.actors.get_mut(&av) {
+                    let dx = a.position[0] - center[0];
+                    let dy = a.position[1] - center[1];
+                    let dz = a.position[2] - center[2];
+                    if dx * dx + dy * dy + dz * dz <= radius * radius && dmg > 0.0 {
+                        a.health = (a.health - dmg).max(0.0);
+                        self.pending_actions.push(HostAction::HealthChanged {
+                            actor: av,
+                            health: a.health,
+                            max_health: a.max_health,
+                        });
+                        if a.health <= 0.0 {
+                            self.pending_actions
+                                .push(HostAction::ActorDied { actor: av });
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            "SetupCheckpoint" => {
+                self.record_call(name, ImplKind::Real);
+                let pos = read_vec3(args, 0);
+                self.pending_actions.push(HostAction::SetCheckpoint { pos });
+                Vec::new()
+            }
+            "StartCheckpoint" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
             }
             "AipLastEnemyCollisionTime" => {
                 self.record_call(name, ImplKind::Real);

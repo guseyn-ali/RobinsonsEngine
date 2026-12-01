@@ -342,6 +342,48 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "void(actor, warp_node) (delta -2)",
         )),
+        "Players_GetActorHandle" => Some((
+            Some(1),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops index (1), pushes actor handle (delta 0)",
+        )),
+        "AddHealth" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(actor, delta_hp) (delta -2)",
+        )),
+        "Kill" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(actor) (delta -1)",
+        )),
+        "SetupCheckpoint" => Some((
+            Some(7),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(px, py, pz, dx, dy, dz, id) (delta -7)",
+        )),
+        "StartCheckpoint" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(id) (delta -1)",
+        )),
+        "DamageRadius" => Some((
+            Some(7),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void(x, y, z, radius, dmg, ...) (delta -7)",
+        )),
         "IsMultiPlayer"
         | "MoveSideAllowed"
         | "MoveForwardAllowed"

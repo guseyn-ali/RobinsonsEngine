@@ -615,6 +615,11 @@ fn screenshot(
             got += pickups::collect(&mut pickups, p.player.pos).len();
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
+                if let Some(respawn) = s.pending_respawn.take() {
+                    p.player.pos = glam::Vec3::from(respawn);
+                    p.player.vel_y = 0.0;
+                    p.player.settle(&p.world);
+                }
             }
         }
         if !pickups.is_empty() {
@@ -709,6 +714,10 @@ impl App {
         let name = match &self.music {
             Some(m) if m.is_muted() => format!("{name} — music muted (M)"),
             Some(m) => format!("{name} — ♪ {} (M mutes)", m.track),
+            None => name,
+        };
+        let name = match &self.scripts {
+            Some(sc) => format!("{name} — HP {:.0}/{:.0}", sc.player_health, sc.player_max_health),
             None => name,
         };
         if self.play.is_some() && !self.fly {

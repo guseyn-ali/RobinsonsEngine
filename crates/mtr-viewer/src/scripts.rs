@@ -47,6 +47,11 @@ pub struct ScriptRuntime {
     pub actions_logged: usize,
     pub on_screen_events: Vec<String>,
     pub pending_warp: Option<(String, Option<String>)>,
+    pub player_health: f32,
+    pub player_max_health: f32,
+    pub checkpoint_pos: Option<[f32; 3]>,
+    pub spawn_pos: [f32; 3],
+    pub pending_respawn: Option<[f32; 3]>,
     last_warp_point: Option<String>,
     logged_once: HashSet<String>,
 }
@@ -217,6 +222,13 @@ impl ScriptRuntime {
             host.actors.len()
         );
 
+        let spawn_pos = scene
+            .node_positions
+            .iter()
+            .filter_map(|(n, pos, _)| scene::spawn_rank(n).map(|r| (r, *pos)))
+            .min_by_key(|(r, _)| *r)
+            .map(|(_, p)| p)
+            .unwrap_or([0.0; 3]);
         Some(Self {
             world,
             host,
@@ -233,6 +245,11 @@ impl ScriptRuntime {
             actions_logged: 0,
             on_screen_events: Vec::new(),
             pending_warp: None,
+            player_health: 100.0,
+            player_max_health: 100.0,
+            checkpoint_pos: None,
+            spawn_pos,
+            pending_respawn: None,
             last_warp_point: None,
             logged_once: HashSet::new(),
         })
@@ -244,6 +261,7 @@ impl ScriptRuntime {
             if let Some(a) = self.host.actors.get_mut(&avatar) {
                 a.position = pos;
             }
+            let mut died = false;
             for t in &mut self.trigger_boxes {
                 let now_inside = t.contains(pos);
                 if now_inside {
@@ -260,6 +278,9 @@ impl ScriptRuntime {
                         "ActorEntered".into(),
                         Value::Handle(avatar),
                     );
+                    if t.name.to_ascii_lowercase().contains("death_plane") {
+                        died = true;
+                    }
                 } else if !now_inside && t.inside {
                     t.inside = false;
                     println!("scripts: trigger EXIT {} ({})", t.name, t.script);
@@ -270,6 +291,9 @@ impl ScriptRuntime {
                         Value::Handle(avatar),
                     );
                 }
+            }
+            if died {
+                self.kill_avatar();
             }
         }
 
@@ -438,6 +462,26 @@ impl ScriptRuntime {
                     println!("scripts: SwitchLevel({level:?})");
                     self.pending_warp = Some((level, self.last_warp_point.take()));
                 }
+                HostAction::HealthChanged {
+                    actor,
+                    health,
+                    max_health,
+                } => {
+                    if actor == self.host.avatar_handle {
+                        self.player_health = health;
+                        self.player_max_health = max_health;
+                        println!("scripts: Wilbur HP {health:.0}/{max_health:.0}");
+                    }
+                }
+                HostAction::ActorDied { actor } => {
+                    if actor == self.host.avatar_handle {
+                        self.kill_avatar();
+                    }
+                }
+                HostAction::SetCheckpoint { pos } => {
+                    println!("scripts: checkpoint set at {pos:.2?}");
+                    self.checkpoint_pos = Some(pos);
+                }
                 _ => {}
             }
         }
@@ -452,6 +496,18 @@ impl ScriptRuntime {
             self.on_screen_events.push(msg.clone());
             println!("{msg}");
         }
+    }
+
+    fn kill_avatar(&mut self) {
+        let dest = self.checkpoint_pos.unwrap_or(self.spawn_pos);
+        println!("scripts: Wilbur died -> respawning at {dest:.2?}");
+        self.player_health = self.player_max_health;
+        let av = self.host.avatar_handle;
+        if let Some(a) = self.host.actors.get_mut(&av) {
+            a.health = a.max_health;
+            a.position = dest;
+        }
+        self.pending_respawn = Some(dest);
     }
 
     pub fn sync_scene(
@@ -476,7 +532,11 @@ impl ScriptRuntime {
             .map(|(&ni, &(base, cur, rot_y))| (ni, base, cur, rot_y))
             .collect();
         if let Some(p) = play {
-            if delta != [0.0; 3] && p.player.on_ground {
+            if let Some(respawn) = self.pending_respawn.take() {
+                p.player.pos = glam::Vec3::from(respawn);
+                p.player.vel_y = 0.0;
+                p.player.settle(&p.world);
+            } else if delta != [0.0; 3] && p.player.on_ground {
                 p.player.pos += glam::Vec3::from(delta);
             }
             if self.dirty_collision {
