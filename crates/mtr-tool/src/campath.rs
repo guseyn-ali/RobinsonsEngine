@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use mtr_formats::campath::{parse_polylines_chunk, parse_splines_chunk};
+use mtr_formats::campath::{max_dist_to_polyline, parse_polylines_chunk, parse_splines_chunk};
 use mtr_formats::dbl::Dbl;
 
 use crate::common::collect_dbls;
@@ -65,6 +66,10 @@ fn scan(dir: &Path) -> Result<()> {
     let mut spline_chunks = 0usize;
     let mut total_polys = 0usize;
     let mut total_splines = 0usize;
+    let mut matched_pairs = 0usize;
+    let mut bsp_errs = Vec::new();
+    let mut bez_errs = Vec::new();
+    let mut cat_errs = Vec::new();
     let mut problems = 0usize;
 
     for path in &files {
@@ -80,11 +85,18 @@ fn scan(dir: &Path) -> Result<()> {
             Ok(d) => d,
             Err(_) => continue,
         };
+        let mut polys_by_name: HashMap<String, Vec<[f32; 3]>> = HashMap::new();
+        let mut splines_here = Vec::new();
         for (idx, ch) in dbl.chunks.iter().enumerate() {
             if ch.kind == 0x0203 {
                 poly_chunks += 1;
                 match parse_polylines_chunk(ch.trimmed()) {
-                    Ok(ps) => total_polys += ps.len(),
+                    Ok(ps) => {
+                        total_polys += ps.len();
+                        for p in ps {
+                            polys_by_name.insert(p.name.clone(), p.points);
+                        }
+                    }
                     Err(e) => {
                         println!("ERROR {} chunk {idx} (0x203): {e}", path.display());
                         problems += 1;
@@ -93,7 +105,10 @@ fn scan(dir: &Path) -> Result<()> {
             } else if ch.kind == 0x0210 {
                 spline_chunks += 1;
                 match parse_splines_chunk(ch.trimmed()) {
-                    Ok(ss) => total_splines += ss.len(),
+                    Ok(ss) => {
+                        total_splines += ss.len();
+                        splines_here.extend(ss);
+                    }
                     Err(e) => {
                         println!("ERROR {} chunk {idx} (0x210): {e}", path.display());
                         problems += 1;
@@ -101,10 +116,36 @@ fn scan(dir: &Path) -> Result<()> {
                 }
             }
         }
+        for sp in splines_here {
+            if let Some(poly) = polys_by_name.get(&sp.name) {
+                matched_pairs += 1;
+                let ts: Vec<f32> = (0..=64).map(|k| k as f32 / 64.0).collect();
+                let s_bsp: Vec<[f32; 3]> = ts.iter().map(|&t| sp.eval(t)).collect();
+                let s_bez: Vec<[f32; 3]> = ts.iter().map(|&t| sp.eval_bezier(t)).collect();
+                let s_cat: Vec<[f32; 3]> = ts.iter().map(|&t| sp.eval_catmull_rom(t)).collect();
+                bsp_errs.push(max_dist_to_polyline(&s_bsp, poly));
+                bez_errs.push(max_dist_to_polyline(&s_bez, poly));
+                cat_errs.push(max_dist_to_polyline(&s_cat, poly));
+            }
+        }
     }
 
+    let stats = |v: &mut Vec<f32>| -> (f32, f32, f32) {
+        if v.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let median = v[v.len() / 2];
+        let max = *v.last().unwrap_or(&0.0);
+        (mean, median, max)
+    };
+    let (bm, bmed, bmax) = stats(&mut bsp_errs);
+    let (zm, zmed, zmax) = stats(&mut bez_errs);
+    let (cm, cmed, cmax) = stats(&mut cat_errs);
+
     println!(
-        "{poly_chunks} 0x203 chunks ({total_polys} polylines), {spline_chunks} 0x210 chunks ({total_splines} splines), {problems} problems"
+        "{poly_chunks} 0x203 chunks ({total_polys} polylines), {spline_chunks} 0x210 chunks ({total_splines} splines), {matched_pairs} paired; bspline mean={bm:.4}m med={bmed:.4}m max={bmax:.4}m | bezier mean={zm:.4}m med={zmed:.4}m max={zmax:.4}m | catmull mean={cm:.4}m med={cmed:.4}m max={cmax:.4}m; {problems} problems"
     );
     if problems > 0 {
         anyhow::bail!("{problems} problems found");

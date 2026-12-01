@@ -124,6 +124,8 @@ pub struct Renderer {
     /// Trigger volume AABB boxes drawn in collision view (`C`), colour-coded by script type.
     trigger_batches: Vec<GpuBatch>,
     debug_batches: Vec<GpuBatch>,
+    line_pipeline: wgpu::RenderPipeline,
+    line_batches: Vec<GpuBatch>,
     /// The player model, drawn in both normal and collision views.
     actor: Vec<GpuBatch>,
     /// Level characters, every member's batches one after another.
@@ -222,7 +224,7 @@ impl Renderer {
             bind_group_layouts: &[&uniform_layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let make = |blend: Blend, cull: bool| {
+        let make = |blend: Blend, cull: bool, topology: wgpu::PrimitiveTopology| {
             let (state, entry) = match blend {
                 Blend::Opaque => (None, "fs_main"),
                 Blend::Alpha => (Some(wgpu::BlendState::ALPHA_BLENDING), "fs_blend"),
@@ -266,6 +268,7 @@ impl Renderer {
                     })],
                 }),
                 primitive: wgpu::PrimitiveState {
+                    topology,
                     // Counter-clockwise is the front for this camera (the right-handed view
                     // mirrors D3D's clockwise convention).
                     front_face: wgpu::FrontFace::Ccw,
@@ -295,8 +298,13 @@ impl Renderer {
                 cache: None,
             })
         };
-        let pipelines =
-            [Blend::Opaque, Blend::Alpha, Blend::Additive].map(|b| [make(b, false), make(b, true)]);
+        let pipelines = [Blend::Opaque, Blend::Alpha, Blend::Additive].map(|b| {
+            [
+                make(b, false, wgpu::PrimitiveTopology::TriangleList),
+                make(b, true, wgpu::PrimitiveTopology::TriangleList),
+            ]
+        });
+        let line_pipeline = make(Blend::Alpha, false, wgpu::PrimitiveTopology::LineList);
 
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
@@ -341,6 +349,8 @@ impl Renderer {
             prop_collision: Vec::new(),
             trigger_batches: Vec::new(),
             debug_batches: Vec::new(),
+            line_pipeline,
+            line_batches: Vec::new(),
             actor: Vec::new(),
             cast: Vec::new(),
             show_collision: false,
@@ -559,6 +569,35 @@ impl Renderer {
             let mut extra = self.upload_batches(&[batch], 0);
             self.debug_batches.append(&mut extra);
         }
+    }
+
+    pub fn add_debug_lines(&mut self, segments: &[([f32; 3], [f32; 3], [f32; 4])]) {
+        if segments.is_empty() {
+            return;
+        }
+        let mut verts = Vec::with_capacity(segments.len() * 2);
+        for &(a, b, color) in segments {
+            for position in [a, b] {
+                verts.push(crate::scene::GpuVertex {
+                    position,
+                    uv: [0.0, 0.0],
+                    color,
+                    normal: [0.0, 1.0, 0.0],
+                    lit: 1.0,
+                    fog: 1.0,
+                });
+            }
+        }
+        let batch = crate::scene::Batch {
+            vertices: verts,
+            bones: None,
+            image: None,
+            blend: Blend::Alpha,
+            cull: false,
+            node: None,
+        };
+        let mut extra = self.upload_batches(&[batch], 0);
+        self.line_batches.append(&mut extra);
     }
 
     pub fn set_node_hidden(&mut self, node_idx: usize, hidden: bool) {
@@ -780,6 +819,14 @@ impl Renderer {
                     })
                 {
                     pass.set_pipeline(&self.pipelines[blend as usize][b.cull as usize]);
+                    pass.set_bind_group(1, &self.texture_bgs[b.bind_group], &[]);
+                    pass.set_vertex_buffer(0, b.buffer.slice(..));
+                    pass.draw(0..b.count, 0..1);
+                }
+            }
+            if self.show_collision && !self.line_batches.is_empty() {
+                pass.set_pipeline(&self.line_pipeline);
+                for b in &self.line_batches {
                     pass.set_bind_group(1, &self.texture_bgs[b.bind_group], &[]);
                     pass.set_vertex_buffer(0, b.buffer.slice(..));
                     pass.draw(0..b.count, 0..1);

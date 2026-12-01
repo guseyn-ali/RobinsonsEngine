@@ -288,40 +288,31 @@ fn find_clip(scene: &Scene, wanted: &str) -> Option<usize> {
 /// Key time units per second: 10 per frame at 30 frames per second.
 const TICKS_PER_SECOND: f32 = 300.0;
 
-fn campath_debug_boxes(dbl_path: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
+fn campath_debug_lines(dbl_path: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
     let Ok(bytes) = std::fs::read(dbl_path) else {
         return Vec::new();
     };
     let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) else {
         return Vec::new();
     };
-    let mut boxes = Vec::new();
-    let color = [1.0, 0.72, 0.1, 0.75];
+    let mut segs = Vec::new();
+    let color = [1.0, 0.1, 0.9, 1.0];
     for ch in &dbl.chunks {
-        if ch.kind == 0x0203 {
-            if let Ok(paths) = mtr_formats::campath::parse_polylines_chunk(ch.trimmed()) {
-                for path in paths {
-                    for w in path.points.windows(2) {
-                        for step in 0..=4 {
-                            let t = step as f32 / 4.0;
-                            let p = [
-                                w[0][0] + (w[1][0] - w[0][0]) * t,
-                                w[0][1] + (w[1][1] - w[0][1]) * t,
-                                w[0][2] + (w[1][2] - w[0][2]) * t,
-                            ];
-                            let r = if step == 0 || step == 4 { 0.22 } else { 0.12 };
-                            boxes.push((
-                                [p[0] - r, p[1] - r, p[2] - r],
-                                [p[0] + r, p[1] + r, p[2] + r],
-                                color,
-                            ));
-                        }
+        if ch.kind == 0x0210 {
+            if let Ok(splines) = mtr_formats::campath::parse_splines_chunk(ch.trimmed()) {
+                for sp in splines {
+                    let steps = 32;
+                    let mut prev = sp.eval(0.0);
+                    for i in 1..=steps {
+                        let cur = sp.eval(i as f32 / steps as f32);
+                        segs.push((prev, cur, color));
+                        prev = cur;
                     }
                 }
             }
         }
     }
-    boxes
+    segs
 }
 
 fn drain_sfx(sc: &mut scripts::ScriptRuntime, sfx: &mut sfx::SfxEngine, listener: [f32; 3]) {
@@ -799,7 +790,7 @@ fn screenshot(
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         if cli.collision {
             r.add_debug_volumes(&sfx.emitter_debug_boxes());
-            r.add_debug_volumes(&campath_debug_boxes(&cli.file));
+            r.add_debug_lines(&campath_debug_lines(&cli.file));
         }
         drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
@@ -816,7 +807,7 @@ fn screenshot(
         let mut sfx = sfx::SfxEngine::load(None, None, true);
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         r.add_debug_volumes(&sfx.emitter_debug_boxes());
-        r.add_debug_volumes(&campath_debug_boxes(&cli.file));
+        r.add_debug_lines(&campath_debug_lines(&cli.file));
     }
     let mover_time = if cli.scripts {
         cli.walk.max(cli.time)
@@ -956,7 +947,7 @@ impl ApplicationHandler for App {
         renderer.look = level_look(&self.cli);
         renderer.show_collision = self.cli.collision;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
-        renderer.add_debug_volumes(&campath_debug_boxes(&self.cli.file));
+        renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
         upload_movers(&mut renderer, &self.cast, &self.pickups);
         renderer.update_cast_vertices(&posed_movers(&self.cast, &self.pickups, 0.0));
         let mut camera = Camera::frame(&self.scene, &self.cli);
@@ -1191,7 +1182,7 @@ impl ApplicationHandler for App {
                                 s.renderer
                                     .add_debug_volumes(&self.sfx.emitter_debug_boxes());
                                 s.renderer
-                                    .add_debug_volumes(&campath_debug_boxes(&self.cli.file));
+                                    .add_debug_lines(&campath_debug_lines(&self.cli.file));
                                 self.collected.clear();
                             }
                         }
