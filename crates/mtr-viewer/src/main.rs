@@ -12,6 +12,7 @@
 
 mod cast;
 mod collide;
+mod gamecam;
 mod gpu;
 mod look;
 mod music;
@@ -483,6 +484,13 @@ fn main() -> Result<()> {
     sfx.load_emitters_from_dbl(&cli.file, init_listener);
     let event_loop = EventLoop::new()?;
     let fly = play.is_none();
+    let init_yaw = play.as_ref().map(|p| p.player.facing).unwrap_or(0.0);
+    let gamecam = gamecam::GameCamera::new(
+        init_yaw,
+        ORBIT_PITCH,
+        cli.zoom.unwrap_or(ORBIT_DISTANCE),
+        65.0,
+    );
     let mut app = App {
         cli,
         scene,
@@ -493,6 +501,7 @@ fn main() -> Result<()> {
         sfx,
         play,
         fly,
+        gamecam,
         cast,
         cast_time: 0.0,
         pickups,
@@ -706,10 +715,29 @@ fn screenshot(
         }
     }
     let mut cam = Camera::frame(scene, cli);
+    let mut gc = play.as_ref().map(|p| {
+        gamecam::GameCamera::new(
+            p.player.facing,
+            ORBIT_PITCH,
+            cli.zoom.unwrap_or(ORBIT_DISTANCE),
+            r.look.fov,
+        )
+    });
     if let Some(p) = play.as_mut() {
         // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
-        cam.yaw = p.player.facing;
-        cam.pitch = ORBIT_PITCH;
+        if cli.yaw == 0.0 {
+            cam.yaw = p.player.facing;
+        }
+        cam.pitch = if cli.pitch != 0.0 {
+            cli.pitch.to_radians()
+        } else {
+            ORBIT_PITCH
+        };
+        if let Some(g) = gc.as_mut() {
+            g.yaw = cam.yaw;
+            g.pitch = cam.pitch;
+            g.step(0.0, p, r.look.fov);
+        }
         let start = p.player.pos;
         let keys: HashSet<KeyCode> = if cli.run {
             [KeyCode::KeyW, KeyCode::ShiftLeft].into()
@@ -732,6 +760,9 @@ fn screenshot(
                     p.player.vel_y = 0.0;
                     p.player.settle(&p.world);
                 }
+            }
+            if let Some(g) = gc.as_mut() {
+                g.step(1.0 / 60.0, p, r.look.fov);
             }
         }
         if !pickups.is_empty() {
@@ -816,12 +847,20 @@ fn screenshot(
     };
     r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time));
     cam.fov = r.look.fov;
-    r.eye = cam.pos.to_array();
+    let use_gamecam = cli.scripts && !cli.fly && play.is_some();
+    let (eye, view_proj) = if use_gamecam {
+        let v = gc.as_ref().unwrap().view();
+        let near = (cam.speed * 0.01).clamp(0.003, 0.1);
+        (v.eye, v.view_proj(w as f32 / h as f32, near, cam.far))
+    } else {
+        (cam.pos.to_array(), cam.view_proj(w as f32 / h as f32))
+    };
+    r.eye = eye;
     if cli.bench_frames > 0 {
-        let avg_ms = r.bench_draw(w, h, cam.view_proj(w as f32 / h as f32), cli.bench_frames);
+        let avg_ms = r.bench_draw(w, h, view_proj, cli.bench_frames);
         println!("bench ({} frames): {avg_ms:.3} ms/frame", cli.bench_frames);
     }
-    let rgba = r.screenshot(w, h, cam.view_proj(w as f32 / h as f32))?;
+    let rgba = r.screenshot(w, h, view_proj)?;
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     enc.set_color(png::ColorType::Rgba);
@@ -860,6 +899,7 @@ struct App {
     play: Option<play::Play>,
     /// Free camera instead of following Wilbur.
     fly: bool,
+    gamecam: gamecam::GameCamera,
     /// The level's characters and their animation clock (seconds).
     cast: Vec<cast::CastMember>,
     cast_time: f32,
@@ -870,6 +910,24 @@ struct App {
 }
 
 impl App {
+    /// Active camera view for play mode (and cutscenes once integrated).
+    fn active_view(
+        scripts_active: bool,
+        fly: bool,
+        play_active: bool,
+        gamecam: &gamecam::GameCamera,
+        cam: &Camera,
+    ) -> gamecam::CamView {
+        if scripts_active && !fly && play_active {
+            return gamecam.view();
+        }
+        gamecam::CamView {
+            eye: cam.pos.to_array(),
+            target: (cam.pos + cam.forward()).to_array(),
+            fov_deg: cam.fov,
+        }
+    }
+
     fn title(&self) -> String {
         let name = self
             .cli
@@ -1215,6 +1273,9 @@ impl ApplicationHandler for App {
                         // Orbit: keep the camera from looking too far under or over him.
                         s.camera.pitch = s.camera.pitch.clamp(-0.5, 1.3);
                         s.camera.pos = p.camera_position(s.camera.forward(), s.orbit);
+                        self.gamecam.yaw = s.camera.yaw;
+                        self.gamecam.pitch = s.camera.pitch;
+                        self.gamecam.step(dt, p, s.renderer.look.fov);
                     }
                     _ => s.camera.fly(&s.keys, dt),
                 }
@@ -1229,18 +1290,27 @@ impl ApplicationHandler for App {
                     s.renderer
                         .update_vertices(&self.scene.posed_vertices(Some(c), s.time));
                 }
+                let aspect = s.config.width as f32 / s.config.height as f32;
+                s.camera.fov = s.renderer.look.fov;
+                let near = (s.camera.speed * 0.01).clamp(0.003, 0.1);
+                let far = s.camera.far;
+                let view_cam = Self::active_view(
+                    self.scripts.is_some(),
+                    self.fly,
+                    self.play.is_some(),
+                    &self.gamecam,
+                    &s.camera,
+                );
                 match s.surface.get_current_texture() {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
-                        let aspect = s.config.width as f32 / s.config.height as f32;
-                        s.camera.fov = s.renderer.look.fov;
-                        s.renderer.eye = s.camera.pos.to_array();
+                        s.renderer.eye = view_cam.eye;
                         s.renderer.frame_dt = Some(dt);
                         s.renderer.draw(
                             &view,
                             s.config.width,
                             s.config.height,
-                            s.camera.view_proj(aspect),
+                            view_cam.view_proj(aspect, near, far),
                         );
                         frame.present();
                     }

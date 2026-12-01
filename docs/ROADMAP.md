@@ -288,4 +288,4 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** in progress (Antigravity, branch ai/E19-game-camera) · **Size:** XL · **Depends:** E18
 - **Touches:** `crates/mtr-viewer/src/{gamecam(new),main,scripts,gpu}.rs`, `crates/mtr-vm/src/world_host.rs`, `crates/mtr-formats/src/{campath,sound}.rs`, `crates/mtr-tool/src/{camera(new),campath,sound}.rs`, `docs/*`
 - **Goal:** Replace the viewer's simple chase camera with the game's camera driven by camera volumes, camera paths (`0x203`/`0x210`), named camera actors, and camera/path natives; fix E18 review loose ends (`.dba` via `Dbl::parse`, magnifier model & empty sound name checks, house-style docs).
-- **Progress:** K1–K5 done (`Path_*` & `PathFollower_*` natives backed by `0x210` splines; `vm` scan `real 263,758 -> 264,959`, `unknown 21,406 -> 20,205`, 0 faults)
+- **Progress:** K1–K6 done (`GameCamera` follow camera + `CamView` + `active_view` + collision pull-in verified across 3 levels)

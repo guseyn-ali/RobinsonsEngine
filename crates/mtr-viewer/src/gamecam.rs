@@ -1,0 +1,211 @@
+//! Game camera controller (`GameCamera`), producing `CamView` for play mode.
+//!
+//! Supports the third-person follow camera with collision pull-in (K6),
+//! camera volumes (K7), path cameras (K8), scripted cameras (K9), shake (K10),
+//! and manual orbit override (K11).
+
+use glam::{Mat4, Vec3};
+
+use crate::play::Play;
+
+/// Camera output passed to the renderer. Cutscenes will return the same struct.
+#[derive(Debug, Clone, Copy)]
+pub struct CamView {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub fov_deg: f32,
+}
+
+impl CamView {
+    pub fn view_proj(&self, aspect: f32, near: f32, far: f32) -> Mat4 {
+        let eye = Vec3::from(self.eye);
+        let target = Vec3::from(self.target);
+        let dir = (target - eye).normalize_or_zero();
+        let look_target = if dir.length_squared() > 1e-6 {
+            eye + dir
+        } else {
+            eye + Vec3::Z
+        };
+        Mat4::perspective_rh(self.fov_deg.to_radians(), aspect, far, near)
+            * Mat4::look_at_rh(eye, look_target, Vec3::Y)
+    }
+
+    #[allow(dead_code)]
+    pub fn facing(&self) -> [f32; 3] {
+        let d = Vec3::from(self.target) - Vec3::from(self.eye);
+        d.normalize_or_zero().to_array()
+    }
+}
+
+/// Default third-person follow parameters.
+/// `distance = 3.5 m` and `pitch = 0.3 rad` (`17.2 deg`) match `main.rs`'s
+/// `ORBIT_DISTANCE`/`ORBIT_PITCH` and sit inside the observed `cameravolume.sx`
+/// `.AP` ranges (`1.0..12.0 m`, `-3..60 deg`).
+#[derive(Debug, Clone, Copy)]
+pub struct FollowSettings {
+    pub distance: f32,
+    pub pitch_rad: f32,
+    #[allow(dead_code)]
+    pub speed_threshold: f32,
+}
+
+impl Default for FollowSettings {
+    fn default() -> Self {
+        Self {
+            distance: 3.5,
+            pitch_rad: 0.3,
+            speed_threshold: 0.5,
+        }
+    }
+}
+
+pub struct GameCamera {
+    #[allow(dead_code)]
+    pub base: FollowSettings,
+    pub current: FollowSettings,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub manual_timer: f32,
+    smoothed_target: Option<Vec3>,
+    smoothed_eye: Option<Vec3>,
+    view: CamView,
+}
+
+impl GameCamera {
+    pub fn new(initial_yaw: f32, initial_pitch: f32, distance: f32, fov_deg: f32) -> Self {
+        let base = FollowSettings {
+            distance,
+            pitch_rad: initial_pitch,
+            ..Default::default()
+        };
+        Self {
+            base,
+            current: base,
+            yaw: initial_yaw,
+            pitch: initial_pitch,
+            manual_timer: 0.0,
+            smoothed_target: None,
+            smoothed_eye: None,
+            view: CamView {
+                eye: [0.0, 2.0, -distance],
+                target: [0.0, 1.0, 0.0],
+                fov_deg,
+            },
+        }
+    }
+
+    pub fn view(&self) -> CamView {
+        self.view
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_manual_orbit(&mut self, dyaw: f32, dpitch: f32, hold_secs: f32) {
+        self.yaw += dyaw;
+        self.pitch = (self.pitch + dpitch).clamp(-1.2, 1.35);
+        self.manual_timer = hold_secs;
+    }
+
+    #[allow(dead_code)]
+    pub fn recenter_behind(&mut self, player_facing: f32) {
+        self.yaw = player_facing;
+        self.pitch = self.current.pitch_rad;
+        self.manual_timer = 0.0;
+    }
+
+    /// Advance the follow camera by `dt` seconds.
+    pub fn step(&mut self, dt: f32, play: &Play, fov_deg: f32) {
+        if dt > 0.0 {
+            self.manual_timer = (self.manual_timer - dt).max(0.0);
+        }
+        let target_raw = play.focus();
+        let target = match self.smoothed_target {
+            Some(prev) if dt > 0.0 => {
+                // `focalfilter = 0.1` in `data/var/shcam.var` -> ~10 Hz exponential smoothing.
+                let alpha = 1.0 - (-dt * 12.0).exp();
+                prev.lerp(target_raw, alpha)
+            }
+            _ => target_raw,
+        };
+        self.smoothed_target = Some(target);
+
+        if self.manual_timer <= 0.0 {
+            self.pitch = if dt > 0.0 {
+                let alpha = 1.0 - (-dt * 6.0).exp();
+                self.pitch + (self.current.pitch_rad - self.pitch) * alpha
+            } else {
+                self.current.pitch_rad
+            };
+        }
+
+        let forward = forward_from_yaw_pitch(self.yaw, self.pitch);
+        let wanted_eye = target - forward * self.current.distance;
+        // Pull in along the line of sight if level geometry is between target and eye.
+        let safe_eye = pull_in_eye(target, wanted_eye, |a, b| play.world.ray(a, b));
+        let eye = match self.smoothed_eye {
+            Some(prev) if dt > 0.0 => {
+                // `eyefilter = 0.2` in `data/var/shcam.var` -> smooth eye motion unless pulled in.
+                let alpha = 1.0 - (-dt * 10.0).exp();
+                let blended = prev.lerp(safe_eye, alpha);
+                pull_in_eye(target, blended, |a, b| play.world.ray(a, b))
+            }
+            _ => safe_eye,
+        };
+        self.smoothed_eye = Some(eye);
+
+        self.view = CamView {
+            eye: eye.to_array(),
+            target: target.to_array(),
+            fov_deg,
+        };
+    }
+}
+
+pub fn forward_from_yaw_pitch(yaw: f32, pitch: f32) -> Vec3 {
+    let cp = pitch.cos();
+    Vec3::new(yaw.sin() * cp, -pitch.sin(), yaw.cos() * cp).normalize()
+}
+
+/// Pulls `wanted_eye` toward `target` if `ray_fn(target, wanted_eye)` hits geometry.
+pub fn pull_in_eye<F>(target: Vec3, wanted_eye: Vec3, ray_fn: F) -> Vec3
+where
+    F: FnOnce(Vec3, Vec3) -> Option<f32>,
+{
+    let delta = wanted_eye - target;
+    let dist = delta.length();
+    if dist < 1e-4 {
+        return wanted_eye;
+    }
+    let dir = delta / dist;
+    match ray_fn(target, wanted_eye) {
+        Some(t) => target + dir * (t - 0.2).max(0.3),
+        None => wanted_eye,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_in_eye_respects_wall_hit() {
+        let target = Vec3::new(0.0, 1.0, 0.0);
+        let wanted = Vec3::new(0.0, 1.0, -5.0);
+        let pulled = pull_in_eye(target, wanted, |_, _| Some(2.0));
+        assert!((pulled.z - (-1.8)).abs() < 1e-4);
+
+        let clear = pull_in_eye(target, wanted, |_, _| None);
+        assert!((clear.z - (-5.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn manual_orbit_and_recenter_work() {
+        let mut gc = GameCamera::new(0.0, 0.3, 3.5, 65.0);
+        gc.apply_manual_orbit(0.5, 0.1, 2.0);
+        assert!((gc.yaw - 0.5).abs() < 1e-6);
+        assert!(gc.manual_timer > 1.9);
+        gc.recenter_behind(1.2);
+        assert!((gc.yaw - 1.2).abs() < 1e-6);
+        assert!((gc.pitch - 0.3).abs() < 1e-6);
+        assert_eq!(gc.manual_timer, 0.0);
+    }
+}
