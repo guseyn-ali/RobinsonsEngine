@@ -82,11 +82,15 @@ pub struct CastMember {
     clip: Option<usize>,
     /// Start offset so identical characters don't move in lockstep.
     phase: f32,
+    pub hidden: bool,
 }
 
 impl CastMember {
     /// Vertices posed at `time` seconds, turned to face `facing` and placed at `pos`.
     pub fn posed(&self, time: f32) -> Vec<Vec<GpuVertex>> {
+        if self.hidden {
+            return vec![Vec::new(); self.scene.batches.len()];
+        }
         let end = self.clip.map_or(1.0, |c| self.scene.clip_end(c).max(1.0));
         let t = (time * TICKS_PER_SECOND + self.phase) % end;
         place(
@@ -94,6 +98,34 @@ impl CastMember {
             self.pos,
             self.facing,
         )
+    }
+
+    /// Maps a script motion/action name (e.g. `"STANCE"`, `"WALK"`) to an `.mdb` clip.
+    pub fn set_motion(&mut self, motion: &str) -> bool {
+        let lower = motion.to_ascii_lowercase();
+        let names = self.scene.clip_names();
+        let found = self
+            .scene
+            .actions
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(&lower))
+            .or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(&lower)))
+            .or_else(|| {
+                names
+                    .iter()
+                    .position(|n| n.to_ascii_lowercase().ends_with(&lower))
+            })
+            .or_else(|| {
+                names
+                    .iter()
+                    .position(|n| n.to_ascii_lowercase().contains(&lower))
+            });
+        if let Some(idx) = found {
+            self.clip = Some(idx);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -324,6 +356,7 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
             scene,
             clip,
             phase: i as f32 * 37.0,
+            hidden: false,
         });
     }
     (cast, notes)

@@ -333,7 +333,7 @@ fn main() -> Result<()> {
         );
     }
 
-    let cast = if cli.no_cast {
+    let mut cast = if cli.no_cast {
         Vec::new()
     } else {
         load_level_cast(&cli.file, &scene)
@@ -349,7 +349,7 @@ fn main() -> Result<()> {
         if let Some(s) = scripts.as_mut() {
             let frames = (cli.time.max(1.0) * 30.0).round() as usize;
             for f in 0..=frames {
-                s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 });
+                s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, &mut cast);
             }
             println!("{}", s.summary());
         }
@@ -557,7 +557,12 @@ fn screenshot(
         r.update_actor_vertices(&p.posed_actor());
         cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
     }
-    r.update_cast_vertices(&posed_movers(cast, &pickups, cli.walk));
+    let mover_time = if cli.scripts {
+        cli.walk.max(cli.time)
+    } else {
+        cli.walk
+    };
+    r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time));
     cam.fov = r.look.fov;
     r.eye = cam.pos.to_array();
     let rgba = r.screenshot(w, h, cam.view_proj(w as f32 / h as f32))?;
@@ -791,7 +796,7 @@ impl ApplicationHandler for App {
                 let dt = now.duration_since(s.last_frame).as_secs_f32().min(0.1);
                 s.last_frame = now;
                 if let Some(sc) = &mut self.scripts {
-                    sc.step(dt);
+                    sc.step(dt, &mut self.cast);
                 }
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;

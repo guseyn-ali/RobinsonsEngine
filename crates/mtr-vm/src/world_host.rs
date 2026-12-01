@@ -19,6 +19,7 @@ pub struct ActorState {
     pub current_action: Option<String>,
     pub current_motion: Option<String>,
     pub params: BTreeMap<String, Value>,
+    pub move_target: Option<([f32; 3], [f32; 3], f32, f32)>,
 }
 
 impl ActorState {
@@ -31,6 +32,7 @@ impl ActorState {
             current_action: None,
             current_motion: None,
             params: BTreeMap::new(),
+            move_target: None,
         }
     }
 }
@@ -72,6 +74,10 @@ pub enum HostAction {
     ActorHidden {
         actor: u32,
         hidden: bool,
+    },
+    ActorMoved {
+        actor: u32,
+        position: [f32; 3],
     },
 }
 
@@ -168,7 +174,35 @@ impl WorldHost {
     }
 
     pub fn advance(&mut self, dt: f32) {
-        self.time += dt.max(0.0);
+        let dt = dt.max(0.0);
+        self.time += dt;
+        if dt <= 0.0 {
+            return;
+        }
+        for (&handle, actor) in &mut self.actors {
+            if let Some((start, end, mut elapsed, dur)) = actor.move_target {
+                elapsed += dt;
+                let t = if dur <= 1e-4 {
+                    1.0
+                } else {
+                    (elapsed / dur).clamp(0.0, 1.0)
+                };
+                actor.position = [
+                    start[0] + (end[0] - start[0]) * t,
+                    start[1] + (end[1] - start[1]) * t,
+                    start[2] + (end[2] - start[2]) * t,
+                ];
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: handle,
+                    position: actor.position,
+                });
+                if t >= 1.0 {
+                    actor.move_target = None;
+                } else {
+                    actor.move_target = Some((start, end, elapsed, dur));
+                }
+            }
+        }
     }
 
     pub fn coverage(&self) -> (usize, usize, usize) {
@@ -445,13 +479,74 @@ impl Host for WorldHost {
                     Value::Float(pos[2]),
                 ]
             }
-            "ActorSetPosition" => {
+            "ActorSetPosition" | "PathFollower_SetPosition" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let pos = read_vec3(args, 1);
                 if let Some(a) = self.actors.get_mut(&h) {
                     a.position = pos;
+                    a.move_target = None;
                 }
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: h,
+                    position: pos,
+                });
+                Vec::new()
+            }
+            "MoveToPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let target = read_vec3(args, 0);
+                let dur = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    if dur <= 1e-4 {
+                        a.position = target;
+                        a.move_target = None;
+                        self.pending_actions.push(HostAction::ActorMoved {
+                            actor: caller,
+                            position: target,
+                        });
+                    } else {
+                        a.move_target = Some((a.position, target, 0.0, dur));
+                    }
+                }
+                Vec::new()
+            }
+            "MoveTo" | "MoveToWithSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let target = read_vec3(args, 1);
+                let val = args.get(4).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    let dur = if name == "MoveToWithSpeed" && val > 1e-4 {
+                        let dx = target[0] - a.position[0];
+                        let dy = target[1] - a.position[1];
+                        let dz = target[2] - a.position[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt() / val
+                    } else {
+                        val
+                    };
+                    if dur <= 1e-4 {
+                        a.position = target;
+                        a.move_target = None;
+                        self.pending_actions.push(HostAction::ActorMoved {
+                            actor: h,
+                            position: target,
+                        });
+                    } else {
+                        a.move_target = Some((a.position, target, 0.0, dur));
+                    }
+                }
+                Vec::new()
+            }
+            "ActorHideGeometry" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let hidden = args.get(2).map(Value::as_bool).unwrap_or(false);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.hidden = hidden;
+                }
+                self.pending_actions
+                    .push(HostAction::ActorHidden { actor: h, hidden });
                 Vec::new()
             }
             "ActorGetFacingVector" => {
