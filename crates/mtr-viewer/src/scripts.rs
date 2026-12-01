@@ -39,6 +39,8 @@ pub struct ScriptRuntime {
     pub hidden_actors: HashSet<String>,
     pub node_index_by_name: HashMap<String, usize>,
     pub node_hidden: Vec<bool>,
+    pub node_collision_off: Vec<bool>,
+    pub collision_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
     pub node_base_pos: Vec<[f32; 3]>,
     pub node_moved: BTreeMap<usize, crate::collide::NodeXform>,
     pub dirty_hidden_nodes: Vec<usize>,
@@ -203,6 +205,41 @@ impl ScriptRuntime {
             }
         }
 
+        let mut collision_actors: HashSet<String> = HashSet::new();
+        if let Ok(ap_text) = std::fs::read_to_string(&ap_path) {
+            if let Ok(ap) = ApFile::parse(&ap_text) {
+                for sec in &ap.sections {
+                    for (k, v) in &sec.entries {
+                        let kl = k.to_ascii_lowercase();
+                        if kl.ends_with("/commandtype")
+                            && (v.trim().eq_ignore_ascii_case("collisionoff")
+                                || v.trim().eq_ignore_ascii_case("collisionon"))
+                        {
+                            collision_actors.insert(sec.name.to_ascii_lowercase());
+                            let inst_key = kl.replace("/commandtype", "/instancename");
+                            if let Some((_, inst)) = sec
+                                .entries
+                                .iter()
+                                .find(|(ik, _)| ik.to_ascii_lowercase() == inst_key)
+                            {
+                                collision_actors.insert(inst.trim().to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut collision_node_tris = scene.prop_node_tris.clone();
+        let mut added_other_collision = false;
+        for (ni, tris) in &scene.other_node_tris {
+            if let Some((name, _, _)) = scene.node_positions.get(*ni) {
+                if collision_actors.contains(&name.to_ascii_lowercase()) {
+                    collision_node_tris.push((*ni, tris.clone()));
+                    added_other_collision = true;
+                }
+            }
+        }
+
         // 4. Register remaining scene nodes & cast as non-scripted actors.
         let mut next_static = 100_000u32;
         for (name, pos, _) in &scene.node_positions {
@@ -268,11 +305,13 @@ impl ScriptRuntime {
             hidden_actors: HashSet::new(),
             node_index_by_name,
             node_hidden: vec![false; scene.node_positions.len()],
+            node_collision_off: vec![false; scene.node_positions.len()],
+            collision_node_tris,
             node_base_pos,
             node_moved: BTreeMap::new(),
             dirty_hidden_nodes: Vec::new(),
             dirty_moved_nodes: Vec::new(),
-            dirty_collision: false,
+            dirty_collision: added_other_collision,
             player_delta: [0.0; 3],
             actions_logged: 0,
             on_screen_events: Vec::new(),
@@ -371,6 +410,22 @@ impl ScriptRuntime {
                         );
                     }
                 }
+                HostAction::ActorCollision { actor, enabled } => {
+                    if let Some(a) = self.host.actors.get(&actor) {
+                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
+                        {
+                            if let Some(slot) = self.node_collision_off.get_mut(ni) {
+                                *slot = !enabled;
+                            }
+                            self.dirty_collision = true;
+                        }
+                        self.log_once(
+                            format!("col:{}:{}", a.name, enabled),
+                            format!("scripts: collision({}, {enabled})", a.name),
+                        );
+                    }
+                }
+                HostAction::ActorActive { .. } => {}
                 HostAction::ActorMoved { actor, position } => {
                     if let Some(a) = self.host.actors.get(&actor) {
                         if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
@@ -589,6 +644,15 @@ impl ScriptRuntime {
             .iter()
             .map(|(&ni, &xform)| (ni, xform))
             .collect();
+        let disabled: Vec<bool> = self
+            .node_hidden
+            .iter()
+            .zip(&self.node_collision_off)
+            .map(|(&h, &c)| h || c)
+            .collect();
+        if self.dirty_collision {
+            renderer.set_prop_collision(&self.collision_node_tris, &disabled, &moved_list);
+        }
         if let Some(p) = play {
             if let Some(respawn) = self.pending_respawn.take() {
                 p.player.pos = glam::Vec3::from(respawn);
@@ -601,8 +665,8 @@ impl ScriptRuntime {
                 self.dirty_collision = false;
                 p.world = crate::collide::CollisionWorld::with_node_props(
                     &scene.collision_objects,
-                    &scene.prop_node_tris,
-                    &self.node_hidden,
+                    &self.collision_node_tris,
+                    &disabled,
                     &moved_list,
                 );
             }

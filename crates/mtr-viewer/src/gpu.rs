@@ -119,6 +119,8 @@ pub struct Renderer {
     /// Batch indices in `batches` belonging to each `0x60` node.
     node_batches: Vec<Vec<usize>>,
     collision: Vec<GpuBatch>,
+    /// Per-node prop collision triangles drawn in collision view (`C`), filtered by hidden/collisionOff.
+    prop_collision: Vec<GpuBatch>,
     /// Trigger volume AABB boxes drawn in collision view (`C`), colour-coded by script type.
     trigger_batches: Vec<GpuBatch>,
     /// The player model, drawn in both normal and collision views.
@@ -335,6 +337,7 @@ impl Renderer {
             hidden_nodes: vec![false; scene.node_positions.len()],
             node_batches: vec![Vec::new(); scene.node_positions.len()],
             collision: Vec::new(),
+            prop_collision: Vec::new(),
             trigger_batches: Vec::new(),
             actor: Vec::new(),
             cast: Vec::new(),
@@ -362,7 +365,72 @@ impl Renderer {
             }
         }
         r.collision = r.upload_batches(&scene.collision, base);
+        let disabled = vec![false; scene.node_positions.len()];
+        r.set_prop_collision(&scene.prop_node_tris, &disabled, &[]);
         r
+    }
+
+    pub fn set_prop_collision(
+        &mut self,
+        node_tris: &[(usize, Vec<[[f32; 3]; 3]>)],
+        disabled: &[bool],
+        moved: &[(usize, crate::collide::NodeXform)],
+    ) {
+        let mut verts = Vec::new();
+        for (ni, raw_tris) in node_tris {
+            if disabled.get(*ni).copied().unwrap_or(false) {
+                continue;
+            }
+            let xform = moved.iter().find(|m| m.0 == *ni);
+            for t in raw_tris {
+                let mut pts = t.map(glam::Vec3::from);
+                if let Some(&(_, (base, cur, rot))) = xform {
+                    let rotated = rot[0].abs() > 1e-5 || rot[1].abs() > 1e-5 || rot[2].abs() > 1e-5;
+                    let mat = if rotated {
+                        glam::Mat3::from_euler(glam::EulerRot::YXZ, rot[1], rot[0], rot[2])
+                    } else {
+                        glam::Mat3::IDENTITY
+                    };
+                    let base_v = glam::Vec3::from(base);
+                    let delta = glam::Vec3::from(cur) - base_v;
+                    for p in &mut pts {
+                        if rotated {
+                            *p = base_v + mat * (*p - base_v);
+                        }
+                        *p += delta;
+                    }
+                }
+                let n = (pts[1] - pts[0]).cross(pts[2] - pts[0]);
+                if n.length_squared() < 1e-12 {
+                    continue;
+                }
+                let n = n.normalize().to_array();
+                let color = [0.25, 0.55, 0.95, 1.0];
+                for p in pts {
+                    verts.push(crate::scene::GpuVertex {
+                        position: p.to_array(),
+                        uv: [0.0, 0.0],
+                        color,
+                        normal: n,
+                        lit: 1.0,
+                        fog: 1.0,
+                    });
+                }
+            }
+        }
+        if verts.is_empty() {
+            self.prop_collision.clear();
+            return;
+        }
+        let batch = crate::scene::Batch {
+            vertices: verts,
+            bones: None,
+            image: None,
+            blend: Blend::Opaque,
+            cull: false,
+            node: None,
+        };
+        self.prop_collision = self.upload_batches(&[batch], 0);
     }
 
     /// Uploads textures (with mipmaps) and returns the bind-group index of the first one.
@@ -659,6 +727,11 @@ impl Renderer {
             } else {
                 &self.batches
             };
+            let extra_prop: &[GpuBatch] = if self.show_collision {
+                &self.prop_collision
+            } else {
+                &[]
+            };
             let extra: &[GpuBatch] = if self.show_collision {
                 &self.trigger_batches
             } else {
@@ -668,6 +741,7 @@ impl Renderer {
             for blend in [Blend::Opaque, Blend::Alpha, Blend::Additive] {
                 for b in list
                     .iter()
+                    .chain(extra_prop)
                     .chain(extra)
                     .chain(&self.actor)
                     .chain(&self.cast)

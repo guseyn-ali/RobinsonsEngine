@@ -25,6 +25,8 @@ pub struct ActorState {
     pub position: [f32; 3],
     pub facing: [f32; 3],
     pub hidden: bool,
+    pub collision_enabled: bool,
+    pub active: bool,
     pub current_action: Option<String>,
     pub current_motion: Option<String>,
     pub params: BTreeMap<String, Value>,
@@ -47,6 +49,8 @@ impl ActorState {
             position,
             facing: [0.0, 0.0, 1.0],
             hidden: false,
+            collision_enabled: true,
+            active: true,
             current_action: None,
             current_motion: None,
             params: BTreeMap::new(),
@@ -112,6 +116,14 @@ pub enum HostAction {
     ActorHidden {
         actor: u32,
         hidden: bool,
+    },
+    ActorCollision {
+        actor: u32,
+        enabled: bool,
+    },
+    ActorActive {
+        actor: u32,
+        active: bool,
     },
     ActorMoved {
         actor: u32,
@@ -457,6 +469,48 @@ impl WorldHost {
                 }
                 true
             }
+            "collisionon" | "collisionoff" => {
+                let enabled = kind == "collisionon";
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.collision_enabled = enabled;
+                    }
+                    self.pending_actions
+                        .push(HostAction::ActorCollision { actor: t, enabled });
+                }
+                true
+            }
+            "visibilityinstance" => {
+                let hidden = cmd.i32("ai/visstate").unwrap_or(0) == 0;
+                if let Some(name) = cmd.str("visinstancename") {
+                    let matching: Vec<u32> = self
+                        .actors
+                        .iter()
+                        .filter(|(_, a)| a.name.eq_ignore_ascii_case(name))
+                        .map(|(&h, _)| h)
+                        .collect();
+                    for t in matching {
+                        if let Some(a) = self.actors.get_mut(&t) {
+                            a.hidden = hidden;
+                        }
+                        self.pending_actions
+                            .push(HostAction::ActorHidden { actor: t, hidden });
+                    }
+                }
+                true
+            }
+            "actoractivate" | "actordeactivate" => {
+                let active = kind == "actoractivate";
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.active = active;
+                    }
+                    self.pending_actions
+                        .push(HostAction::ActorActive { actor: t, active });
+                }
+                true
+            }
+            "overrideobb" | "setsurfacetype" => true,
             "none" => true,
             "sendmsg" => {
                 let msg = cmd.message.clone().unwrap_or_default();
@@ -2081,5 +2135,34 @@ mod tests {
         host.advance(1.0);
         assert!((host.actors[&1].position[1] - 4.0).abs() < 1e-4);
         assert!((host.actors[&3].position[1] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn state_commands_collision_vis_instance_and_active() {
+        let mut host = WorldHost::new("a1_sciencefair");
+        host.register_actor(1, "DoorFrame", [0.0, 0.0, 0.0]);
+        host.register_actor(2, "RechargeShine_01", [1.0, 0.0, 0.0]);
+
+        let p1: Vec<(String, String)> = [
+            ("initialCommandEnabled", "True"),
+            ("initialcmd/commandType", "collisionOff"),
+            ("initialcmd/commandTarget", "self"),
+            ("initialcmd/sub1", "True"),
+            ("initialcmd/sub1/commandType", "actorDeactivate"),
+            ("initialcmd/sub1/commandTarget", "self"),
+            ("initialcmd/sub2", "True"),
+            ("initialcmd/sub2/commandType", "visibilityInstance"),
+            ("initialcmd/sub2/visInstanceName", "RechargeShine_01"),
+            ("initialcmd/sub2/ai/visState", "0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(1, &p1);
+        host.run_initial_commands();
+
+        assert!(!host.actors[&1].collision_enabled);
+        assert!(!host.actors[&1].active);
+        assert!(host.actors[&2].hidden);
     }
 }

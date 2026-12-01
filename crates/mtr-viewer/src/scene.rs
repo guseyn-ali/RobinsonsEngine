@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use mtr_formats::{
     anim::{self, AnimSet},
     collision,
     dbl::Dbl,
     material, mesh,
-    node::{self, Node, is_placeholder},
+    node::{self, is_placeholder, Node},
     skeleton::{self, Bone},
     texture::{AnimatedTexture, TextureSet},
 };
@@ -98,6 +98,8 @@ pub struct Scene {
     pub prop_triangles: Vec<[[f32; 3]; 3]>,
     /// Prop triangles grouped by `0x60` scene node index (`node_positions` index).
     pub prop_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
+    /// Non-`PROP_KIND` `0x60` node triangles, used by `--scripts` for `collisionOn`/`collisionOff` actors.
+    pub other_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
     /// Level nodes that stand in for an object loaded from its own file.
     pub placeholders: Vec<Placeholder>,
 }
@@ -284,6 +286,8 @@ impl Scene {
         let mut prop_triangles = Vec::new();
         let mut prop_by_node: std::collections::BTreeMap<usize, Vec<[[f32; 3]; 3]>> =
             std::collections::BTreeMap::new();
+        let mut other_by_node: std::collections::BTreeMap<usize, Vec<[[f32; 3]; 3]>> =
+            std::collections::BTreeMap::new();
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for (mi, node_pair) in placements {
             let node_idx = node_pair.map(|(ni, _)| ni);
@@ -353,15 +357,17 @@ impl Scene {
                     }
                 }
                 if let (Some(ni), Some(n)) = (node_idx, node) {
+                    let tris_iter = vertices
+                        .chunks_exact(3)
+                        .map(|t| [t[0].position, t[1].position, t[2].position]);
                     if n.kind as u32 == PROP_KIND {
-                        let tris_iter = vertices
-                            .chunks_exact(3)
-                            .map(|t| [t[0].position, t[1].position, t[2].position]);
                         let entry = prop_by_node.entry(ni).or_default();
                         for tri in tris_iter {
                             prop_triangles.push(tri);
                             entry.push(tri);
                         }
+                    } else {
+                        other_by_node.entry(ni).or_default().extend(tris_iter);
                     }
                 }
                 if !vertices.is_empty() {
@@ -449,11 +455,13 @@ impl Scene {
                 .collect()
         });
         let prop_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)> = prop_by_node.into_iter().collect();
+        let other_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)> = other_by_node.into_iter().collect();
         let collision = collision_batches(&collision_objects);
         Ok(Scene {
             placeholders,
             prop_triangles,
             prop_node_tris,
+            other_node_tris,
             collision,
             collision_objects,
             actions,
