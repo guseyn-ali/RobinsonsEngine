@@ -59,10 +59,34 @@ impl Default for FollowSettings {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum CameraEvent {
+    VolumeEnter {
+        name: String,
+        distance: Option<f32>,
+        pitch_deg: Option<f32>,
+        speed_threshold: Option<f32>,
+        sticky: bool,
+    },
+    VolumeExit {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveVolume {
+    name: String,
+    distance: Option<f32>,
+    pitch_deg: Option<f32>,
+    speed_threshold: Option<f32>,
+    sticky: bool,
+}
+
 pub struct GameCamera {
-    #[allow(dead_code)]
     pub base: FollowSettings,
     pub current: FollowSettings,
+    sticky_follow: Option<FollowSettings>,
+    active_volumes: Vec<ActiveVolume>,
     pub yaw: f32,
     pub pitch: f32,
     pub manual_timer: f32,
@@ -81,6 +105,8 @@ impl GameCamera {
         Self {
             base,
             current: base,
+            sticky_follow: None,
+            active_volumes: Vec::new(),
             yaw: initial_yaw,
             pitch: initial_pitch,
             manual_timer: 0.0,
@@ -92,6 +118,63 @@ impl GameCamera {
                 fov_deg,
             },
         }
+    }
+
+    pub fn handle_event(&mut self, ev: CameraEvent) {
+        match ev {
+            CameraEvent::VolumeEnter {
+                name,
+                distance,
+                pitch_deg,
+                speed_threshold,
+                sticky,
+            } => {
+                self.active_volumes
+                    .retain(|v| !v.name.eq_ignore_ascii_case(&name));
+                let vol = ActiveVolume {
+                    name,
+                    distance,
+                    pitch_deg,
+                    speed_threshold,
+                    sticky,
+                };
+                if sticky {
+                    let mut s = self.sticky_follow.unwrap_or(self.base);
+                    if let Some(d) = vol.distance {
+                        s.distance = d;
+                    }
+                    if let Some(p) = vol.pitch_deg {
+                        s.pitch_rad = p.to_radians();
+                    }
+                    if let Some(st) = vol.speed_threshold {
+                        s.speed_threshold = st;
+                    }
+                    self.sticky_follow = Some(s);
+                }
+                self.active_volumes.push(vol);
+            }
+            CameraEvent::VolumeExit { name } => {
+                self.active_volumes
+                    .retain(|v| !v.name.eq_ignore_ascii_case(&name));
+            }
+        }
+    }
+
+    fn desired_follow(&self) -> FollowSettings {
+        let mut out = self.sticky_follow.unwrap_or(self.base);
+        for v in &self.active_volumes {
+            if let Some(d) = v.distance {
+                out.distance = d;
+            }
+            if let Some(p) = v.pitch_deg {
+                out.pitch_rad = p.to_radians();
+            }
+            if let Some(st) = v.speed_threshold {
+                out.speed_threshold = st;
+            }
+            let _ = v.sticky;
+        }
+        out
     }
 
     pub fn view(&self) -> CamView {
@@ -114,8 +197,16 @@ impl GameCamera {
 
     /// Advance the follow camera by `dt` seconds.
     pub fn step(&mut self, dt: f32, play: &Play, fov_deg: f32) {
+        let desired = self.desired_follow();
         if dt > 0.0 {
             self.manual_timer = (self.manual_timer - dt).max(0.0);
+            let alpha = 1.0 - (-dt * 4.5).exp();
+            self.current.distance += (desired.distance - self.current.distance) * alpha;
+            self.current.pitch_rad += (desired.pitch_rad - self.current.pitch_rad) * alpha;
+            self.current.speed_threshold +=
+                (desired.speed_threshold - self.current.speed_threshold) * alpha;
+        } else {
+            self.current = desired;
         }
         let target_raw = play.focus();
         let target = match self.smoothed_target {

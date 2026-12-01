@@ -755,6 +755,11 @@ fn screenshot(
             got += collected.len();
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
+                for ev in s.pending_cam.drain(..) {
+                    if let Some(g) = gc.as_mut() {
+                        g.handle_event(ev);
+                    }
+                }
                 if let Some(respawn) = s.pending_respawn.take() {
                     p.player.pos = glam::Vec3::from(respawn);
                     p.player.vel_y = 0.0;
@@ -1160,6 +1165,9 @@ impl ApplicationHandler for App {
                         Some(s.camera.pos.to_array())
                     };
                     sc.step(dt, ppos, &mut self.cast);
+                    for ev in sc.pending_cam.drain(..) {
+                        self.gamecam.handle_event(ev);
+                    }
                     if let Some((track, looped, fade_out, fade_in)) = sc.pending_music.take() {
                         if let Some(root) = music::game_root(&self.cli.file) {
                             music::switch_track(

@@ -75,6 +75,7 @@ pub struct ScriptRuntime {
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
     pub pending_sfx: Vec<PendingSfx>,
+    pub pending_cam: Vec<crate::gamecam::CameraEvent>,
     pub pending_cast: Vec<(String, String)>,
     pending_motions: HashMap<String, (String, f32)>,
     last_warp_point: Option<String>,
@@ -359,6 +360,7 @@ impl ScriptRuntime {
             pending_pickups: Vec::new(),
             pending_music: None,
             pending_sfx: Vec::new(),
+            pending_cam: Vec::new(),
             pending_cast: Vec::new(),
             pending_motions: HashMap::new(),
             last_warp_point: None,
@@ -391,6 +393,43 @@ impl ScriptRuntime {
                 if now_inside && !t.inside {
                     t.inside = true;
                     println!("scripts: trigger ENTER {} ({})", t.name, t.script);
+                    if t.script.eq_ignore_ascii_case("cameravolume.sx") {
+                        let (dist, pitch, speed_t, sticky) = self
+                            .host
+                            .actors
+                            .get(&t.handle)
+                            .map(|a| {
+                                let p = &a.params;
+                                let flag = |k: &str| {
+                                    p.get(k).is_some_and(|v| {
+                                        v.as_str().eq_ignore_ascii_case("true") || v.as_i32() != 0
+                                    })
+                                };
+                                let num =
+                                    |k: &str| p.get(k).and_then(|v| v.as_str().parse::<f32>().ok());
+                                let d = flag("ai/distance_enable")
+                                    .then(|| num("ai/distance"))
+                                    .flatten();
+                                let pt = flag("ai/pitch_enable").then(|| num("ai/pitch")).flatten();
+                                let sp = flag("ai/speed_threshhold_enable")
+                                    .then(|| num("ai/speed_threshhold"))
+                                    .flatten();
+                                (d, pt, sp, flag("ai/sticky"))
+                            })
+                            .unwrap_or((None, None, None, false));
+                        println!(
+                            "camvol: enter {} (dist={dist:?}, pitch={pitch:?}deg, sticky={sticky})",
+                            t.name
+                        );
+                        self.pending_cam
+                            .push(crate::gamecam::CameraEvent::VolumeEnter {
+                                name: t.name.clone(),
+                                distance: dist,
+                                pitch_deg: pitch,
+                                speed_threshold: speed_t,
+                                sticky,
+                            });
+                    }
                     self.world.send_to_actor(
                         t.handle,
                         t.handle,
@@ -400,6 +439,13 @@ impl ScriptRuntime {
                 } else if !now_inside && t.inside {
                     t.inside = false;
                     println!("scripts: trigger EXIT {} ({})", t.name, t.script);
+                    if t.script.eq_ignore_ascii_case("cameravolume.sx") {
+                        println!("camvol: exit {}", t.name);
+                        self.pending_cam
+                            .push(crate::gamecam::CameraEvent::VolumeExit {
+                                name: t.name.clone(),
+                            });
+                    }
                     self.world.send_to_actor(
                         t.handle,
                         t.handle,
