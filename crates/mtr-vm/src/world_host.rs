@@ -79,6 +79,12 @@ pub enum HostAction {
         actor: u32,
         position: [f32; 3],
     },
+    SetWarpPoint {
+        warp_name: String,
+    },
+    SwitchLevel {
+        level: String,
+    },
 }
 
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
@@ -93,6 +99,7 @@ pub struct WorldHost {
     pub params: BTreeMap<String, Value>,
     pub actors: BTreeMap<u32, ActorState>,
     pub name_to_handle: BTreeMap<String, u32>,
+    pub trigger_occupants: BTreeMap<u32, Vec<u32>>,
     pub pending_actions: Vec<HostAction>,
     pub real_calls: usize,
     pub stub_calls: usize,
@@ -119,6 +126,7 @@ impl WorldHost {
             params: BTreeMap::new(),
             actors: BTreeMap::new(),
             name_to_handle: BTreeMap::new(),
+            trigger_occupants: BTreeMap::new(),
             pending_actions: Vec::new(),
             real_calls: 0,
             stub_calls: 0,
@@ -608,11 +616,45 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let msg = args.first().map(Value::as_str).unwrap_or_default();
                 let data = args.get(1).cloned().unwrap_or(Value::Int(0));
+                if msg.eq_ignore_ascii_case("SwitchLevel") {
+                    self.pending_actions.push(HostAction::SwitchLevel {
+                        level: data.as_str(),
+                    });
+                }
                 self.pending_actions.push(HostAction::SendToAll {
                     sender: caller,
                     msg,
                     data,
                 });
+                Vec::new()
+            }
+            "TriggerBox_ActorCount" => {
+                self.record_call(name, ImplKind::Real);
+                let box_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let count = self
+                    .trigger_occupants
+                    .get(&box_h)
+                    .map(|v| v.len() as i32)
+                    .unwrap_or(0);
+                vec![Value::Int(count)]
+            }
+            "TriggerBox_GetActor" => {
+                self.record_call(name, ImplKind::Real);
+                let box_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let idx = args.get(1).map(Value::as_i32).unwrap_or(0).max(0) as usize;
+                let h = self
+                    .trigger_occupants
+                    .get(&box_h)
+                    .and_then(|v| v.get(idx))
+                    .copied()
+                    .unwrap_or(0);
+                vec![Value::Handle(h)]
+            }
+            "Players_SetLevelWarpPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let warp_name = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.pending_actions
+                    .push(HostAction::SetWarpPoint { warp_name });
                 Vec::new()
             }
             "SfxPlay" | "AieSfxPlay" => {

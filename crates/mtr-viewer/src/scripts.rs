@@ -5,16 +5,42 @@ use std::path::{Path, PathBuf};
 
 use mtr_formats::ap::ApFile;
 use mtr_formats::sx::SxScript;
-use mtr_vm::{HostAction, ScriptWorld, WorldHost};
+use mtr_vm::{HostAction, ScriptWorld, Value, WorldHost};
 
 use crate::{cast, music, scene};
+
+#[derive(Debug, Clone)]
+pub struct TriggerVolume {
+    pub handle: u32,
+    pub name: String,
+    pub script: String,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub inside: bool,
+    #[allow(dead_code)]
+    pub is_warp: bool,
+}
+
+impl TriggerVolume {
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        p[0] >= self.min[0]
+            && p[0] <= self.max[0]
+            && p[1] >= self.min[1]
+            && p[1] <= self.max[1]
+            && p[2] >= self.min[2]
+            && p[2] <= self.max[2]
+    }
+}
 
 pub struct ScriptRuntime {
     pub world: ScriptWorld,
     pub host: WorldHost,
+    pub trigger_boxes: Vec<TriggerVolume>,
     pub hidden_actors: HashSet<String>,
     pub actions_logged: usize,
     pub on_screen_events: Vec<String>,
+    pub pending_warp: Option<(String, Option<String>)>,
+    last_warp_point: Option<String>,
     logged_once: HashSet<String>,
 }
 
@@ -77,9 +103,15 @@ impl ScriptRuntime {
             }
         }
 
+        let mut node_bounds: HashMap<String, ([f32; 3], [f32; 3])> = HashMap::new();
+        for (name, lo, hi) in &scene.node_bounds {
+            node_bounds.insert(name.to_ascii_lowercase(), (*lo, *hi));
+        }
+
         // 3. All placed objects from <level>.AP
         let ap_path = file.with_extension("AP");
         let mut ap_count = 0usize;
+        let mut trigger_boxes = Vec::new();
         if let Ok(ap_text) = std::fs::read_to_string(&ap_path) {
             if let Ok(ap) = ApFile::parse(&ap_text) {
                 for sec in &ap.sections {
@@ -107,6 +139,36 @@ impl ScriptRuntime {
                     host.register_actor(h, &sec.name, pos);
                     host.load_ap_section(h, &sec.entries);
                     ap_count += 1;
+
+                    let is_trig = sec
+                        .class()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("triggerbox"))
+                        || script_name.to_ascii_lowercase().contains("trigger");
+                    if is_trig {
+                        let (mut min, mut max) = node_bounds
+                            .get(&sec.name.to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or((
+                                [pos[0] - 1.5, pos[1] - 1.5, pos[2] - 1.5],
+                                [pos[0] + 1.5, pos[1] + 1.5, pos[2] + 1.5],
+                            ));
+                        // Ensure non-degenerate AABB (some placeholder nodes have small/flat boxes).
+                        for i in 0..3 {
+                            if (max[i] - min[i]).abs() < 0.5 {
+                                min[i] = pos[i] - 1.5;
+                                max[i] = pos[i] + 1.5;
+                            }
+                        }
+                        trigger_boxes.push(TriggerVolume {
+                            handle: h,
+                            name: sec.name.clone(),
+                            script: script_name.to_owned(),
+                            min,
+                            max,
+                            inside: false,
+                            is_warp: script_name.eq_ignore_ascii_case("warptrigger.sx"),
+                        });
+                    }
                 }
             }
         }
@@ -135,8 +197,9 @@ impl ScriptRuntime {
         }
 
         println!(
-            "scripts: {} instances ({ap_count} from .AP, {} distinct .sx), {} actors registered",
+            "scripts: {} instances ({ap_count} from .AP, {} triggers, {} distinct .sx), {} actors registered",
             world.instances.len(),
+            trigger_boxes.len(),
             sx_cache.len(),
             host.actors.len()
         );
@@ -144,14 +207,51 @@ impl ScriptRuntime {
         Some(Self {
             world,
             host,
+            trigger_boxes,
             hidden_actors: HashSet::new(),
             actions_logged: 0,
             on_screen_events: Vec::new(),
+            pending_warp: None,
+            last_warp_point: None,
             logged_once: HashSet::new(),
         })
     }
 
-    pub fn step(&mut self, dt: f32, cast: &mut [cast::CastMember]) {
+    pub fn step(&mut self, dt: f32, player_pos: Option<[f32; 3]>, cast: &mut [cast::CastMember]) {
+        if let Some(pos) = player_pos {
+            let avatar = self.host.avatar_handle;
+            if let Some(a) = self.host.actors.get_mut(&avatar) {
+                a.position = pos;
+            }
+            for t in &mut self.trigger_boxes {
+                let now_inside = t.contains(pos);
+                if now_inside {
+                    self.host.trigger_occupants.insert(t.handle, vec![avatar]);
+                } else {
+                    self.host.trigger_occupants.remove(&t.handle);
+                }
+                if now_inside && !t.inside {
+                    t.inside = true;
+                    println!("scripts: trigger ENTER {} ({})", t.name, t.script);
+                    self.world.send_to_actor(
+                        t.handle,
+                        t.handle,
+                        "ActorEntered".into(),
+                        Value::Handle(avatar),
+                    );
+                } else if !now_inside && t.inside {
+                    t.inside = false;
+                    println!("scripts: trigger EXIT {} ({})", t.name, t.script);
+                    self.world.send_to_actor(
+                        t.handle,
+                        t.handle,
+                        "ActorExited".into(),
+                        Value::Handle(avatar),
+                    );
+                }
+            }
+        }
+
         self.host.advance(dt);
         let faults = self.world.step_all(dt, 50_000, &mut self.host);
         for f in faults {
@@ -237,6 +337,14 @@ impl ScriptRuntime {
                         format!("scripts: StartMotion({who}, {motion:?})"),
                     );
                 }
+                HostAction::SetWarpPoint { warp_name } => {
+                    println!("scripts: SetLevelWarpPoint({warp_name:?})");
+                    self.last_warp_point = Some(warp_name);
+                }
+                HostAction::SwitchLevel { level } => {
+                    println!("scripts: SwitchLevel({level:?})");
+                    self.pending_warp = Some((level, self.last_warp_point.take()));
+                }
                 _ => {}
             }
         }
@@ -253,6 +361,37 @@ impl ScriptRuntime {
         }
     }
 
+    /// Fires the nearest `warptrigger.sx` to `pos` (debug key `L`).
+    #[allow(dead_code)]
+    pub fn fire_nearest_warp(&mut self, pos: [f32; 3]) -> bool {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, t) in self.trigger_boxes.iter().enumerate() {
+            if !t.is_warp {
+                continue;
+            }
+            let cx = 0.5 * (t.min[0] + t.max[0]);
+            let cy = 0.5 * (t.min[1] + t.max[1]);
+            let cz = 0.5 * (t.min[2] + t.max[2]);
+            let d2 = (cx - pos[0]).powi(2) + (cy - pos[1]).powi(2) + (cz - pos[2]).powi(2);
+            if best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((idx, _)) = best else {
+            return false;
+        };
+        let t = &self.trigger_boxes[idx];
+        let avatar = self.host.avatar_handle;
+        println!("scripts: debug fire warp {} ({})", t.name, t.script);
+        self.world.send_to_actor(
+            t.handle,
+            t.handle,
+            "ActorEntered".into(),
+            Value::Handle(avatar),
+        );
+        true
+    }
+
     pub fn summary(&self) -> String {
         let (real, stub, unknown) = self.host.coverage();
         format!(
@@ -265,5 +404,27 @@ impl ScriptRuntime {
             self.hidden_actors.len(),
             self.actions_logged
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigger_volume_aabb_contains_point() {
+        let t = TriggerVolume {
+            handle: 1,
+            name: "WalkTrigger".into(),
+            script: "walkintrigger.sx".into(),
+            min: [-2.0, 0.0, -2.0],
+            max: [2.0, 4.0, 2.0],
+            inside: false,
+            is_warp: false,
+        };
+        assert!(t.contains([0.0, 1.0, 0.0]));
+        assert!(t.contains([-2.0, 0.0, 2.0]));
+        assert!(!t.contains([2.5, 1.0, 0.0]));
+        assert!(!t.contains([0.0, -0.5, 0.0]));
     }
 }

@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use mtr_formats::{
     anim::{self, AnimSet},
     collision,
     dbl::Dbl,
     material, mesh,
-    node::{self, is_placeholder, Node},
+    node::{self, Node, is_placeholder},
     skeleton::{self, Bone},
     texture::{AnimatedTexture, TextureSet},
 };
@@ -81,6 +81,8 @@ pub struct Scene {
     pub bounds: ([f32; 3], [f32; 3]),
     /// Level scene nodes (name, position, facing angle around Y; 0 faces +Z).
     pub node_positions: Vec<(String, [f32; 3], f32)>,
+    /// Level scene node AABBs in level space (name, bbox_min, bbox_max).
+    pub node_bounds: Vec<(String, [f32; 3], [f32; 3])>,
     /// Level collision triangles (chunk 0x280), for play mode.
     pub collision_objects: Vec<collision::CollisionObject>,
     /// Gameplay action names from the .mdb (`STANCE`, `WALK`, …), one per animation.
@@ -411,6 +413,11 @@ impl Scene {
                 })
                 .collect()
         });
+        let node_bounds = nodes.as_ref().map_or_else(Vec::new, |ns| {
+            ns.iter()
+                .map(|n| (n.name.clone(), n.bbox_min, n.bbox_max))
+                .collect()
+        });
         let placeholders = nodes.as_ref().map_or_else(Vec::new, |ns| {
             ns.iter()
                 .filter_map(|n| {
@@ -440,6 +447,7 @@ impl Scene {
             anims,
             bounds: (lo, hi),
             node_positions,
+            node_bounds,
         })
     }
 

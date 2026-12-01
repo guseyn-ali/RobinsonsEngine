@@ -321,6 +321,27 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "pops 2 args, pushes int (delta -1)",
         )),
+        "TriggerBox_ActorCount" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops trigger handle (1), pushes occupant count (delta 0)",
+        )),
+        "TriggerBox_GetActor" => Some((
+            Some(2),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops trigger handle + index (2), pushes actor handle (delta -1)",
+        )),
+        "Players_SetLevelWarpPoint" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(actor, warp_node) (delta -2)",
+        )),
         "PlayCutScene" => Some((
             Some(2),
             0,

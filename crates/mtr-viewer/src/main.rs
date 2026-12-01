@@ -348,12 +348,12 @@ fn main() -> Result<()> {
     if let Some(out) = &cli.screenshot {
         if let Some(s) = scripts.as_mut() {
             let frames = (cli.time.max(1.0) * 30.0).round() as usize;
+            let ppos = play.as_ref().map(|p| p.player.pos.to_array());
             for f in 0..=frames {
-                s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, &mut cast);
+                s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut cast);
             }
-            println!("{}", s.summary());
         }
-        return screenshot(&scene, &cli, clip, out, play, &cast, &pickups);
+        return screenshot(&scene, &cli, clip, out, play, &mut cast, &pickups, scripts);
     }
 
     let music = start_music(&cli);
@@ -502,14 +502,16 @@ fn start_music(cli: &Cli) -> Option<music::Music> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn screenshot(
     scene: &Scene,
     cli: &Cli,
     clip: Option<usize>,
     out: &PathBuf,
     mut play: Option<play::Play>,
-    cast: &[cast::CastMember],
+    cast: &mut [cast::CastMember],
     pickups: &[pickups::Pickup],
+    mut scripts: Option<scripts::ScriptRuntime>,
 ) -> Result<()> {
     let mut pickups: Vec<pickups::Pickup> = pickups.to_vec();
     let (w, h) = parse_size(&cli.size)?;
@@ -536,6 +538,9 @@ fn screenshot(
         for _ in 0..steps {
             p.step(1.0 / 60.0, intent_from_keys(&keys, &cam));
             got += pickups::collect(&mut pickups, p.player.pos).len();
+            if let Some(s) = scripts.as_mut() {
+                s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
+            }
         }
         if !pickups.is_empty() {
             println!("collected {got} of {} pickups", pickups.len());
@@ -556,6 +561,9 @@ fn screenshot(
         r.set_actor(p.actor());
         r.update_actor_vertices(&p.posed_actor());
         cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
+    }
+    if let Some(s) = scripts.as_ref() {
+        println!("{}", s.summary());
     }
     let mover_time = if cli.scripts {
         cli.walk.max(cli.time)
@@ -796,7 +804,12 @@ impl ApplicationHandler for App {
                 let dt = now.duration_since(s.last_frame).as_secs_f32().min(0.1);
                 s.last_frame = now;
                 if let Some(sc) = &mut self.scripts {
-                    sc.step(dt, &mut self.cast);
+                    let ppos = if !self.fly {
+                        self.play.as_ref().map(|p| p.player.pos.to_array())
+                    } else {
+                        Some(s.camera.pos.to_array())
+                    };
+                    sc.step(dt, ppos, &mut self.cast);
                 }
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
