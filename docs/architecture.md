@@ -27,6 +27,8 @@ mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
 | `skeleton` | bone records after the models in `0x23` | Skeletons |
 | `anim` | `.mdb` chunks `0x100` / `0x102`, plus `pose()` | Animations |
 | `node` | chunk `0x60` level scene nodes | Level layout |
+| `props` | chunk `0x209` per-model texture transform properties | Per-model properties (`0x209`) |
+| `ap` | `<level>.AP` actor scripts (`ai=`) and parameters | Scripts (`.sx`) |
 | `collision` | chunk `0x280` level collision | Collision |
 | `light` | chunks `0x200` lights, `0x201` locators | Lights and locators |
 | `sx` | `.sx` compiled script containers (`SLNG`) | Scripts (`.sx`): container |
@@ -39,7 +41,7 @@ touch the file system, and carry their byte layout in the module's `//!` docs.
 
 ## `crates/mtr-tool`: the `mtr` inspector
 
-Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `sx`, `vm`. Each has `list`
+Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `props`, `sx`, `vm`. Each has `list`
 (one file) and `scan` (the whole install, with a problem count); some can export (PNG, OBJ).
 `render.rs` is a small orthographic software rasteriser, used by `mtr mesh png` to check
 geometry, textures and poses without a GPU.

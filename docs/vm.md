@@ -23,19 +23,24 @@
 
 ## Whole-install verification (`mtr vm scan`)
 
-Stepping all 247 `.sx` scripts for 600 frames at `1/30` s (`20` s virtual time):
+Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames each):
 
-- **Before M5 signature fixes (M4):** 247 scripts: 170 clean (1 finished, 169 running), **77 problems** (`StackUnderflow`).
-- **After M5 + M6 (`WorldHost`):** **247 scripts: 247 clean (1 finished, 246 running), 0 problems**; `422,384` native calls (`331` distinct; `real=235,106`, `stub=39,786`, `unknown=147,492`), `66,443` approximate ops.
+- **Single scripts (247 files):** **247 clean (1 finished, 246 running), 0 problems**; `321,727` native calls (`329` distinct; `real=254,332` 79.1%, `stub=28,225` 8.8%, `unknown=39,170` 12.2%), `28,596` approximate ops.
+- **Whole levels (27 `.DBL` + `.AP`):** **5,051 instances, 11,212 messages delivered, 0 problems**; `2,936,666` native calls:
+  - Before W7: `real=1,711,221` (64.8%), `stub=102,884` (3.9%), `unknown=825,616` (31.3%).
+  - After W7: `real=2,616,161` (**89.1%**), `stub=100,002` (3.4%), `unknown=220,503` (7.5%).
 
-## Viewer integration (`--scripts`)
+## Object → script mapping, parameters, triggers & transitions
 
-`crates/mtr-viewer/src/scripts.rs` loads `<game>/data/scripts/<level>.sx` and cast `.sx` scripts whose file name matches a cast member (a name-matching guess: how the game assigns scripts to placed objects is not yet known, so e.g. `a1_robinson` loads 3 scripts for 166 placed objects) when `--scripts` is passed, registers scene placeholders and cast members in `WorldHost`, and steps `ScriptWorld` each frame (logging `StartMotion`, `StartAction`, `Speak`, `PlaySfx`). Without `--scripts`, the viewer behaves identically to baseline.
+- **Object → script rule (proven):** Every level has `<level>.AP` (`crates/mtr-formats/src/ap.rs`). Each `[ObjectName]` section with `ai=<script>.sx` maps directly to `data/scripts/<script>.sx` (**4,999 / 4,999 = 100%** across all 27 `.AP` files; `data/characters/*.sx` are separate animation-state scripts). Chunk `0x209` (`crates/mtr-formats/src/props.rs`) holds only `texture_transform_*` properties per `instance_index`.
+- **Start order:** Frame 0 (`dt = 0.0`) spawns and steps `<level>.sx`, `data/avatars/wilbur.sx`, and all `.AP` `ai=` instances so `RouteMessageToFunction` routes are registered before messages are delivered on frames `1..N`.
+- **Parameters:** Per-actor `.AP` keys (`ai/*` and top-level keys) are loaded into `WorldHost::actors[h].params`. `ParmGet*` hit rate improved from **0 / 3,537 (0%)** to **1,699 / 3,503 (48.5%)** in `a1_robinson` and **104,332 / 164,708 (63.3%)** across all 27 levels.
+- **Triggers & transitions (`--scripts`):** `class=triggerbox` / `*trigger*.sx` objects use `0x60` node AABBs (`TriggerVolume`), updating `TriggerBox_ActorCount`/`GetActor` and sending `ActorEntered`/`ActorExited` (including `Handle_<Msg>` auto-routing). `SwitchLevel` + `Players_SetLevelWarpPoint` (also triggered via debug key `L` or `--fire-warp`) loads the target `<level>.DBL`, places Wilbur at the warp node, and transfers `WorldHost::globals` across transitions.
+- **Viewer effects (`--scripts`):** `StartMotion`/`StartAction` map to `.mdb` `0x102` action names on `CastMember`; `ActorHide`/`ActorHideGeometry` hide cast members; `ActorSetPosition`/`MoveTo*` update actor positions; `PlayCutScene`/`SfxPlay`/`SfxStop` are logged clearly. Without `--scripts`, `mtr-viewer` renders byte-identically to `main`.
 
 ## Still open
 
-- **Which script each placed object runs:** not found yet. Until it is, doors, triggers and most props run no script.
-
-- **Hook actions into live viewer rendering/audio:** wire `HostAction::StartMotion`, `ActorHidden`, `PlaySfx`, and `ActorSetPosition` to `CastMember` poses, visibility, and `rodio` SFX playback.
-- **`.var` / `0x209` parameter preloading:** populate `WorldHost::params` from level/character `.var` files so `ParmGet*` returns real configured values instead of defaults.
-- **Remaining `unknown` natives:** 147,492 of 422,384 dynamic calls (`~35%`) still hit `Heuristic`-confidence natives (mostly AI navigation `Ains*`/`UseNavMesh_*` and HUD/minigame helpers).
+- **Static level geometry transforms/visibility:** `ActorHide` and `MoveTo*` drive `CastMember`s; static level prop batches baked into `Scene::batches` (doors/platforms) are not yet split per node, and trigger AABBs are not yet drawn in collision view (`C`).
+- **`.var` parameter preloading:** `ParmGet*` keys not in `.AP` (e.g. `WalkToRun`) still fall back to defaults (`~36.7%` of `ParmGet*` calls).
+- **Sound banks & cutscenes:** `SfxPlay` and `PlayCutScene` are logged only (sound banks need F7; cutscenes need F11).
+- **Remaining `unknown` natives (`7.5%`):** mostly AI navigation (`Ains*`, `UseNavMesh_*`) and minigame-specific helpers (`CBHud*`, `DigDug*`).
