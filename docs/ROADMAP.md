@@ -261,3 +261,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** `crates/mtr-vm/src/world_host.rs`, `crates/mtr-vm/src/natives.rs`
 - **Goal:** preload `WorldHost::params` from `.var` / `0x209` actor properties for `ParmGet*`
   and implement the remaining high-frequency AI/navigation natives (`Ains*`, `UseNavMesh_*`).
+
+### E16: Visible world (per-object geometry, health, checkpoints)
+- **Status:** in progress (Antigravity, branch ai/E16-visible-world) · **Size:** XL · **Depends:** E14
+- **Touches:** `crates/mtr-viewer/src/{scene,gpu,collide,play,player,scripts,main}.rs`, `crates/mtr-vm/src/{world_host,natives}.rs`
+- **Goal:** split level geometry and prop collision per `0x60` scene node so `ActorHide`, `MoveTo*`,
+  and `Rotate*` visibly hide/move/rotate doors, barriers, and platforms; check object animations;
+  add Wilbur health, damage, death planes, and checkpoints; fix ScienceFair flicker and gate `L`
+  on enabled warp triggers; reclassify fixed-value natives honestly and colour-code trigger volumes in `C`.
