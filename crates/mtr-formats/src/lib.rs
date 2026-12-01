@@ -7,6 +7,7 @@ pub mod anim;
 pub mod ap;
 pub mod campath;
 pub mod collision;
+pub mod cut;
 pub mod dbl;
 pub mod hog;
 pub mod light;

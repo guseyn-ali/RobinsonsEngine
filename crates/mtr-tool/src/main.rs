@@ -2,6 +2,7 @@ mod anim;
 mod campath;
 mod commands;
 mod common;
+mod cut;
 mod dbl;
 mod hog;
 mod light;
@@ -69,6 +70,11 @@ enum Cmd {
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
+    },
+    /// Work with cutscenes (.cut: timeline, curves, animation)
+    Cut {
+        #[command(subcommand)]
+        cmd: cut::CutCmd,
     },
     /// Work with lights (0x200) and locators (0x201)
     Light {
@@ -249,6 +255,7 @@ fn main() -> Result<()> {
         Cmd::Skel { cmd } => skel::run(cmd),
         Cmd::Anim { cmd } => anim::run(cmd),
         Cmd::World { cmd } => world::run(cmd),
+        Cmd::Cut { cmd } => cut::run(cmd),
         Cmd::Light { cmd } => light::run(cmd),
         Cmd::Props { cmd } => props::run(cmd),
         Cmd::Sx { cmd } => sx::run(cmd),

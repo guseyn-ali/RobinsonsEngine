@@ -367,10 +367,69 @@ images) decode; every frame matches its placeholder's size; 0 problems.
 - The `.AuxImageAttr` text files next to many `.dbl`s are per-texture import settings
   (`FilterType`, `TwoSidedFaces`, `RealTimeLit`, `MipMapping`, per-platform formats), not frames.
 
+## 🔍 Cutscenes — `.cut` (container ✅, timeline 🔍, curves ✅)
+
+Reader: `crates/mtr-formats/src/cut.rs`; tool: `mtr cut list <file> [--all]`, `mtr cut scan <dir>`.
+**All 47 `.cut` files (46 in `data/cutscene/` + `data/CutPreview.cut`) parse with 0 problems:**
+208 tracks, 2,037 timed elements, 1,165 curves (6,087 Bézier segments), 157 character
+animations (14,414 bone tracks), 847 s of cutscenes in total.
+
+**Container ✅.** A text header from the build tool "DBLMerge", then an ordinary `.dbl` bundle
+(tag `DB`). The first line is the header length in decimal (416 in every file). The `Contents:`
+lines list the merged parts with sizes (`.cutbin`, `.dbl`, `.mdb`). Each part was a one-chunk
+`.dbl`, so `file size = header + 0x20 + Σ(part − 0x20)` exactly, in 47/47 files. The chunks are
+always `0x0403`, `0x0092`, `0x0100`, in that order.
+
+**`0x0100` animation ✅.** Same layout as `.mdb` chunk `0x100`; the existing reader parses all
+47. One animation per animated character (157 in all, 1–3 per file), named `<cut>_<character>`
+or after a motion (`AR_801_Stanley`, `_001_WilburAllB`, `lbur_motion_run`; names keep the last
+15 characters).
+
+**`0x0092` curves ✅ (layout), evaluation 🔍.** A `u16` count, `u16` 1, then `u32` offsets
+(`offs[0] = 4 + 4·count`). Each curve is `char[16]` name (last 15 characters of the channel
+name, e.g. `to Camera10_1_0`), `u32` segment count n, `u32` flags (0 in 1,132/1,165), `f32`
+duration, a start point `(t, v)`, then n × (control 1, control 2, end point), each `(t, v)`. The
+size is exactly `36 + 24n` and the last time equals the duration for all 1,165 curves. In 1,107
+the control times sit at exactly ⅓ and ⅔ of the segment: cubic Bézier in (time, value);
+`Curve::eval` solves time → value. Not yet checked visually (no cutscene playback yet).
+
+**`0x0403` timeline 🔍.** A stream of `u32 key` + value. The value type depends only on the key:
+`i32`, `f32`, or a NUL-terminated ASCII string padded to 4 bytes. The padding bytes are often
+leftover garbage, not zeros (e.g. `file\0\xce\x96\x01`). With the key table in `cut.rs`,
+all 47 timelines parse to the exact end, and an unknown key is a parse error.
+
+```text
+header   0x00 "file", 0x01 1.4, 0x05 0, 0x06 duration (s), 0x3A 0, 0x3B duration, 0x22,
+         0x37/0x38/0x39 strings (empty in 45/46; "sand_port"/"all" once), 0x02 track count,
+         0x03 "0".."n-1"
+track    0x04 id, 0x00 type, 0x12 index, 0x13 parent (-1 always), 0x14 ? (0/3/4/6/7/10),
+         fields (0x0D instance or text id, 0x0E, 0x0F ";model_name=...;cut_scene_shadow_..."),
+         elements, 0x08 1 = end of track
+element  0x07 start time (s), 0x09 kind, then:
+         3  play animation 0x10 (192/192 name an animation in the same .cut), 0x1D, 0x3C
+         5  curve link: 0x15 channel, 0x16 curve name (the set equals 0x0092's names in 47/47)
+         6  position 0x17..0x19          8  rotation 0x17..0x1A (meaning of 4 values open)
+         9  event: sound 0x31 + 0x1C file, or script message 0x2B + 0x0D target
+         10, 11 no fields (open)        12 camera lens: 0x1E field of view (deg), 0x1F, 0x20, 0x21
+         (no 0x09) cue: a bare time; TextPoint tracks are made of these (subtitle timing, guess)
+```
+
+Track types: Camera 47, EnvironmentalActor 66, MainCharacter 41, TextPoint 34, Sound 14,
+Trigger 5, ParticleEmitter 1. Proven: track count = `0x02` (47/47), every track closed by
+`0x08` (208/208). Element times lie in `[0, duration]` and never decrease in 207/208 tracks.
+Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound files: 14.
+Channel numbers on curve links look like 1–3 position, 4–6 rotation, 30 field of view (camera
+`_30` holds 34.5) — **guess** until playback shows it.
+
+**Still open:** keys `0x01`, `0x05`, `0x0E`, `0x14`, `0x1D`, `0x21`, `0x22`, `0x27`–`0x2A`,
+`0x2D`–`0x36`, `0x3A`, `0x3C`; rotation's 4 values and the curve channel numbering; element
+kinds 10/11; how 0x0100 bone names map onto each character's skeleton; how `.cut` sound names
+map to the sound banks (F7).
+
 ## ❓ Binary formats still to decode
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
-- `.dba` sound banks, `.mdb`, `.cut`, `.var`, `.sc`/`.sc7`/`.sct`/`.sdt`, `.fnt`.
+- `.dba` sound banks, `.sc`/`.sc7`/`.sct`/`.sdt`, `.fnt`. (`.mdb`, `.var`, `.cut` now have sections above.)
 
 ## Level characters (viewer, `crates/mtr-viewer/src/cast.rs`)
 
