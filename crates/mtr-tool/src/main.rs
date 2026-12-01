@@ -1,4 +1,5 @@
 mod anim;
+mod commands;
 mod common;
 mod dbl;
 mod hog;

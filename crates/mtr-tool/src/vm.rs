@@ -45,6 +45,8 @@ pub enum VmCmd {
     },
     /// Run all .sx scripts and all 27 levels headlessly and report faults
     Scan { dir: PathBuf },
+    /// Survey all .AP command blocks and cross-reference with .sx scripts
+    Commands { dir: PathBuf },
 }
 
 struct TraceWorldHost {
@@ -312,6 +314,9 @@ pub fn run(cmd: VmCmd) -> Result<()> {
             for f in stats.faults.iter().take(20) {
                 println!("  FAULT {f}");
             }
+        }
+        VmCmd::Commands { dir } => {
+            crate::commands::run(&dir)?;
         }
     }
     Ok(())
