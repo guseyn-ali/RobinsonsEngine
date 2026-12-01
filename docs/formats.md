@@ -804,3 +804,13 @@ Both chunks start with `0x00 u16 count`, `0x02 u16 version`, `0x04 u32[count] of
 ```
 
 ❓ Open: curve basis (`0x210`) and the 24-byte header/tail blocks are not yet verified against `0x203` (see E19 K4).
+
+### ✅ Camera data (`.AP` volumes, actors, and `.sx` natives)
+
+Surveyed across all 27 levels via `mtr camera survey`:
+
+- **Camera volumes (`cameravolume.sx`):** **63** instances across **9** levels (`a1_sciencefair`: 21, `a2_oldtown2`: 14, `a2_magma_interior`: 7, `a1_egypt`: 6, `a2_altfuture`: 6, `a1_robinsonhouse_ext`: 5, `a2_altfuture_warehouse2`: 2, `a1_subbasement`: 1, `a2_prometheus`: 1).
+  - `.AP` keys: `ai/distance` (59×, `1.00..12.00` — metres behind Wilbur, guess), `ai/distance_enable` (59× true), `ai/pitch` (54×, `-3.00..60.00` — degrees, guess), `ai/pitch_enable` (54× true), `ai/speed_threshhold` (19×, `0.50`), `ai/speed_threshhold_enable` (19× true), `ai/sticky` (63×: 13 true, 50 false), `player_included` (63× true), `ai/strMsgEnter` (63×), `ai/strMsgExit` (63×).
+- **Named camera actors (non-volume):** **258** instances across the 27 levels, **258 / 258** have a `0x60` scene node giving position and orientation (`pathfollowercam.sx`: 200, `walkintrigger.sx`: 21, `Spawner.sx`: 13, `class:compactor`: 11, `camerabot2.sx`: 9, others: 4). Examples: `MR_Camera3`, `CAM_transmog`, `cannon_introcam`, `TRIG_KitchenCam`.
+- **Path references:** **243 / 317** `0x203`/`0x210` paths are referenced by name in `.AP` parameters (e.g. `ai/path_name`, `st1/path_name`, `st1/orien_path`).
+- **Camera & path natives:** **63+** distinct `Camera*`/`Cam*`/`Path*` natives in `.sx` scripts, including `SetMainCameraByName` (6 calls, `delta=-2`), `SetGeneralCamPositionAndTarget` (4 calls, `delta=-8`), `CameraSetBossCamTarget` / `CameraSetBossCamSourceDistance` (2 calls each, `delta=-2`), `CameraGetPosition` / `CameraGetFacingVector` (`delta=+3`), `CameraShake` (`delta=-6`), `CameraShakeSimple` (`delta=-3`), `SetPathCamTarget` / `SetPathCamProperties`, `Path_GetPathByName`, `Path_Length`, `Path_PointFromT`, `Path_PointFromDistance`, `Path_NearestDistance`, `Path_TangentFromT`, and `PathFollower_*`.
