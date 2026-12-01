@@ -445,10 +445,15 @@ Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound f
 * Channels `8–10` = scale `(sx, sy, sz)` (`1.0` in sampled tracks; 17 `EnvironmentalActor`, 24 `MainCharacter`).
 * Channel `12` = camera FOV in degrees (matches kind-12 `0x1E` at `t=0` in 26/26 tracks with `0.000000` max error; channel `30` does not appear).
 
+**Bulk verification (`mtr cut check`, all 47 `.cut` files):**
+* **Cameras:** `47 / 47` finite across `t = 0, duration/2, duration`; FOV range `[20.0°, 70.0°]`.
+* **Explicit `model_name=`:** `16 / 17` distinct paths resolve in `data_dx/{characters,avatars,objects}/` (only `CutPreview.cut`'s `characters\carl_hi` is absent; `carl_low.DBL` exists).
+* **`0x0100` bone match:** `0%..50%` (mean `24.7%` across 90 resolved character tracks; core rig bones only).
+* **Sounds:** `12 / 14` resolve to `<stem>.OGG` in `data_dx/stream/common.hog` (`convTest.wav`, `lab_explode` absent).
+
 **Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`.
-(Euler `YXZ` with `+Z` forward confirmed visually in `gs_can.cut` and `lz_002.cut`;
-12/14 `.cut` sound names resolve to `<stem>.OGG` in `data_dx/stream/common.hog` — only
-`convTest.wav` and `lab_explode` are absent.)
+(Euler `YXZ` with `+Z` forward confirmed visually in `gs_can.cut`, `lz_002.cut`, `fk_001.cut`,
+`ar_sphere.cut`, `st_101.cut`, and `or_001.cut`.)
 
 ## ❓ Binary formats still to decode
 

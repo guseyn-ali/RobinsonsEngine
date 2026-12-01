@@ -383,6 +383,11 @@ fn check(dir: &Path) -> Result<()> {
     let mut k3c_vals: BTreeMap<String, usize> = BTreeMap::new();
     let mut k10_11_counts: BTreeMap<(String, i32), usize> = BTreeMap::new();
     let mut missing_models: BTreeSet<String> = BTreeSet::new();
+    let mut cam_ok = 0usize;
+    let mut cam_total = 0usize;
+    let mut min_fov = f32::INFINITY;
+    let mut max_fov = f32::NEG_INFINITY;
+    let mut bone_pcts: Vec<f32> = Vec::new();
 
     for f in &files {
         let fname = f
@@ -398,6 +403,50 @@ fn check(dir: &Path) -> Result<()> {
         let curve_map: BTreeMap<&str, _> = curves.iter().map(|c| (c.name.as_str(), c)).collect();
 
         for tr in &tl.tracks {
+            if tr.name == "Camera" {
+                cam_total += 1;
+                let mut finite = true;
+                for ch in 1..=7 {
+                    if let Some(c) = tr
+                        .elements
+                        .iter()
+                        .find(|e| e.kind == 5 && e.get(0x15).map(CutValue::as_i32) == Some(ch))
+                        .and_then(|e| e.get(0x16).and_then(CutValue::as_str))
+                        .and_then(|n| curve_map.get(n))
+                    {
+                        for t in [0.0, c.duration * 0.5, c.duration] {
+                            if !c.eval(t).is_finite() {
+                                finite = false;
+                            }
+                        }
+                    }
+                }
+                if let Some(fov_c) = tr
+                    .elements
+                    .iter()
+                    .find(|e| e.kind == 5 && e.get(0x15).map(CutValue::as_i32) == Some(12))
+                    .and_then(|e| e.get(0x16).and_then(CutValue::as_str))
+                    .and_then(|n| curve_map.get(n))
+                {
+                    for t in [0.0, fov_c.duration * 0.5, fov_c.duration] {
+                        let fv = fov_c.eval(t);
+                        if !fv.is_finite() {
+                            finite = false;
+                        } else {
+                            min_fov = min_fov.min(fv);
+                            max_fov = max_fov.max(fv);
+                        }
+                    }
+                } else if let Some(l) = tr.elements.iter().find(|e| e.kind == 12) {
+                    if let Some(fv) = l.get(0x1E).map(CutValue::as_f32) {
+                        min_fov = min_fov.min(fv);
+                        max_fov = max_fov.max(fv);
+                    }
+                }
+                if finite {
+                    cam_ok += 1;
+                }
+            }
             if let Some(v) = tr.get(0x14) {
                 *k14_vals.entry(v.as_i32()).or_default() += 1;
             }
@@ -444,6 +493,7 @@ fn check(dir: &Path) -> Result<()> {
                         } else {
                             hits as f32 * 100.0 / sk.len() as f32
                         };
+                        bone_pcts.push(pct);
                         match_str = format!("{hits}/{} ({pct:.0}%)", sk.len());
                     }
                 }
@@ -647,5 +697,16 @@ fn check(dir: &Path) -> Result<()> {
     println!("  0x21 (kind 12): {:?}", k21_vals);
     println!("  0x3C (kind 3): {:?}", k3c_vals);
     println!("  kind 10/11 by track type: {:?}", k10_11_counts);
+    let min_b = bone_pcts.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_b = bone_pcts.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let avg_b = if bone_pcts.is_empty() {
+        0.0
+    } else {
+        bone_pcts.iter().sum::<f32>() / bone_pcts.len() as f32
+    };
+    println!(
+        "=== Bulk summary: cameras {cam_ok}/{cam_total} finite (FOV [{min_fov:.1}, {max_fov:.1}]), bone match {min_b:.0}%..{max_b:.0}% (avg {avg_b:.1}%, n={}) ===",
+        bone_pcts.len()
+    );
     Ok(())
 }
