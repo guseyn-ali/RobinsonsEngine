@@ -528,6 +528,42 @@ Reproduce with `mtr particle survey "$MTR_GAME/data_dx/particles"`.
 | `0x64 +0x14, +0x18` | `fade_dist`, `cull_dist` | `f32, f32` (m) | `15..10000` | `LabSmoke` = `(15.0, 25.0)`; `TrainSmoke` = `(30.0, 35.0)`; `Blue_Sparks` = `(10000, 10000)` | ✅ proven (would fail if `fade_dist > cull_dist`) |
 | `0x64 +0x1C, +0x1E` | `emit_interval`, `var_pct` | `u16` (÷ 655.35 s), `u16` | `0.08..1.70 s` in `a1_robinson` | `LabSmoke` = `78` (`0.12s`); `TrainSmoke` = `1114` (`1.70s`) | 🔍 likely (would fail if continuous emitters had 0 interval) |
 
+### Level placement (K4)
+
+Levels place continuous/scripted emitters via `<level>.AP` sections with `emitter_name=<name>` (typically `ai=emittercontroller.sx`, plus `LOD1RadiusOverride`, `LOD2RadiusOverride`, `align_emitter_to_rotation`, `ai/messageOn`, `ai/messageOff`). The section name resolves to a `0x0060` scene node (or `0x0201` locator) for its 3D transform, and `emitter_name` resolves to a `0x0064` system (or `0x0066` effect) in `data_dx/particles/<level>.dbl`, `universal.dbl`, or `WorldDatabase.txt` `particlesN` files.
+
+Across all 27 levels (`mtr particle place "$MTR_GAME"`):
+- **Positions resolved:** **387 / 387** (`0x60` / `0x201`).
+- **Definitions resolved:** **378 / 387** (`0x64` / `0x66`).
+
+| Level | `maxparticles` | Pos | Def | Extra `particlesN` |
+|---|---:|---:|---:|---|
+| `a1_egypt` | 1200 | 72/72 | 72/72 | — |
+| `a1_robinson` | 500 | 12/12 | 12/12 | `ZumZat` |
+| `a1_robinson_storage` | 1000 | 7/7 | 7/7 | `ZumZat` |
+| `a1_robinson_trainroom` | 1000 | 2/2 | 2/2 | — |
+| `a1_robinsonhouse_ext` | 400 | 75/75 | 75/75 | `ZumZat` |
+| `a1_sciencefair` | 750 | 23/23 | 23/23 | — |
+| `a1_subbasement` | 900 | 10/10 | 9/10 | `Robot_Sentry`, `CameraBot` |
+| `a1_subbasement2` | 1000 | 15/15 | 15/15 | `Robot_Sentry`, `CameraBot` |
+| `a1_subbasement3` | 1000 | 4/4 | 2/4 | `Robot_Sentry`, `CameraBot` |
+| `a1_subbasement_boss` | 1000 | 48/48 | 48/48 | `Robot_Guardian` |
+| `a2_altfuture` | 700 | 16/16 | 16/16 | — |
+| `a2_lizzy` | 500 | 9/9 | 9/9 | — |
+| `a2_magma` | 1000 | 16/16 | 16/16 | `Screwball`, `Hoplight` |
+| `a2_magma_interior` | 1000 | 29/29 | 23/29 | `Screwball`, `Hoplight` |
+| `a2_oldtown` | 1000 | 6/6 | 6/6 | — |
+| `a2_oldtown2` | 500 | 21/21 | 21/21 | — |
+| `a2_robinson` | 500 | 11/11 | 11/11 | `ZumZat` |
+| `a3_robinson` | 1000 | 11/11 | 11/11 | `ZumZat` |
+
+(`a2_altfuture_warehouse`, `a2_altfuture_warehouse2`, `a2_lizzy_boss`, `a2_prometheus` [`Promethuis`, max 1500], `a3_industries` [`mini_bowlerHat`, `MegaDoris`, max 2500], `actionfigureviewer`, `chargeball` [`ChargeBall`, max 1000], `digdug` [`Screwball`], `frontend` have `0/0` `.AP` `emitter_name` entries; their emitters are spawned by scripts/characters.)
+
+Unresolved definitions (9 / 387):
+- `a1_subbasement`: `FX_ReGlowPulse` → `RedGlowPulse`
+- `a1_subbasement3`: `Particle7` → `spark_trail_blue`, `Particle14` → `spark_trail_blue`
+- `a2_magma_interior`: `FX_Sparks`, `FX_Sparks1`..`FX_Sparks5` → `Motor_Sparks` (6)
+
 ## ❓ Binary formats still to decode
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).

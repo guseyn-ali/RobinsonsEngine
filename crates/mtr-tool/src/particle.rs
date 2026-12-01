@@ -1,11 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use mtr_formats::ap::ApFile;
 use mtr_formats::dbl::Dbl;
+use mtr_formats::light::{parse_locators, LOCATOR_CHUNK};
+use mtr_formats::node::parse_nodes;
 use mtr_formats::particle::{is_particle_chunk, parse_bundle};
+use mtr_formats::worlddb::WorldDatabase;
 
 use crate::common::collect_dbls;
 
@@ -17,6 +21,8 @@ pub enum ParticleCmd {
     List { file: PathBuf },
     /// Parse every particle chunk under a directory, accounting for every byte
     Scan { dir: PathBuf },
+    /// Check how every level places particle emitters (0x60 nodes, 0x201 locators, .AP, WorldDatabase)
+    Place { dir: PathBuf },
 }
 
 fn is_particle_kind(kind: u16, version: u16) -> bool {
@@ -91,6 +97,7 @@ pub fn run(cmd: ParticleCmd) -> Result<()> {
         ParticleCmd::Survey { dir } => survey(&dir),
         ParticleCmd::List { file } => list(&file),
         ParticleCmd::Scan { dir } => scan(&dir),
+        ParticleCmd::Place { dir } => place(&dir),
     }
 }
 
@@ -397,6 +404,181 @@ fn survey(dir: &PathBuf) -> Result<()> {
     println!("kind    files  records     bytes");
     for (k, (fc, rc, bc)) in &kind_totals {
         println!("0x{k:04x}  {fc:>5}  {rc:>7}  {bc:>8}");
+    }
+    Ok(())
+}
+
+fn load_particle_names(path: &Path) -> Result<(HashSet<String>, HashSet<String>)> {
+    if !path.is_file() {
+        return Ok((HashSet::new(), HashSet::new()));
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let dbl = Dbl::parse(&bytes)?;
+    let bundle = parse_bundle(&dbl)?;
+    let sys = bundle
+        .systems
+        .into_iter()
+        .map(|s| s.name.to_ascii_lowercase())
+        .collect();
+    let fx = bundle
+        .effects
+        .into_iter()
+        .map(|e| e.name.to_ascii_lowercase())
+        .collect();
+    Ok((sys, fx))
+}
+
+fn place(game_dir: &Path) -> Result<()> {
+    let wdb_path = game_dir.join("data/WorldDatabase.txt");
+    let wdb = if wdb_path.is_file() {
+        let text = fs::read_to_string(&wdb_path)
+            .with_context(|| format!("reading {}", wdb_path.display()))?;
+        Some(WorldDatabase::parse(&text))
+    } else {
+        None
+    };
+
+    let pdir = game_dir.join("data_dx/particles");
+    let (univ_sys, univ_fx) = load_particle_names(&pdir.join("universal.dbl"))?;
+
+    let worlds_dir = game_dir.join("data_dx/Worlds");
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&worlds_dir)
+        .with_context(|| format!("reading {}", worlds_dir.display()))?
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    let mut total_ap_emitters = 0usize;
+    let mut total_pos_resolved = 0usize;
+    let mut total_def_resolved = 0usize;
+    let mut total_both_resolved = 0usize;
+    let mut unresolved_list: Vec<String> = Vec::new();
+
+    for dir in &dirs {
+        let level = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let dbl_path = dir.join(format!("{level}.DBL"));
+        let ap_path = dir.join(format!("{level}.AP"));
+        if !dbl_path.is_file() {
+            continue;
+        }
+
+        let dbl_bytes = fs::read(&dbl_path)?;
+        let dbl = Dbl::parse(&dbl_bytes)?;
+        let mut node_names: HashSet<String> = HashSet::new();
+        let mut loc_names: HashSet<String> = HashSet::new();
+        for c in &dbl.chunks {
+            if c.kind == 0x0060 {
+                if let Ok(nodes) = parse_nodes(c.data) {
+                    for n in nodes {
+                        node_names.insert(n.name.to_ascii_lowercase());
+                    }
+                }
+            } else if c.kind == LOCATOR_CHUNK {
+                if let Ok(locs) = parse_locators(c.data) {
+                    for l in locs {
+                        loc_names.insert(l.name.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        // Gather particle definitions: <level>.dbl + universal.dbl + WorldDatabase particlesN
+        let mut sys_names = univ_sys.clone();
+        let mut fx_names = univ_fx.clone();
+        let (lsys, lfx) = load_particle_names(&pdir.join(format!("{level}.dbl")))?;
+        sys_names.extend(lsys);
+        fx_names.extend(lfx);
+
+        let mut extra_files = Vec::new();
+        if let Some(ref db) = wdb {
+            for idx in 1..=8 {
+                let key = format!("particles{idx}");
+                if let Some(val) = db.get(level, &key) {
+                    let fname = format!("{}.dbl", val.trim().to_ascii_lowercase());
+                    let ep = pdir.join(&fname);
+                    if ep.is_file() {
+                        let (es, ef) = load_particle_names(&ep)?;
+                        sys_names.extend(es);
+                        fx_names.extend(ef);
+                    }
+                    extra_files.push(val.trim().to_string());
+                }
+            }
+        }
+
+        let maxp = wdb
+            .as_ref()
+            .and_then(|db| db.get(level, "maxparticles"))
+            .unwrap_or("-");
+
+        let mut ap_count = 0usize;
+        let mut pos_ok = 0usize;
+        let mut def_ok = 0usize;
+        let mut both_ok = 0usize;
+        let mut level_unresolved = Vec::new();
+
+        if ap_path.is_file() {
+            let ap_text = fs::read_to_string(&ap_path)?;
+            let ap = ApFile::parse(&ap_text)?;
+            for sec in &ap.sections {
+                if let Some(em_name) = sec.get("emitter_name") {
+                    let em_trim = em_name.trim();
+                    if em_trim.is_empty() || em_trim.eq_ignore_ascii_case("none") {
+                        continue;
+                    }
+                    ap_count += 1;
+                    let key = sec.name.to_ascii_lowercase();
+                    let has_pos = node_names.contains(&key) || loc_names.contains(&key);
+                    let em_low = em_trim.to_ascii_lowercase();
+                    let has_def = sys_names.contains(&em_low) || fx_names.contains(&em_low);
+                    if has_pos {
+                        pos_ok += 1;
+                    }
+                    if has_def {
+                        def_ok += 1;
+                    }
+                    if has_pos && has_def {
+                        both_ok += 1;
+                    } else {
+                        let why = match (has_pos, has_def) {
+                            (false, true) => "no 0x60/0x201 pos",
+                            (true, false) => "no 0x64/0x66 def",
+                            (false, false) => "no pos & no def",
+                            _ => "",
+                        };
+                        level_unresolved.push(format!("{} -> {} ({why})", sec.name, em_trim));
+                    }
+                }
+            }
+        }
+
+        total_ap_emitters += ap_count;
+        total_pos_resolved += pos_ok;
+        total_def_resolved += def_ok;
+        total_both_resolved += both_ok;
+        for u in &level_unresolved {
+            unresolved_list.push(format!("{level}: {u}"));
+        }
+
+        let extras = if extra_files.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", extra_files.join(", "))
+        };
+        println!(
+            "{level:<26} max={maxp:<5} pos={pos_ok:>2}/{ap_count:<2} def={def_ok:>2}/{ap_count:<2} both={both_ok:>2}/{ap_count:<2}{extras}"
+        );
+    }
+
+    println!(
+        "\nTotal: pos={total_pos_resolved}/{total_ap_emitters}, def={total_def_resolved}/{total_ap_emitters}, both={total_both_resolved}/{total_ap_emitters}"
+    );
+    if !unresolved_list.is_empty() {
+        println!("\nUnresolved ({}):", unresolved_list.len());
+        for u in &unresolved_list {
+            println!("  {u}");
+        }
     }
     Ok(())
 }
