@@ -2,7 +2,7 @@
 //! evaluates camera/character Bézier curves, and fires sound/message/text cues.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use glam::{EulerRot, Quat, Vec3};
@@ -13,6 +13,28 @@ use mtr_formats::cut::{
 };
 
 use crate::gamecam::CamView;
+use crate::music;
+
+/// Resolves a cutscene argument or `PlayCutScene` path (e.g. `lz_fly.cut` or
+/// `cutscene\lz_fly.cut`) relative to the game root or filesystem.
+pub fn resolve_cut_path(level_file: &Path, spec: &str) -> Option<PathBuf> {
+    let direct = Path::new(spec);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let rel = spec.replace('\\', "/");
+    let root = music::game_root(level_file)?;
+    for candidate in [
+        root.join("data").join(&rel),
+        root.join("data/cutscene").join(&rel),
+        root.join(&rel),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone)]
 pub struct CameraTrack {
@@ -72,7 +94,7 @@ impl CameraTrack {
         } else {
             Quat::from_euler(EulerRot::YXZ, rot[1], rot[0], rot[2])
         };
-        let forward = q * Vec3::NEG_Z;
+        let forward = q * Vec3::Z;
         let target = (Vec3::from(eye) + forward).to_array();
         let fov_deg = self
             .fov_curve
@@ -87,6 +109,7 @@ impl CameraTrack {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct CutClip {
     pub time: f32,
@@ -95,6 +118,7 @@ pub struct CutClip {
     pub looping: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ActorTrack {
     pub track_type: String,
@@ -110,6 +134,7 @@ pub struct ActorTrack {
     pub starts_hidden: bool,
 }
 
+#[allow(dead_code)]
 impl ActorTrack {
     pub fn eval_pose(&self, t: f32) -> ([f32; 3], Quat, [f32; 3]) {
         let pos = [
@@ -162,6 +187,7 @@ impl ActorTrack {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum CutEventKind {
     Sound(String),
@@ -177,12 +203,14 @@ pub struct CutEvent {
     pub kind: CutEventKind,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct StepResult {
     pub events: Vec<CutEventKind>,
     pub finished: bool,
 }
 
+#[allow(dead_code)]
 pub struct CutscenePlayer {
     pub name: String,
     pub duration: f32,

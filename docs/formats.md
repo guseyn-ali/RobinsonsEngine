@@ -446,8 +446,8 @@ Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound f
 * Channel `12` = camera FOV in degrees (matches kind-12 `0x1E` at `t=0` in 26/26 tracks with `0.000000` max error; channel `30` does not appear).
 
 **Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`;
-Euler rotation order (`YXZ` vs `XYZ`) to be confirmed visually in playback; how `.cut` sound names
-map to the sound banks (F7).
+how `.cut` sound names map to the sound banks (F7). (Euler `YXZ` with `+Z` forward confirmed
+visually in `gs_can.cut` and `lz_fly.cut`.)
 
 ## ❓ Binary formats still to decode
 

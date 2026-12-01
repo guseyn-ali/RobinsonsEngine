@@ -12,7 +12,6 @@
 
 mod cast;
 mod collide;
-#[allow(dead_code)]
 mod cutscene;
 mod gamecam;
 mod gpu;
@@ -124,6 +123,9 @@ struct Cli {
     /// Camera mode: follow, fly, or path:NAME (for --screenshot or startup)
     #[arg(long)]
     cam: Option<String>,
+    /// Play a .cut cutscene immediately on load (path or name under data/cutscene/)
+    #[arg(long)]
+    cut: Option<String>,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -545,6 +547,20 @@ fn main() -> Result<()> {
             }
         }
     }
+    let cutscene = if let Some(spec) = cli.cut.as_deref() {
+        let path = cutscene::resolve_cut_path(&cli.file, spec)
+            .with_context(|| format!("cutscene {spec:?} not found"))?;
+        let p = cutscene::CutscenePlayer::load(&path)?;
+        println!(
+            "cutscene: {} ({:.2} s, {} actors)",
+            p.name,
+            p.duration,
+            p.actors.len()
+        );
+        Some(p)
+    } else {
+        None
+    };
     let debug_msg = cli.send_msg.clone().map(|m| (m, 1.0));
     let mut app = App {
         cli,
@@ -563,6 +579,7 @@ fn main() -> Result<()> {
         collected: Default::default(),
         debug_msg,
         scripts,
+        cutscene,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -939,13 +956,29 @@ fn screenshot(
     };
     r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time));
     cam.fov = r.look.fov;
+    let cut_view = if let Some(spec) = cli.cut.as_deref() {
+        let path = cutscene::resolve_cut_path(&cli.file, spec)
+            .with_context(|| format!("cutscene {spec:?} not found"))?;
+        let mut p = cutscene::CutscenePlayer::load(&path)?;
+        p.seek(cli.time);
+        p.view()
+    } else {
+        None
+    };
     let cam_fly = cli
         .cam
         .as_deref()
         .is_some_and(|c| c.eq_ignore_ascii_case("fly"));
     let cam_path = cli.cam.as_deref().is_some_and(|c| c.starts_with("path:"));
     let use_gamecam = !cam_fly && play.is_some() && (cli.scripts || cam_path);
-    let (eye, view_proj) = if use_gamecam {
+    let (eye, view_proj) = if let Some(v) = cut_view {
+        let near = (cam.speed * 0.01).clamp(0.003, 0.1);
+        println!(
+            "cutscene cam: eye {:.2?} target {:.2?} fov {:.1}",
+            v.eye, v.target, v.fov_deg
+        );
+        (v.eye, v.view_proj(w as f32 / h as f32, near, cam.far))
+    } else if use_gamecam {
         let v = gc.as_ref().unwrap().view();
         let gap = Vec3::from(v.eye).distance(Vec3::from(v.target));
         println!(
@@ -1009,20 +1042,27 @@ struct App {
     /// Pickups collected so far, by kind.
     collected: std::collections::BTreeMap<String, u32>,
     scripts: Option<scripts::ScriptRuntime>,
+    cutscene: Option<cutscene::CutscenePlayer>,
     /// `--send-msg` in the window: the message and the seconds left before it is sent (the
     /// scripts get a moment to run their Init first, like the screenshot path's warm-up).
     debug_msg: Option<(String, f32)>,
 }
 
 impl App {
-    /// Active camera view for play mode (and cutscenes once integrated).
+    /// Active camera view for play mode and cutscenes.
     fn active_view(
+        cutscene: Option<&cutscene::CutscenePlayer>,
         scripts_active: bool,
         fly: bool,
         play_active: bool,
         gamecam: &gamecam::GameCamera,
         cam: &Camera,
     ) -> gamecam::CamView {
+        if !fly {
+            if let Some(v) = cutscene.and_then(|cs| cs.view()) {
+                return v;
+            }
+        }
         if scripts_active && !fly && play_active {
             return gamecam.view();
         }
@@ -1369,6 +1409,12 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+                if let Some(cs) = self.cutscene.as_mut() {
+                    let step = cs.step(dt);
+                    if step.finished {
+                        self.cutscene = None;
+                    }
+                }
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
                     s.renderer.update_cast_vertices(&posed_movers(
@@ -1442,6 +1488,7 @@ impl ApplicationHandler for App {
                 let near = (s.camera.speed * 0.01).clamp(0.003, 0.1);
                 let far = s.camera.far;
                 let view_cam = Self::active_view(
+                    self.cutscene.as_ref(),
                     self.scripts.is_some(),
                     self.fly,
                     self.play.is_some(),
