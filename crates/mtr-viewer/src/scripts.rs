@@ -561,6 +561,23 @@ impl ScriptRuntime {
                             if let Some(slot) = self.node_collision_off.get_mut(ni) {
                                 *slot = ml.contains("open");
                             }
+                            if let Some(m) = cast.iter().find(|m| m.node.eq_ignore_ascii_case(&who))
+                            {
+                                let posed = m.posed(self.host.time);
+                                let tris: Vec<[[f32; 3]; 3]> = posed
+                                    .iter()
+                                    .flat_map(|b| {
+                                        b.as_chunks::<3>()
+                                            .0
+                                            .iter()
+                                            .map(|t| [t[0].position, t[1].position, t[2].position])
+                                    })
+                                    .collect();
+                                if !tris.is_empty() {
+                                    self.collision_node_tris.retain(|(idx, _)| *idx != ni);
+                                    self.collision_node_tris.push((ni, tris));
+                                }
+                            }
                             self.dirty_collision = true;
                         }
                     }
@@ -709,6 +726,23 @@ impl ScriptRuntime {
                         let ml = motion.to_ascii_lowercase();
                         member.looping =
                             ml.contains("stance") || ml.contains("idle") || ml.contains("loop");
+                    }
+                }
+                if let Some(&ni) = self.node_index_by_name.get(&who.to_ascii_lowercase()) {
+                    let posed = member.posed(self.host.time);
+                    let tris: Vec<[[f32; 3]; 3]> = posed
+                        .iter()
+                        .flat_map(|b| {
+                            b.as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|t| [t[0].position, t[1].position, t[2].position])
+                        })
+                        .collect();
+                    if !tris.is_empty() {
+                        self.collision_node_tris.retain(|(idx, _)| *idx != ni);
+                        self.collision_node_tris.push((ni, tris));
+                        self.dirty_collision = true;
                     }
                 }
                 println!(
