@@ -18,18 +18,19 @@
   - Runtime scan over all 247 `.sx` scripts uncovered two systematic heuristic gaps in `stack_delta == 0` and `stack_delta < 0` natives (`SfxInit`, `UseNavMesh_Init`, `ActorSetShutdownDistanceToMax`, `StartMission`, `HideHud`, `Players_GetAvatar`, `Vector3DotProduct`, `GetMotionFloat`, etc.); fixing those reduced whole-install runtime faults from **77 to 0**.
   - Top 50 natives by call count have explicit signatures (`Proven` or `High` confidence).
 - **`world_host.rs` (`WorldHost`, `HostAction`, `ImplKind`)**:
-  - Implements real host behavior for core natives: `GameTime`, `GetWorldName`, `Players_GetAvatar`/`Players_GetActor`, `GetRandomReal`/`GetRandomInt`, `sprintf` (`%d`, `%i`, `%u`, `%x`, `%X`, `%f`, `%.Nf`, `%s`, `%%`), `Vector3*` math (`Add`, `Sub`, `Scale`, `Normalize`, `Length`, `LengthSquared`, `DotProduct`, `Cross`), `Set/Get/UnsetPersistentGlobalData`, `ParameterSetString`/`ParmGet*`, `ActorGetPosition`/`ActorSetPosition`/`ActorGetFacingVector`/`ActorHide`/`FindActorByInstanceName`, `RouteMessageToFunction`/`SendMessageToActor`/`SendMessageToAll`, `SfxPlay`/`AieSfxPlay`/`Speak`, `StartAction`/`SetAction`/`GetAction`/`StartMotion`/`MotionEnded`.
+  - Implements real host behavior for core natives: `GameTime`, `GetWorldName`, `Players_GetAvatar`/`Players_GetActor`/`Players_GetActorHandle`, `GetRandomReal`/`GetRandomInt`, `sprintf` (`%d`, `%i`, `%u`, `%x`, `%X`, `%f`, `%.Nf`, `%s`, `%%`), `Vector3*` math (`Add`, `Sub`, `Scale`, `Normalize`, `Length`, `LengthSquared`, `DotProduct`, `Cross`), `Set/Get/UnsetPersistentGlobalData`, `ParameterSetString`/`ParmGet*`, `ActorGetPosition`/`ActorSetPosition`/`ActorGetFacingVector`/`ActorHide`/`MoveTo*`/`RotateToPoint`/`RotateAtConstantVelocity`/`FindActorByInstanceName`, `GetHealth`/`GetMaxHealth`/`AddHealth`/`Kill`/`DamageRadius`, `SetupCheckpoint`/`StartCheckpoint`, `RouteMessageToFunction`/`SendMessageToActor`/`SendMessageToAll`, `SfxPlay`/`AieSfxPlay`/`Speak`, `StartAction`/`SetAction`/`GetAction`/`StartMotion`/`ActorLoadMotion`.
+  - Fixed-value placeholders (`IsMultiPlayer`, `IsComponentActive`, `MoveForwardAllowed`, `MoveSideAllowed`, `AreBlastersFullyEnergized`, `ActorGetNetMaster`, `AipLastEnemyCollisionTime`, `MotionEnded`, `GetCurrentWorldID`) are classified honestly as `ImplKind::Stub`.
   - Tracks call-weighted coverage (`real`, `stub`, `unknown`).
 
 ## Whole-install verification (`mtr vm scan`)
 
 Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames each):
 
-- **Single scripts (247 files):** **247 clean (1 finished, 246 running), 0 problems**; `321,727` native calls (`329` distinct; `real=254,332` 79.1%, `stub=28,225` 8.8%, `unknown=39,170` 12.2%), `28,596` approximate ops.
-- **Whole levels (27 `.DBL` + `.AP`):** **5,051 instances, 11,212 messages delivered, 0 problems**; `2,936,666` native calls:
+- **Single scripts (247 files):** **247 clean (1 finished, 246 running), 0 problems**; `321,727` native calls (`329` distinct; `real=250,691` 77.9%, `stub=34,271` 10.7%, `unknown=36,765` 11.4%), `28,596` approximate ops.
+- **Whole levels (27 `.DBL` + `.AP`):** **5,051 instances, 11,212 messages delivered, 0 problems**; `2,924,910` native calls:
   - Before W7: `real=1,711,221` (64.8%), `stub=102,884` (3.9%), `unknown=825,616` (31.3%).
-  - After W7: `real=2,616,161` (**89.1%**), `stub=100,002` (3.4%), `unknown=220,503` (7.5%).
-  - Caveat (review): some natives counted as `real` return a fixed value or do nothing (`GetHealth`/`GetMaxHealth` = 100, `MoveForwardAllowed`/`MoveSideAllowed`/`AreBlastersFullyEnergized`/`ActorGetNetMaster` = 1, `IsMultiPlayer`/`IsComponentActive` = 0, `AipLastEnemyCollisionTime` = -1, `RotateToPoint`/`RotateAtConstantVelocity` no-op). In `a1_robinson` they are 13,381 of 322,796 calls (~4%), so honest real coverage there is ~87%, not ~91%. They should be reclassified as `stub` (`IsComponentActive` = 0 is probably wrong, since scripts call `ActivateComponent`).
+  - After W7 (before G7 stub reclassification): `real=2,616,161` (89.1%), `stub=100,002` (3.4%), `unknown=220,503` (7.5%).
+  - After E16 (G5 real health/rotation + G7 honest stub reclassification): `real=2,473,409` (**84.6%**), `stub=240,576` (**8.2%**), `unknown=210,925` (**7.2%**).
 
 ## Object → script mapping, parameters, triggers & transitions
 
@@ -37,13 +38,17 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
 - **Start order:** Frame 0 (`dt = 0.0`) spawns and steps `<level>.sx`, `data/avatars/wilbur.sx`, and all `.AP` `ai=` instances so `RouteMessageToFunction` routes are registered before messages are delivered on frames `1..N`.
 - **Parameters:** Per-actor `.AP` keys (`ai/*` and top-level keys) are loaded into `WorldHost::actors[h].params`. `ParmGet*` hit rate improved from **0 / 3,537 (0%)** to **1,699 / 3,503 (48.5%)** in `a1_robinson` and **104,332 / 164,708 (63.3%)** across all 27 levels.
 - **Triggers & transitions (`--scripts`):** `class=triggerbox` / `*trigger*.sx` objects use `0x60` node AABBs (`TriggerVolume`), updating `TriggerBox_ActorCount`/`GetActor` and sending `ActorEntered`/`ActorExited` (including `Handle_<Msg>` auto-routing). `SwitchLevel` + `Players_SetLevelWarpPoint` (also triggered via debug key `L` or `--fire-warp`) loads the target `<level>.DBL`, places Wilbur at the warp node, and transfers `WorldHost::globals` across transitions.
-- **Viewer effects (`--scripts`):** `StartMotion`/`StartAction` map to `.mdb` `0x102` action names on `CastMember`; `ActorHide`/`ActorHideGeometry` hide cast members; `ActorSetPosition`/`MoveTo*` update actor positions; `PlayCutScene`/`SfxPlay`/`SfxStop` are logged clearly. Without `--scripts`, `mtr-viewer` renders byte-identically to `main`.
+- **Viewer effects (`--scripts`):**
+  - **Per-object geometry & collision (E16 G1–G3):** `Scene::batches` and `Scene::prop_node_tris` are split per `0x60` node (`node_batches`; `640x360` `--bench-frames 300`: `a1_robinson` `8.522 -> 8.417 ms/frame`, `a2_altfuture` `7.148 -> 8.113 ms/frame`). `ActorHide`, `MoveTo*`, `SetProceduralPosition`, `ActorSetPosition`, `RotateToPoint`, and `RotateAtConstantVelocity` visibly hide, move, and rotate `0x60` nodes, rebuild `CollisionWorld::with_node_props`, and carry Wilbur on moving platforms.
+  - **Cast & object animations (G4):** `StartMotion`/`StartAction` map to `.mdb` `0x102` action names on `CastMember`; `ActorLoadMotion` logs `HostAction::LoadMotion` (prop `.mdb` files such as `transmogrifier.mdb`, `screwballSpawner.mdb`, `lever.mdb`, `MegaElevator.mdb` contain named clips).
+  - **Health, death & checkpoints (G5):** `GetHealth`/`GetMaxHealth`/`AddHealth`/`Kill`/`DamageRadius`, `SetupCheckpoint`/`StartCheckpoint`, `DEATH_Plane` triggers, window-title `HP X/100`, and respawn at checkpoint or `scene::spawn_rank` spawn point.
+  - **ScienceFair NPCs & warp gating (G6):** `human.sx` (`NPC_Boy_A1`, `sciencegeek1`, `hallpasskid`, etc.) intentionally un-hides at `w1546` (`ActorHide(self, 0)`) and then hides at `w1669..w1686` (`!inLocker` -> `ActorHide(self, 1)` + `LOCKER_STANCE`) to place NPCs inside lockers (not a VM bug). `L` (`fire_nearest_warp`) skips hidden or `ai/initialState == Off` triggers (`is_trigger_enabled`), and `G` (`dump_debug_state`) dumps nearby triggers and actors.
+  - **Trigger volume overlay (G7):** `C` collision view draws translucent `0x60` trigger AABBs colour-coded by type (cyan = warp, red = damage/death, green = checkpoint, yellow = camera, magenta = other).
+  - Without `--scripts`, `mtr-viewer` renders byte-identically to `main`.
 
 ## Still open
 
-- **No visible script effect yet (review):** `a2_altfuture` with `--scripts` at `--time 0` and `--time 10` differs in 16 of ~2M image bytes, i.e. looks identical. Hides and stance animations are applied at t=0, and the objects scripts mostly move (doors, platforms) are baked level geometry. Splitting level batches per node is the next step.
-
-- **Static level geometry transforms/visibility:** `ActorHide` and `MoveTo*` drive `CastMember`s; static level prop batches baked into `Scene::batches` (doors/platforms) are not yet split per node, and trigger AABBs are not yet drawn in collision view (`C`).
+- **Skinned prop animations (`ActorLoadMotion`):** `ActorLoadMotion` is logged and prop `.mdb` clips exist (`transmogrifier.mdb`, `lever.mdb`, etc.), but static `0x60` node props do not yet swap to skinned `.mdb` playback.
 - **`.var` parameter preloading:** `ParmGet*` keys not in `.AP` (e.g. `WalkToRun`) still fall back to defaults (`~36.7%` of `ParmGet*` calls).
 - **Sound banks & cutscenes:** `SfxPlay` and `PlayCutScene` are logged only (sound banks need F7; cutscenes need F11).
-- **Remaining `unknown` natives (`7.5%`):** mostly AI navigation (`Ains*`, `UseNavMesh_*`) and minigame-specific helpers (`CBHud*`, `DigDug*`).
+- **Remaining `unknown` natives (`7.2%`):** mostly AI navigation (`Ains*`, `UseNavMesh_*`) and minigame-specific helpers (`CBHud*`, `DigDug*`).

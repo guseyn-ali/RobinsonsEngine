@@ -263,7 +263,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   and implement the remaining high-frequency AI/navigation natives (`Ains*`, `UseNavMesh_*`).
 
 ### E16: Visible world (per-object geometry, health, checkpoints)
-- **Status:** in progress (Antigravity, branch ai/E16-visible-world) · **Size:** XL · **Depends:** E14
+- **Status:** done (Antigravity, branch ai/E16-visible-world) · **Size:** XL · **Depends:** E14
 - **Touches:** `crates/mtr-viewer/src/{scene,gpu,collide,play,player,scripts,main}.rs`, `crates/mtr-vm/src/{world_host,natives}.rs`
 - **Goal:** split level geometry and prop collision per `0x60` scene node so `ActorHide`, `MoveTo*`,
   and `Rotate*` visibly hide/move/rotate doors, barriers, and platforms; check object animations;
