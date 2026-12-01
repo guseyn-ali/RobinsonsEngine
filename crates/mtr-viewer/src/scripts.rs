@@ -295,6 +295,18 @@ impl ScriptRuntime {
                 HostAction::PlaySfx { name, .. } => {
                     self.log_once(format!("sfx:{name}"), format!("scripts: PlaySfx({name:?})"));
                 }
+                HostAction::StopSfx { name, .. } => {
+                    self.log_once(
+                        format!("stopsfx:{name}"),
+                        format!("scripts: SfxStop({name:?})"),
+                    );
+                }
+                HostAction::PlayCutScene { name } => {
+                    self.log_once(
+                        format!("cutscene:{name}"),
+                        format!("scripts: PlayCutScene({name:?})"),
+                    );
+                }
                 HostAction::Speak { actor, line } => {
                     let who = self
                         .host

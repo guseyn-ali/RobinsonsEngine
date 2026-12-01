@@ -39,6 +39,9 @@ pub enum VmCmd {
         /// Skip loading <level>.AP parameters (to measure baseline ParmGet hit rate)
         #[arg(long)]
         no_ap_params: bool,
+        /// Print top unimplemented (unknown) natives by call count
+        #[arg(long)]
+        unknowns: bool,
     },
     /// Run all .sx scripts and all 27 levels headlessly and report faults
     Scan { dir: PathBuf },
@@ -278,6 +281,7 @@ pub fn run(cmd: VmCmd) -> Result<()> {
             frames,
             trace,
             no_ap_params,
+            unknowns,
         } => {
             let root = find_game_root(&file)
                 .with_context(|| format!("finding game root above {}", file.display()))?;
@@ -300,6 +304,11 @@ pub fn run(cmd: VmCmd) -> Result<()> {
                 stats.parm_hits + stats.parm_misses,
                 stats.faults.len()
             );
+            if unknowns {
+                for (name, count) in stats.top_unknowns.iter().take(40) {
+                    println!("  UNK {count:7}  {name}");
+                }
+            }
             for f in stats.faults.iter().take(20) {
                 println!("  FAULT {f}");
             }
@@ -319,6 +328,7 @@ struct LevelRunStats {
     parm_misses: usize,
     faults: Vec<VmFault>,
     trace_log: Vec<String>,
+    top_unknowns: Vec<(String, usize)>,
 }
 
 fn find_game_root(file: &Path) -> Option<PathBuf> {
@@ -458,6 +468,14 @@ fn run_level(
     }
 
     let (real, stub, unknown) = host.inner.coverage();
+    let mut top_unknowns: Vec<(String, usize)> = host
+        .inner
+        .calls_by_name
+        .iter()
+        .filter(|(_, (kind, _))| *kind == mtr_vm::ImplKind::Unknown)
+        .map(|(n, (_, c))| (n.clone(), *c))
+        .collect();
+    top_unknowns.sort_by_key(|item| std::cmp::Reverse(item.1));
     Ok(LevelRunStats {
         name: stem,
         instances: world.instances.len(),
@@ -469,5 +487,6 @@ fn run_level(
         parm_misses: host.inner.parm_misses,
         faults,
         trace_log: host.log,
+        top_unknowns,
     })
 }

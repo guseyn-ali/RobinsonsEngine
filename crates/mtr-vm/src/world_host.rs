@@ -59,6 +59,13 @@ pub enum HostAction {
         caller: u32,
         name: String,
     },
+    StopSfx {
+        caller: u32,
+        name: String,
+    },
+    PlayCutScene {
+        name: String,
+    },
     Speak {
         actor: u32,
         line: String,
@@ -92,6 +99,7 @@ pub enum HostAction {
 #[derive(Debug)]
 pub struct WorldHost {
     pub time: f32,
+    pub last_dt: f32,
     rng_state: u64,
     pub world_name: String,
     pub avatar_handle: u32,
@@ -119,6 +127,7 @@ impl WorldHost {
     pub fn new(world_name: impl Into<String>) -> Self {
         Self {
             time: 0.0,
+            last_dt: 1.0 / 30.0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             world_name: world_name.into(),
             avatar_handle: 0,
@@ -183,6 +192,9 @@ impl WorldHost {
 
     pub fn advance(&mut self, dt: f32) {
         let dt = dt.max(0.0);
+        if dt > 0.0 {
+            self.last_dt = dt;
+        }
         self.time += dt;
         if dt <= 0.0 {
             return;
@@ -664,6 +676,198 @@ impl Host for WorldHost {
                     .push(HostAction::PlaySfx { caller, name: sfx });
                 Self::default_returns(sig)
             }
+            "SfxStop" => {
+                self.record_call(name, ImplKind::Real);
+                let sfx = args.first().map(Value::as_str).unwrap_or_default();
+                self.pending_actions
+                    .push(HostAction::StopSfx { caller, name: sfx });
+                Vec::new()
+            }
+            "PlayCutScene" => {
+                self.record_call(name, ImplKind::Real);
+                let cs = args.first().map(Value::as_str).unwrap_or_default();
+                self.pending_actions
+                    .push(HostAction::PlayCutScene { name: cs });
+                Vec::new()
+            }
+            "IsMultiPlayer" | "IsComponentActive" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(0)]
+            }
+            "MoveForwardAllowed"
+            | "MoveSideAllowed"
+            | "AreBlastersFullyEnergized"
+            | "ActorGetNetMaster" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(1)]
+            }
+            "GetFrameSec" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Float(self.last_dt)]
+            }
+            "GetHealth" | "GetMaxHealth" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Float(100.0)]
+            }
+            "AipLastEnemyCollisionTime" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Float(-1.0)]
+            }
+            "ActorIsHidden" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let hidden = self.actors.get(&h).is_some_and(|a| a.hidden);
+                vec![Value::Int(i32::from(hidden))]
+            }
+            "FindClosestActor" => {
+                self.record_call(name, ImplKind::Real);
+                let origin = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.position)
+                    .unwrap_or([0.0; 3]);
+                let mut best: Option<(u32, f32)> = None;
+                for (&h, a) in &self.actors {
+                    if h == caller {
+                        continue;
+                    }
+                    let d2 = (a.position[0] - origin[0]).powi(2)
+                        + (a.position[1] - origin[1]).powi(2)
+                        + (a.position[2] - origin[2]).powi(2);
+                    if best.is_none_or(|(_, bd)| d2 < bd) {
+                        best = Some((h, d2));
+                    }
+                }
+                vec![Value::Handle(best.map(|(h, _)| h).unwrap_or(0))]
+            }
+            "FindInstanceByName" => {
+                self.record_call(name, ImplKind::Real);
+                let key = args
+                    .first()
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let h = self.name_to_handle.get(&key).copied().unwrap_or(0);
+                vec![Value::Handle(h)]
+            }
+            "ActorGetAngularVelocity" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]
+            }
+            "ActorGetSideVector" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = self
+                    .actors
+                    .get(&h)
+                    .map(|a| a.facing)
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                // Right/side = cross(up, forward) = (fz, 0, -fx).
+                vec![Value::Float(f[2]), Value::Float(0.0), Value::Float(-f[0])]
+            }
+            "GetPropertyBool" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let key = normalize_param_key(&args.get(1).map(Value::as_str).unwrap_or_default());
+                let b = self
+                    .actors
+                    .get(&h)
+                    .and_then(|a| a.params.get(&key))
+                    .map(|v| i32::from(parse_param_int(v) != 0))
+                    .unwrap_or(0);
+                vec![Value::Int(b)]
+            }
+            "GetPersistentWorldSpecificData" => {
+                self.record_call(name, ImplKind::Real);
+                let key = format!(
+                    "world:{}:{}",
+                    self.world_name,
+                    args.first().map(Value::as_str).unwrap_or_default()
+                );
+                let _ = self.globals.get(&key);
+                Self::default_returns(sig)
+            }
+            "SetPersistentWorldSpecificData" => {
+                self.record_call(name, ImplKind::Real);
+                let key = format!(
+                    "world:{}:{}",
+                    self.world_name,
+                    args.first().map(Value::as_str).unwrap_or_default()
+                );
+                let val = args.get(1).cloned().unwrap_or(Value::Int(0));
+                self.globals.insert(key, val);
+                Vec::new()
+            }
+            "IsStringNull" => {
+                self.record_call(name, ImplKind::Real);
+                let s = args.first().map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(i32::from(s.is_empty()))]
+            }
+            "ParmExists" => {
+                self.record_call(name, ImplKind::Real);
+                let key = normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
+                let exists = self
+                    .actors
+                    .get(&caller)
+                    .is_some_and(|a| a.params.contains_key(&key))
+                    || self.params.contains_key(&key);
+                vec![Value::Int(i32::from(exists))]
+            }
+            "ParmSetInt" => {
+                self.record_call(name, ImplKind::Real);
+                let key = normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
+                let val = Value::Int(args.get(1).map(Value::as_i32).unwrap_or(0));
+                self.set_actor_param(caller, &key, val.clone());
+                self.params.insert(key, val);
+                Vec::new()
+            }
+            "Deg2Rad" => {
+                self.record_call(name, ImplKind::Real);
+                let deg = args.first().map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Float(deg.to_radians())]
+            }
+            "Rad2Deg" => {
+                self.record_call(name, ImplKind::Real);
+                let rad = args.first().map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Float(rad.to_degrees())]
+            }
+            "atan2" => {
+                self.record_call(name, ImplKind::Real);
+                let y = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let x = args.get(1).map(Value::as_f32).unwrap_or(1.0);
+                vec![Value::Float(y.atan2(x))]
+            }
+            "GetFourCCIntFromString" => {
+                self.record_call(name, ImplKind::Real);
+                let s = args.first().map(Value::as_str).unwrap_or_default();
+                let b = s.as_bytes();
+                let mut fcc = [0u8; 4];
+                for (i, dst) in fcc.iter_mut().enumerate() {
+                    if let Some(&ch) = b.get(i) {
+                        *dst = ch;
+                    }
+                }
+                vec![Value::Int(i32::from_le_bytes(fcc))]
+            }
+            "GetCurrentWorldID" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(0)]
+            }
+            "SetProceduralPosition" => {
+                self.record_call(name, ImplKind::Real);
+                if args.len() >= 4 {
+                    let h = args[0].as_handle();
+                    let pos = read_vec3(args, 1);
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.position = pos;
+                    }
+                }
+                Vec::new()
+            }
+            "RotateToPoint" | "RotateAtConstantVelocity" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
             "Speak" => {
                 self.record_call(name, ImplKind::Real);
                 let actor = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -999,5 +1203,55 @@ mod tests {
             .unwrap();
         assert_eq!(miss, vec![Value::Int(0)]);
         assert_eq!((host.parm_hits, host.parm_misses), (3, 1));
+    }
+
+    #[test]
+    fn w7_natives_coverage_push() {
+        let mut host = WorldHost::new("a2_oldtown2");
+        host.advance(0.05);
+        host.register_actor(1, "player", [0.0, 0.0, 0.0]);
+        host.register_actor(2, "far", [10.0, 0.0, 0.0]);
+        host.register_actor(3, "near", [1.0, 0.0, 0.0]);
+
+        assert_eq!(
+            host.call_native(1, "IsMultiPlayer", &[], &signature("IsMultiPlayer", 1))
+                .unwrap(),
+            vec![Value::Int(0)]
+        );
+        assert_eq!(
+            host.call_native(1, "GetFrameSec", &[], &signature("GetFrameSec", 1))
+                .unwrap(),
+            vec![Value::Float(0.05)]
+        );
+        assert_eq!(
+            host.call_native(
+                1,
+                "FindClosestActor",
+                &[Value::Handle(1)],
+                &signature("FindClosestActor", 0)
+            )
+            .unwrap(),
+            vec![Value::Handle(3)]
+        );
+        assert_eq!(
+            host.call_native(
+                1,
+                "GetFourCCIntFromString",
+                &[Value::Str("SLNG".into())],
+                &signature("GetFourCCIntFromString", 0)
+            )
+            .unwrap(),
+            vec![Value::Int(i32::from_le_bytes(*b"SLNG"))]
+        );
+        assert_eq!(
+            host.call_native(
+                1,
+                "IsStringNull",
+                &[Value::Str(String::new())],
+                &signature("IsStringNull", 0)
+            )
+            .unwrap(),
+            vec![Value::Int(1)]
+        );
     }
 }

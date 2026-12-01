@@ -342,6 +342,90 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "void(actor, warp_node) (delta -2)",
         )),
+        "IsMultiPlayer"
+        | "MoveSideAllowed"
+        | "MoveForwardAllowed"
+        | "AreBlastersFullyEnergized" => Some((
+            Some(0),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "0-arg bool/int (delta +1)",
+        )),
+        "GetFrameSec" | "AipLastEnemyCollisionTime" => Some((
+            Some(0),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "0-arg float (delta +1)",
+        )),
+        "ActorGetSideVector" | "ActorGetAngularVelocity" => Some((
+            Some(1),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops actor (1), pushes vec3 (3) (delta +2)",
+        )),
+        "GetHealth" | "GetMaxHealth" | "Deg2Rad" => Some((
+            Some(1),
+            1,
+            RET_FLOAT,
+            Confidence::High,
+            "pops 1 arg, pushes float (delta 0)",
+        )),
+        "GetFourCCIntFromString" | "ParmExists" | "IsStringNull" | "ActorIsHidden" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops 1 arg, pushes int/bool (delta 0)",
+        )),
+        "FindClosestActor" | "FindInstanceByName" => Some((
+            Some(1),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "pops 1 arg, pushes handle (delta 0)",
+        )),
+        "atan2" => Some((
+            Some(2),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "pops y, x (2), pushes float (delta -1)",
+        )),
+        "IsComponentActive" | "GetPropertyBool" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops 2 args, pushes bool (delta -1)",
+        )),
+        "AipSetDeactive"
+        | "SetMessageDataTranslator"
+        | "RemoveMessageHandler"
+        | "ActorLoadMotion"
+        | "ActorSetPositiveInclude"
+        | "ActorSetCategoryBits"
+        | "SetGroundMaxForwardSpeed"
+        | "SetGroundMaxTurnSpeed"
+        | "ActorSetInstanceVisRegionStatic"
+        | "AipSetHearingRadius"
+        | "AipSetVisualRadius"
+        | "AipSetAlert" => Some((
+            Some((-stack_delta).max(0) as usize),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "engine/AI setter stub",
+        )),
+        "SetProceduralPosition" | "RotateToPoint" | "RotateAtConstantVelocity" => Some((
+            Some((-stack_delta).max(0) as usize),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "transform setter",
+        )),
         "PlayCutScene" => Some((
             Some(2),
             0,
