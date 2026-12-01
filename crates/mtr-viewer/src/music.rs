@@ -80,11 +80,25 @@ pub struct Music {
 
 impl Music {
     pub fn play(track: String, ogg: Vec<u8>) -> Result<Self> {
+        Self::play_with_fade(track, ogg, true, 0.0)
+    }
+
+    pub fn play_with_fade(
+        track: String,
+        ogg: Vec<u8>,
+        looped: bool,
+        fade_in_secs: f32,
+    ) -> Result<Self> {
         let source = Decoder::new(Cursor::new(ogg)).context("decoding Ogg Vorbis")?;
         let (sample_rate, channels) = (source.sample_rate(), source.channels());
         let (stream, handle) = OutputStream::try_default().context("opening the audio output")?;
         let sink = Sink::try_new(&handle).context("creating the audio sink")?;
-        sink.append(source.repeat_infinite());
+        let faded = source.fade_in(std::time::Duration::from_secs_f32(fade_in_secs.max(0.0)));
+        if looped {
+            sink.append(faded.repeat_infinite());
+        } else {
+            sink.append(faded);
+        }
         Ok(Music {
             _stream: stream,
             sink,
@@ -103,6 +117,58 @@ impl Music {
 
     pub fn is_muted(&self) -> bool {
         self.sink.volume() == 0.0
+    }
+}
+
+/// Resolves a `changeMusic` `strTrackName` (e.g. `"a1_robinson"`, `"subbattle1"`) to its `.OGG` name in `music.hog`.
+pub fn resolve_track_hog_name(root: &Path, track_name: &str) -> Option<String> {
+    if track_name.eq_ignore_ascii_case("none") || track_name.trim().is_empty() {
+        return None;
+    }
+    let db_path = root.join("data").join("WorldDatabase.txt");
+    if let Ok(text) = std::fs::read_to_string(&db_path) {
+        let db = WorldDatabase::parse(&text);
+        if db.has_level(track_name) {
+            if let Some(t) = db.music_track(track_name) {
+                return Some(t);
+            }
+        }
+    }
+    let upper = track_name.trim().to_ascii_uppercase();
+    Some(if upper.ends_with(".OGG") {
+        upper
+    } else {
+        format!("{upper}.OGG")
+    })
+}
+
+/// Switches the active music track (or stops it for `"none"`), logging `old -> new`.
+pub fn switch_track(
+    current: &mut Option<Music>,
+    root: &Path,
+    active_name: &mut Option<String>,
+    track_name: &str,
+    looped: bool,
+    fade_out: f32,
+    fade_in: f32,
+) {
+    let old = active_name.as_deref().unwrap_or("(none)").to_owned();
+    let new_file = resolve_track_hog_name(root, track_name);
+    let new_label = new_file.as_deref().unwrap_or("(none)");
+    println!(
+        "music: {old} -> {new_label} (looped={looped}, fade_out={fade_out:.1}s, fade_in={fade_in:.1}s)"
+    );
+    *active_name = new_file.clone();
+    if let Some(cur) = current.take() {
+        cur.sink.stop();
+        if let Some(file) = new_file {
+            match read_track(root, &file)
+                .and_then(|ogg| Music::play_with_fade(file.clone(), ogg, looped, fade_in))
+            {
+                Ok(m) => *current = Some(m),
+                Err(e) => eprintln!("music switch {file}: {e:#}"),
+            }
+        }
     }
 }
 

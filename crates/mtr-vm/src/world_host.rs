@@ -159,6 +159,17 @@ pub enum HostAction {
         pickup_type: String,
         count: usize,
     },
+    ChangeMusic {
+        track: String,
+        looped: bool,
+        queued: bool,
+        fade_out: f32,
+        fade_in: f32,
+    },
+    TeleportAvatar {
+        pos: [f32; 3],
+        yaw: f32,
+    },
 }
 
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
@@ -193,6 +204,9 @@ pub struct WorldHost {
     /// Every message sent so far (lower-case) with the order it was last sent in.
     pub seen_messages: BTreeMap<String, u64>,
     message_serial: u64,
+    teleporter_actor: Option<u32>,
+    teleporter_selected: i32,
+    teleporter_items: Vec<(i32, bool)>,
 }
 
 impl Default for WorldHost {
@@ -227,6 +241,9 @@ impl WorldHost {
             command_counts: BTreeMap::new(),
             seen_messages: BTreeMap::new(),
             message_serial: 0,
+            teleporter_actor: None,
+            teleporter_selected: 0,
+            teleporter_items: Vec::new(),
         }
     }
 
@@ -562,6 +579,21 @@ impl WorldHost {
                         count,
                     });
                 }
+                true
+            }
+            "changemusic" => {
+                let track = cmd.str("strtrackname").unwrap_or("none").to_owned();
+                let looped = cmd.bool("ntracklooped").unwrap_or(true);
+                let queued = cmd.bool("ntrackqueued").unwrap_or(false);
+                let fade_out = cmd.f32("ffadeoutprev").unwrap_or(1.0);
+                let fade_in = cmd.f32("ffadeinthis").unwrap_or(1.0);
+                self.pending_actions.push(HostAction::ChangeMusic {
+                    track,
+                    looped,
+                    queued,
+                    fade_out,
+                    fade_in,
+                });
                 true
             }
             "none" => true,
@@ -1717,6 +1749,94 @@ impl Host for WorldHost {
                 }
                 Vec::new()
             }
+            "GetNamedPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let pt_name = args.first().map(Value::as_str).unwrap_or_default();
+                let pos = self
+                    .name_to_handle
+                    .get(&pt_name.to_ascii_lowercase())
+                    .and_then(|h| self.actors.get(h))
+                    .map(|a| a.position)
+                    .unwrap_or([0.0; 3]);
+                vec![
+                    Value::Float(pos[0]),
+                    Value::Float(pos[1]),
+                    Value::Float(pos[2]),
+                ]
+            }
+            "Teleporter_SkipIfCloseEnough" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
+            "Teleporter_TeleportActor" => {
+                self.record_call(name, ImplKind::Real);
+                let target = args
+                    .first()
+                    .map(Value::as_handle)
+                    .unwrap_or(self.avatar_handle);
+                let pos = read_vec3(args, 1);
+                let heading = args.get(4).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&target) {
+                    a.position = pos;
+                    a.rot[1] = heading;
+                    a.facing = [heading.sin(), 0.0, heading.cos()];
+                }
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: target,
+                    position: pos,
+                });
+                if target == self.avatar_handle {
+                    self.pending_actions
+                        .push(HostAction::TeleportAvatar { pos, yaw: heading });
+                }
+                Vec::new()
+            }
+            "TeleporterMenu_Clear" => {
+                self.record_call(name, ImplKind::Real);
+                self.teleporter_items.clear();
+                Vec::new()
+            }
+            "TeleporterMenu_AddItem" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.get(2).map(Value::as_i32).unwrap_or(1);
+                let enabled = args.get(4).is_none_or(Value::as_bool);
+                self.teleporter_items.push((id, enabled));
+                Vec::new()
+            }
+            "TeleporterMenu_SelectItem" => {
+                self.record_call(name, ImplKind::Real);
+                self.teleporter_selected = args.get(1).map(Value::as_i32).unwrap_or(0);
+                Vec::new()
+            }
+            "TeleporterMenu_SetTeleporter" => {
+                self.record_call(name, ImplKind::Real);
+                self.teleporter_actor = args.get(1).map(Value::as_handle);
+                Vec::new()
+            }
+            "FrontEnd_StartScreen" => {
+                self.record_call(name, ImplKind::Stub);
+                let screen = args.first().map(Value::as_str).unwrap_or_default();
+                if (screen.to_ascii_lowercase().contains("transport")
+                    || screen.to_ascii_lowercase().contains("teleport"))
+                    && !self.teleporter_items.is_empty()
+                {
+                    let pick_id = self
+                        .teleporter_items
+                        .iter()
+                        .find(|(_, en)| *en)
+                        .or_else(|| self.teleporter_items.first())
+                        .map(|(id, _)| *id)
+                        .unwrap_or(1);
+                    let target = self.teleporter_actor.unwrap_or(caller);
+                    self.pending_actions.push(HostAction::SendToActor {
+                        target,
+                        sender: caller,
+                        msg: "TeleporterMenuFinished".to_owned(),
+                        data: Value::Int(pick_id),
+                    });
+                }
+                Vec::new()
+            }
             "Speak" => {
                 self.record_call(name, ImplKind::Real);
                 let actor = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -2359,6 +2479,62 @@ mod tests {
                 count: 3,
                 ..
             }
+        )));
+    }
+
+    #[test]
+    fn changemusic_and_teleporter_natives() {
+        let mut host = WorldHost::new("a2_robinson");
+        host.register_actor(1, "player", [0.0, 0.0, 0.0]);
+        host.set_avatar(1);
+        host.register_actor(2, "teleporter_franny", [12.0, 3.0, -4.0]);
+
+        let p: Vec<(String, String)> = [
+            ("entrycmd/commandType", "changeMusic"),
+            ("entrycmd/strTrackName", "subbattle1"),
+            ("entrycmd/nTrackLooped", "True"),
+            ("entrycmd/fFadeOutPrev", "2.5"),
+            ("entrycmd/fFadeInThis", "1.5"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(2, &p);
+        assert!(host.run_command_block(2, "entrycmd", 1));
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::ChangeMusic { track, looped: true, .. } if track == "subbattle1"
+        )));
+
+        let pt = host
+            .call_native(
+                2,
+                "GetNamedPoint",
+                &[Value::Str("teleporter_franny".into())],
+                &signature("GetNamedPoint", 2),
+            )
+            .unwrap();
+        assert_eq!(
+            pt,
+            vec![Value::Float(12.0), Value::Float(3.0), Value::Float(-4.0)]
+        );
+        host.call_native(
+            2,
+            "Teleporter_TeleportActor",
+            &[
+                Value::Handle(1),
+                Value::Float(12.0),
+                Value::Float(3.0),
+                Value::Float(-4.0),
+                Value::Float(1.0),
+            ],
+            &signature("Teleporter_TeleportActor", -5),
+        )
+        .unwrap();
+        assert_eq!(host.actors[&1].position, [12.0, 3.0, -4.0]);
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::TeleportAvatar { pos, .. } if *pos == [12.0, 3.0, -4.0]
         )));
     }
 }

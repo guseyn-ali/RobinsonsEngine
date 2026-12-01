@@ -420,6 +420,13 @@ fn main() -> Result<()> {
     }
 
     let music = start_music(&cli);
+    let music_name = music.as_ref().map(|m| m.track.clone()).or_else(|| {
+        music::game_root(&cli.file).and_then(|r| {
+            music::choose_track(&r, &cli.file, cli.music.as_deref())
+                .ok()
+                .flatten()
+        })
+    });
     let event_loop = EventLoop::new()?;
     let fly = play.is_none();
     let mut app = App {
@@ -428,6 +435,7 @@ fn main() -> Result<()> {
         clip,
         state: None,
         music,
+        music_name,
         play,
         fly,
         cast,
@@ -689,6 +697,25 @@ fn screenshot(
         cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
     }
     if let Some(s) = scripts.as_mut() {
+        let mut active_music = music::game_root(&cli.file).and_then(|r| {
+            music::choose_track(&r, &cli.file, cli.music.as_deref())
+                .ok()
+                .flatten()
+        });
+        if let Some((track, looped, fade_out, fade_in)) = s.pending_music.take() {
+            if let Some(root) = music::game_root(&cli.file) {
+                let mut none_sink = None;
+                music::switch_track(
+                    &mut none_sink,
+                    &root,
+                    &mut active_music,
+                    &track,
+                    looped,
+                    fade_out,
+                    fade_in,
+                );
+            }
+        }
         if let Some(root) = music::game_root(&cli.file) {
             if s.take_spawned_pickups(&root, &mut pickups) {
                 upload_movers(&mut r, cast, &pickups);
@@ -742,6 +769,7 @@ struct App {
     clip: Option<usize>,
     state: Option<WindowState>,
     music: Option<music::Music>,
+    music_name: Option<String>,
     /// Play mode (levels): Wilbur and the collision world.
     play: Option<play::Play>,
     /// Free camera instead of following Wilbur.
@@ -980,6 +1008,19 @@ impl ApplicationHandler for App {
                         Some(s.camera.pos.to_array())
                     };
                     sc.step(dt, ppos, &mut self.cast);
+                    if let Some((track, looped, fade_out, fade_in)) = sc.pending_music.take() {
+                        if let Some(root) = music::game_root(&self.cli.file) {
+                            music::switch_track(
+                                &mut self.music,
+                                &root,
+                                &mut self.music_name,
+                                &track,
+                                looped,
+                                fade_out,
+                                fade_in,
+                            );
+                        }
+                    }
                     if let Some(root) = music::game_root(&self.cli.file) {
                         if sc.take_spawned_pickups(&root, &mut self.pickups) {
                             upload_movers(&mut s.renderer, &self.cast, &self.pickups);
@@ -1020,6 +1061,7 @@ impl ApplicationHandler for App {
                                 self.pickups = npk;
                                 self.scripts = nsc;
                                 self.music = start_music(&self.cli);
+                                self.music_name = self.music.as_ref().map(|m| m.track.clone());
                                 self.collected.clear();
                             }
                         }

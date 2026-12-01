@@ -55,7 +55,9 @@ pub struct ScriptRuntime {
     pub checkpoint_pos: Option<[f32; 3]>,
     pub spawn_pos: [f32; 3],
     pub pending_respawn: Option<[f32; 3]>,
+    pub pending_respawn_yaw: Option<f32>,
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
+    pub pending_music: Option<(String, bool, f32, f32)>,
     last_warp_point: Option<String>,
     /// Debug key `L`: count Wilbur as standing inside this trigger for the given seconds, so
     /// trigger scripts that poll `TriggerBox_ActorCount` see him there.
@@ -322,7 +324,9 @@ impl ScriptRuntime {
             checkpoint_pos: None,
             spawn_pos,
             pending_respawn: None,
+            pending_respawn_yaw: None,
             pending_pickups: Vec::new(),
+            pending_music: None,
             last_warp_point: None,
             forced_inside: None,
             logged_once: HashSet::new(),
@@ -589,6 +593,23 @@ impl ScriptRuntime {
                     self.pending_pickups
                         .push((who, model, pickup_type, position, count));
                 }
+                HostAction::ChangeMusic {
+                    track,
+                    looped,
+                    fade_out,
+                    fade_in,
+                    ..
+                } => {
+                    self.pending_music = Some((track, looped, fade_out, fade_in));
+                }
+                HostAction::TeleportAvatar { pos, yaw } => {
+                    println!(
+                        "scripts: Teleporter_TeleportActor -> [{:.2}, {:.2}, {:.2}]",
+                        pos[0], pos[1], pos[2]
+                    );
+                    self.pending_respawn = Some(pos);
+                    self.pending_respawn_yaw = Some(yaw);
+                }
                 _ => {}
             }
         }
@@ -716,6 +737,9 @@ impl ScriptRuntime {
         if let Some(p) = play {
             if let Some(respawn) = self.pending_respawn.take() {
                 p.player.pos = glam::Vec3::from(respawn);
+                if let Some(yaw) = self.pending_respawn_yaw.take() {
+                    p.player.facing = yaw;
+                }
                 p.player.vel_y = 0.0;
                 p.player.settle(&p.world);
             } else if delta != [0.0; 3] && p.player.on_ground {
