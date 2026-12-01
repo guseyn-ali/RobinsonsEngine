@@ -82,7 +82,57 @@ pub struct SystemRecord {
     pub name: String,
     pub flags: u32,
     pub effect_index: u16,
+    /// LOD fade distance (m) at `+0x14` (`10000.0` = always visible).
+    pub fade_dist: f32,
+    /// LOD cull distance (m) at `+0x18` (`10000.0` = never culled).
+    pub cull_dist: f32,
+    /// Emit interval in seconds (`+0x1C` u16 / 655.35).
+    pub emit_interval: f32,
+    /// Emit interval variance percentage (`+0x1E` u16).
+    pub emit_interval_var_pct: u16,
     pub raw: [u8; 48],
+}
+
+/// Four-keyframe normalized curve over particle lifetime (36 bytes in `0x0065`).
+#[derive(Debug, Clone, Copy)]
+pub struct Curve4 {
+    pub v0: f32,
+    pub t1: f32,
+    pub v1: f32,
+    pub t2: f32,
+    pub v2: f32,
+    pub v3: f32,
+}
+
+impl Curve4 {
+    pub fn from_bytes(b: &[u8]) -> Self {
+        let f = |off: usize| f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        Self {
+            v0: f(4),
+            t1: f(8),
+            v1: f(12),
+            t2: f(16),
+            v2: f(20),
+            v3: f(24),
+        }
+    }
+
+    /// Evaluate piecewise-linearly at normalized age `t` in `[0.0, 1.0]`.
+    pub fn eval(&self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        if t <= self.t1 && self.t1 > 0.0 {
+            let u = t / self.t1;
+            self.v0 + (self.v1 - self.v0) * u
+        } else if t <= self.t2 && self.t2 > self.t1 {
+            let u = (t - self.t1) / (self.t2 - self.t1);
+            self.v1 + (self.v2 - self.v1) * u
+        } else if self.t2 < 1.0 {
+            let u = (t - self.t2) / (1.0 - self.t2);
+            self.v2 + (self.v3 - self.v2) * u
+        } else {
+            self.v3
+        }
+    }
 }
 
 /// One sub-entry (20 bytes) inside a `0x0066` effect record.
@@ -91,6 +141,8 @@ pub struct EffectSubEntry {
     pub emitter_index: u32,
     pub delay: f32,
     pub duration: f32,
+    pub spawn_count: u16,
+    pub sub_flags: u16,
     pub flags: u32,
     pub raw: [u8; 20],
 }
@@ -109,6 +161,110 @@ pub struct EmitterRecord {
     pub name: String,
     pub body: [u8; 508],
     pub extra: Vec<u32>,
+}
+
+impl EmitterRecord {
+    fn u16_at(&self, off: usize) -> u16 {
+        u16::from_le_bytes([self.body[off], self.body[off + 1]])
+    }
+
+    fn f32_at(&self, off: usize) -> f32 {
+        f32::from_le_bytes([
+            self.body[off],
+            self.body[off + 1],
+            self.body[off + 2],
+            self.body[off + 3],
+        ])
+    }
+
+    /// Inclusive texture index range into the file's `0x0082` texture chunk.
+    /// `(0xFFFD, 0xFFFD)` indicates screen-space distortion (no texture).
+    pub fn tex_range(&self) -> (u16, u16) {
+        (self.u16_at(0x0C), self.u16_at(0x0E))
+    }
+
+    /// True if bit 0 of `+0x0B` is set (additive blending).
+    pub fn is_additive(&self) -> bool {
+        (self.body[0x0B] & 0x01) != 0
+    }
+
+    /// Particle lifetime in seconds (`+0x92` frames / 30.0).
+    pub fn lifetime_secs(&self) -> f32 {
+        (self.body[0x92] as f32 / 30.0).max(1.0 / 30.0)
+    }
+
+    /// Lifetime variance percentage (`+0x93`).
+    pub fn lifetime_var_pct(&self) -> u8 {
+        self.body[0x93]
+    }
+
+    /// Base particle size in meters `(width, height)` (`+0x98`, `+0x9A` / 655.35).
+    pub fn size_meters(&self) -> (f32, f32) {
+        (
+            self.u16_at(0x98) as f32 / 655.35,
+            self.u16_at(0x9A) as f32 / 655.35,
+        )
+    }
+
+    /// Spawn radius / offset (`+0xAC`).
+    pub fn spawn_radius(&self) -> f32 {
+        self.f32_at(0xAC)
+    }
+
+    /// Initial speed in m/s (`+0xB8`).
+    pub fn initial_speed(&self) -> f32 {
+        self.f32_at(0xB8)
+    }
+
+    /// Cone / spread angles in radians (`+0xC4`, `+0xC8`).
+    pub fn spread_radians(&self) -> (f32, f32) {
+        (self.f32_at(0xC4), self.f32_at(0xC8))
+    }
+
+    /// Vertical acceleration / gravity in m/s² (`+0xD0`).
+    pub fn gravity(&self) -> f32 {
+        self.f32_at(0xD0)
+    }
+
+    /// Secondary vertical/drag term (`+0xD4`).
+    pub fn drag_or_vy(&self) -> f32 {
+        self.f32_at(0xD4)
+    }
+
+    /// Size X over life (`curve[0]` at `+0x0F8`).
+    pub fn size_x_curve(&self) -> Curve4 {
+        Curve4::from_bytes(&self.body[0x0F8..0x11C])
+    }
+
+    /// Size Y over life (`curve[1]` at `+0x11C`).
+    pub fn size_y_curve(&self) -> Curve4 {
+        Curve4::from_bytes(&self.body[0x11C..0x140])
+    }
+
+    /// Color blend over life (`curve[2]` at `+0x140`).
+    pub fn color_curve(&self) -> Curve4 {
+        Curve4::from_bytes(&self.body[0x140..0x164])
+    }
+
+    /// Alpha over life (`curve[5]` at `+0x1AC`).
+    pub fn alpha_curve(&self) -> Curve4 {
+        Curve4::from_bytes(&self.body[0x1AC..0x1D0])
+    }
+
+    /// Start and end RGB colors (each `0.0..=1.0`, decoded from `0.0..=255.0` at `+0x1D4..+0x1EC`).
+    pub fn colors_rgb(&self) -> ([f32; 3], [f32; 3]) {
+        let c1 = [
+            (self.f32_at(0x1D4) / 255.0).clamp(0.0, 1.0),
+            (self.f32_at(0x1D8) / 255.0).clamp(0.0, 1.0),
+            (self.f32_at(0x1DC) / 255.0).clamp(0.0, 1.0),
+        ];
+        let c2 = [
+            (self.f32_at(0x1E0) / 255.0).clamp(0.0, 1.0),
+            (self.f32_at(0x1E4) / 255.0).clamp(0.0, 1.0),
+            (self.f32_at(0x1E8) / 255.0).clamp(0.0, 1.0),
+        ];
+        (c1, c2)
+    }
 }
 
 /// A `0x006A` record (240 bytes).
@@ -458,6 +614,8 @@ pub fn parse_effects(
                 emitter_index: read_u32(slice, base, CHUNK_EFFECT)?,
                 delay: read_f32(slice, base + 4, CHUNK_EFFECT)?,
                 duration: read_f32(slice, base + 8, CHUNK_EFFECT)?,
+                spawn_count: read_u16(slice, base + 12, CHUNK_EFFECT)?,
+                sub_flags: read_u16(slice, base + 14, CHUNK_EFFECT)?,
                 flags: read_u32(slice, base + 12, CHUNK_EFFECT)?,
                 raw,
             });
@@ -531,6 +689,10 @@ pub fn parse_bundle(dbl: &Dbl<'_>) -> Result<ParticleBundle, ParticleError> {
                         name: names_64.get(i).cloned().unwrap_or_default(),
                         flags: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
                         effect_index: u16::from_le_bytes([raw[4], raw[5]]),
+                        fade_dist: f32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
+                        cull_dist: f32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]),
+                        emit_interval: u16::from_le_bytes([raw[28], raw[29]]) as f32 / 655.35,
+                        emit_interval_var_pct: u16::from_le_bytes([raw[30], raw[31]]),
                         raw,
                     })
                     .collect();
