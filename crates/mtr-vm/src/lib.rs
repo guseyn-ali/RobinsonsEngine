@@ -1,5 +1,6 @@
 //! Cooperative bytecode VM for Meet the Robinsons `.sx` (`SLNG`) scripts.
 
+pub mod commands;
 pub mod natives;
 pub mod value;
 pub mod world_host;
@@ -10,6 +11,7 @@ use mtr_formats::sx::{NativeImport, SxScript};
 use mtr_formats::sx_ops::{code_words, opcode_info};
 use thiserror::Error;
 
+pub use commands::{CmdTarget, Command, Interactable};
 pub use natives::{Host, StubHost};
 pub use value::Value;
 pub use world_host::{ActorState, HostAction, ImplKind, WorldHost};
@@ -71,6 +73,10 @@ pub struct ScriptInstance {
     pub state: ExecState,
     pub approximate_ops: usize,
     pub steps_executed: usize,
+    /// True while a message handler runs (see `dispatch_message`).
+    in_handler: bool,
+    /// State changes requested by returning a function name (see `state_target`).
+    pub state_changes: usize,
 }
 
 impl ScriptInstance {
@@ -110,7 +116,26 @@ impl ScriptInstance {
             state: ExecState::Finished,
             approximate_ops: 0,
             steps_executed: 0,
+            in_handler: false,
+            state_changes: 0,
         }
+    }
+
+    /// State machine rule: a function (message handler or state loop) that returns the name of
+    /// a function in the same script switches the script's main thread to that function; `""`
+    /// means "stay". Evidence: across the install, handlers that return a string return `""`
+    /// 300 times and a function name of the same script 344 times (1 other string), e.g. a
+    /// trigger handler returns "Busy" to start its polling loop.
+    fn state_target(&self, ret: Option<&Value>) -> Option<(usize, String)> {
+        let Some(Value::Str(name)) = ret else {
+            return None;
+        };
+        if name.is_empty() {
+            return None;
+        }
+        self.func_by_name
+            .get(name)
+            .map(|&entry| (entry, name.clone()))
     }
 
     pub fn stack(&self) -> &[Value] {
@@ -171,7 +196,21 @@ impl ScriptInstance {
 
         // Handlers start with `store_var sender; store_var data` (or `data; sender`).
         self.start_at(entry, &fname, &[data, sender]);
+        self.in_handler = true;
         let res = self.step(0.0, max_steps, host);
+        self.in_handler = false;
+
+        if res.is_ok() && self.state == ExecState::Finished {
+            if let Some((entry, name)) = self.state_target(self.stack.last()) {
+                let current = saved_frames.first().map(|f| f.function.as_str());
+                if current != Some(name.as_str()) {
+                    // Switch the main thread to the returned state instead of resuming it.
+                    self.state_changes += 1;
+                    self.start_at(entry, &name, &[]);
+                    return Ok(true);
+                }
+            }
+        }
 
         self.pc = saved_pc;
         self.state = saved_state;
@@ -391,9 +430,24 @@ impl ScriptInstance {
                     let v = self.peek(pc)?;
                     self.stack.push(v);
                 }
+                // swap: the operand holds two stack depths (high byte, low byte) whose values
+                // are exchanged; 0x0001 swaps the top two, 0x0102 the next two. Used by compound
+                // array assignments (`a[i] += x`, `a[i]++` as a value) to put the index on top.
                 0x000A => {
-                    self.approximate_ops += 1;
-                    let _ = self.pop(pc)?;
+                    let w = w1 as usize;
+                    let (d1, d2) = (w >> 8, w & 0xFF);
+                    let len = self.stack.len();
+                    let need = d1.max(d2) + 1;
+                    if len < need {
+                        return Err(self.fault(
+                            pc,
+                            FaultKind::StackUnderflow {
+                                needed: need,
+                                have: len,
+                            },
+                        ));
+                    }
+                    self.stack.swap(len - 1 - d1, len - 1 - d2);
                 }
                 0x000B => {
                     self.stack.push(Value::Handle(self.self_handle));
@@ -422,11 +476,14 @@ impl ScriptInstance {
                     self.stack
                         .push(Value::Int(lhs.wrapping_shl(rhs as u32 & 31)));
                 }
-                0x001B => {
+                // 0x1B ends every `&&` chain and 0x1C every `||` chain (all 590 `||` chains in the
+                // install land just after a 0x1C): both only normalise to 0/1. Negating there
+                // would give a different answer on the short-circuit path than on the fall-through.
+                0x001B | 0x001C => {
                     let x = self.pop(pc)?;
                     self.stack.push(Value::Int(i32::from(x.as_bool())));
                 }
-                0x001C | 0x001D => {
+                0x001D => {
                     let x = self.pop(pc)?;
                     self.stack.push(Value::Int(i32::from(!x.as_bool())));
                 }
@@ -528,7 +585,17 @@ impl ScriptInstance {
                     let frame = self.frames.pop();
                     match frame.and_then(|f| f.return_pc) {
                         Some(ret_pc) => self.pc = ret_pc,
-                        None => self.state = ExecState::Finished,
+                        None => match (!self.in_handler)
+                            .then(|| self.state_target(self.stack.last()))
+                            .flatten()
+                        {
+                            // A state loop returned the next state's name: continue there.
+                            Some((entry, name)) => {
+                                self.state_changes += 1;
+                                self.start_at(entry, &name, &[]);
+                            }
+                            None => self.state = ExecState::Finished,
+                        },
                     }
                 }
                 0x002A => {
@@ -646,8 +713,8 @@ fn eval_binary(op: u16, lhs: &Value, rhs: &Value) -> Value {
         let b = rhs.as_str();
         return match op {
             0x000C => Value::Int(i32::from(a < b)),
-            0x000D => Value::Int(i32::from(a > b)),
-            0x000E => Value::Int(i32::from(a <= b)),
+            0x000D => Value::Int(i32::from(a <= b)),
+            0x000E => Value::Int(i32::from(a > b)),
             0x000F => Value::Int(i32::from(a >= b)),
             0x0010 => Value::Int(i32::from(a == b)),
             0x0011 => Value::Int(i32::from(a != b)),
@@ -660,8 +727,8 @@ fn eval_binary(op: u16, lhs: &Value, rhs: &Value) -> Value {
         let b = rhs.as_f32();
         return match op {
             0x000C => Value::Int(i32::from(a < b)),
-            0x000D => Value::Int(i32::from(a > b)),
-            0x000E => Value::Int(i32::from(a <= b)),
+            0x000D => Value::Int(i32::from(a <= b)),
+            0x000E => Value::Int(i32::from(a > b)),
             0x000F => Value::Int(i32::from(a >= b)),
             0x0010 => Value::Int(i32::from((a - b).abs() < 1e-6)),
             0x0011 => Value::Int(i32::from((a - b).abs() >= 1e-6)),
@@ -676,8 +743,8 @@ fn eval_binary(op: u16, lhs: &Value, rhs: &Value) -> Value {
     let b = rhs.as_i32();
     match op {
         0x000C => Value::Int(i32::from(a < b)),
-        0x000D => Value::Int(i32::from(a > b)),
-        0x000E => Value::Int(i32::from(a <= b)),
+        0x000D => Value::Int(i32::from(a <= b)),
+        0x000E => Value::Int(i32::from(a > b)),
         0x000F => Value::Int(i32::from(a >= b)),
         0x0010 => Value::Int(i32::from(a == b)),
         0x0011 => Value::Int(i32::from(a != b)),
@@ -741,6 +808,80 @@ mod tests {
             array_len: 1,
             scope: 1,
         }
+    }
+
+    #[test]
+    fn comparison_and_chain_end_opcodes() {
+        // 0x0D is `<=`, 0x0E is `>`; 0x1B / 0x1C only normalise to 0/1 (no negation).
+        let words = [
+            0x0002, 0, 2, 0x0002, 0, 2, 0x000D, 0x0006, 0, // v0 = 2 <= 2
+            0x0002, 0, 3, 0x0002, 0, 2, 0x000E, 0x0006, 1, // v1 = 3 > 2
+            0x0002, 0, 3, 0x0002, 0, 2, 0x000D, 0x0006, 2, // v2 = 3 <= 2
+            0x0002, 0, 5, 0x001C, 0x0006, 3, // v3 = or_bool(5)
+            0x0002, 0, 0, 0x001C, 0x0006, 4, // v4 = or_bool(0)
+            0x0002, 0, 0, 0x001D, 0x0006, 5, // v5 = !0
+            0x002E,
+        ];
+        let vars = (0..6).map(|i| var(&format!("v{i}"))).collect();
+        let sx = make_script(&words, vars);
+        let mut vm = ScriptInstance::new("cmp.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+        let got: Vec<i32> = (0..6).map(|i| vm.var(i).unwrap().as_i32()).collect();
+        assert_eq!(got, vec![1, 1, 0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn swap_opcode_exchanges_stack_depths() {
+        // Stack [1, 2, 3]; swap 0x0102 -> [2, 1, 3]; swap 0x0001 -> [2, 3, 1]; store top three.
+        let words = [
+            0x0002, 0, 1, 0x0002, 0, 2, 0x0002, 0, 3, // push 1, 2, 3
+            0x000A, 0x0102, 0x000A, 0x0001, // swap(1,2); swap(0,1)
+            0x0006, 0, 0x0006, 1, 0x0006, 2, 0x002E, // v0 = top, v1, v2
+        ];
+        let sx = make_script(&words, vec![var("v0"), var("v1"), var("v2")]);
+        let mut vm = ScriptInstance::new("swap.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+        let got: Vec<i32> = (0..3).map(|i| vm.var(i).unwrap().as_i32()).collect();
+        assert_eq!(got, vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn returning_a_function_name_switches_state() {
+        // Main (w0): idle loop. Handle_Go (w8): return "Busy". Busy (w11): v0 = 7; wait; loop.
+        let words = [
+            0x0002, 0, 100, 0x002F, 0x0032, 0x0026, 0, 0, // w0..w7: wait(100); yield; jmp w0
+            0x0004, 0, 0x0029, // w8: push_str "Busy"; return
+            0x0002, 0, 7, 0x0006, 0, // w11: v0 = 7
+            0x0002, 0, 100, 0x002F, 0x0032, 0x0026, 11, // wait(100); yield; jmp w11
+        ];
+        let mut sx = make_script(&words, vec![var("v0")]);
+        sx.strings = vec!["Busy".to_owned()];
+        sx.functions = ["Main", "Handle_Go", "Busy"]
+            .iter()
+            .zip([0u32, 8, 11])
+            .map(|(n, w)| SxFunction {
+                name: (*n).to_owned(),
+                hash: 0,
+                code_start_word: w,
+                code_end_word: w + 1,
+            })
+            .collect();
+        let mut vm = ScriptInstance::new("state.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Suspended);
+        assert_eq!(vm.var(0), Some(&Value::Int(0)));
+        assert!(vm
+            .dispatch_message("Go", Value::Int(0), Value::Int(0), 1000, &mut host)
+            .unwrap());
+        assert_eq!(vm.state_changes, 1);
+        // The main thread now runs Busy instead of resuming Main.
+        vm.step(0.0, 1000, &mut host).unwrap();
+        assert_eq!(vm.var(0), Some(&Value::Int(7)));
     }
 
     #[test]

@@ -628,15 +628,16 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | `0x04` | 2 | `-0/+1` | `str` | 19,903 | `push_str` (proven: `< string_count`) |
 | `0x05` | 1 | `-1/+0` | — | 1,786 | `pop` (proven: discards assignment/call result) |
 | `0x06` | 2 | `-1/+0` | `var` | 30,145 | `store_var` (proven: pops value into `0x4C` var/param) |
-| `0x07`, `0x0A` | 2 | `-1/+0` | `u16` | 54 | `0x07` (12×) / `0x0A` (42×, packed bytes); exact semantics open |
+| `0x07` | 2 | `-1/+0` | `u16` | 12 | `op_0x07`; exact semantics open |
+| `0x0A` | 2 | `0/0` | `u16` | 42 | `swap` (E17, proven): exchanges the values at the two stack depths packed in the operand (high byte, low byte). `0x0001` (21×) swaps the top two, `0x0102` (19×) the next two. Used by `a[i] += x` and `a[i]++`-as-a-value so `store_array` finds the index on top; with it, stack analysis goes from 5,903 to 5,920 consistent functions |
 | `0x08` | 2 | `-2/+1` | `var` | 458 | `store_array` (proven: always followed by `0x05` `pop`) |
 | `0x09` | 1 | `-1/+2` | — | 516 | `dup` (stack effect proven by **g**; name: high confidence, seen in `i++`) |
 | `0x0B` | 1 | `-0/+1` | — | 5,175 | `push_self` (high: first arg to `AttachComponent`, etc.) |
-| `0x0C..0x11` | 1 | `-2/+1` | — | 9,285 | `<`, `>`, `<=`, `>=`, `==`, `!=` (high: consumed by branches) |
+| `0x0C..0x11` | 1 | `-2/+1` | — | 9,285 | `<`, `<=`, `>`, `>=`, `==`, `!=` (E17 fix: `0x0D` is `<=` and `0x0E` is `>`, they were swapped). Proven by a counting loop `for (i = 47; i 0x0D 52; i++)` that only runs if `0x0D` is `<=`, and by `GetHealth() 0x0D 0` guarding "don't play / abort when dead" code. Frequencies fit too: strict `<` / `>` are common (1,674 / 1,500), non-strict `<=` / `>=` rare (282 / 551) |
 | `0x12..0x16` | 1 | `-2/+1` | — | 2,547 | `+`, `-`, `*`, `/`, `%` (`0x16` int-only; `0x12` in `i++`) |
 | `0x17`, `0x18` | 1 | `-1/+1` | — | 1,019 | `neg` (`-x`, 141×), `i2f` (878×, int→float before `f32` ops) |
 | `0x19`, `0x1E..0x20` | 1 | `-2/+1` | — | 335 | `shl` (2×), `bit_and` (`& ~0x80`), `bit_or` (`\| 0x80`), `bit_xor` (`^ 1`) |
-| `0x1B`, `0x1C`, `0x1D` | 1 | `-1/+1` | — | 4,864 | `to_bool` (paired with `0x25` `&&`), `not` (paired with `0x24` `\|\|`), `lnot` (`!`) |
+| `0x1B`, `0x1C`, `0x1D` | 1 | `-1/+1` | — | 4,864 | `to_bool` (ends each `&&` chain: 2,290 = 2,290 `jz_and`), `or_bool` (ends each `\|\|` chain: 704 = 704 `jnz_or`), `lnot` (`!`). E17 fix: `0x1C` only converts to 0/1; it is **not** a negation (proven: every `\|\|` chain lands just after it, so a negation would give different answers on the short-circuit and fall-through paths) |
 | `0x22..0x25` | 2 | `-1/+0` | `word` | 14,614 | `jcc_22` (24×), `jz` (11,596×), `jnz_or` (704×), `jz_and` (2,290×) |
 | `0x26` | 2 | `0/0` | `word` | 13,367 | `jmp` (proven: unconditional jump within script) |
 | `0x27` | 2 | callee | `word` | 7,911 | `call` (proven: targets `0x5C` function entries) |
@@ -661,5 +662,5 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 * Native argument vs. return counts: only the net `stack_delta` is stored and proven. The split into
   arity and return values in `mtr sx natives` / `--pretty` is a heuristic (e.g. net `+2` is shown as
   3 return values); confirm each native's signature before implementing it in the VM (E13).
-* Exact semantics of the 31/5,934 functions where linear stack-depth analysis hit a mismatch, and rare opcodes `0x07`, `0x0A`, `0x2A`, `0x2B..0x2D`.
+* Exact semantics of the 14/5,934 functions where linear stack-depth analysis hit a mismatch, and rare opcodes `0x07`, `0x2A`, `0x2B..0x2D`.
 * Meaning of `0x50` (`table_50`) and `0x58`/`0x60` tables.

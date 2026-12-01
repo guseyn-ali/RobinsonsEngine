@@ -8,7 +8,7 @@ game install (read-only)
    ▼
 mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
    │
-   ├──► mtr-vm        cooperative `.sx` script VM + `WorldHost` (pure, no I/O, no GPU)
+   ├──► mtr-vm        cooperative `.sx` script VM + `WorldHost` + `.AP` command blocks (pure, no I/O, no GPU)
    │
    ├──► mtr-tool      `mtr` CLI: list / scan / export / vm / software render
    │

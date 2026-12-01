@@ -79,11 +79,11 @@ pub fn opcode_info(op: u16) -> Option<OpcodeInfo> {
         0x0007 => ("op_0x07", 2, Word, 1, 0),
         0x0008 => ("store_array", 2, Word, 2, 1),
         0x0009 => ("dup", 1, None, 1, 2),
-        0x000A => ("op_0x0a", 2, Word, 1, 0),
+        0x000A => ("swap", 2, Word, 0, 0),
         0x000B => ("push_self", 1, None, 0, 1),
         0x000C => ("lt", 1, None, 2, 1),
-        0x000D => ("gt", 1, None, 2, 1),
-        0x000E => ("le", 1, None, 2, 1),
+        0x000D => ("le", 1, None, 2, 1),
+        0x000E => ("gt", 1, None, 2, 1),
         0x000F => ("ge", 1, None, 2, 1),
         0x0010 => ("eq", 1, None, 2, 1),
         0x0011 => ("ne", 1, None, 2, 1),
@@ -96,7 +96,7 @@ pub fn opcode_info(op: u16) -> Option<OpcodeInfo> {
         0x0018 => ("i2f", 1, None, 1, 1),
         0x0019 => ("shl", 1, None, 2, 1),
         0x001B => ("to_bool", 1, None, 1, 1),
-        0x001C => ("not", 1, None, 1, 1),
+        0x001C => ("or_bool", 1, None, 1, 1),
         0x001D => ("lnot", 1, None, 1, 1),
         0x001E => ("bit_and", 1, None, 2, 1),
         0x001F => ("bit_or", 1, None, 2, 1),
@@ -608,15 +608,20 @@ pub fn pretty_function(
                 let Operand::Word(w) = ins.operand else {
                     continue;
                 };
-                let val = pop_arg(&mut stack, &mut clean);
-                lines.push(format!("  op_0x0a({w:#x}, {val});"));
+                let (d1, d2) = ((w >> 8) as usize, (w & 0xFF) as usize);
+                let len = stack.len();
+                if len > d1.max(d2) {
+                    stack.swap(len - 1 - d1, len - 1 - d2);
+                } else {
+                    clean = false;
+                }
             }
             0x000B => stack.push(("self".to_owned(), false)),
             0x000C..=0x0016 | 0x0019 | 0x001E..=0x0020 => {
                 let op_sym = match ins.opcode {
                     0x000C => "<",
-                    0x000D => ">",
-                    0x000E => "<=",
+                    0x000D => "<=",
+                    0x000E => ">",
                     0x000F => ">=",
                     0x0010 => "==",
                     0x0011 => "!=",
@@ -643,11 +648,11 @@ pub fn pretty_function(
                 let x = pop_arg(&mut stack, &mut clean);
                 stack.push((format!("float({x})"), false));
             }
-            0x001B => {
+            0x001B | 0x001C => {
                 let x = pop_arg(&mut stack, &mut clean);
                 stack.push((format!("bool({x})"), false));
             }
-            0x001C | 0x001D => {
+            0x001D => {
                 let x = pop_arg(&mut stack, &mut clean);
                 stack.push((format!("!{x}"), false));
             }

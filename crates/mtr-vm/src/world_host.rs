@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::commands::{self, CmdTarget, Command, Interactable};
 use crate::natives::{Confidence, Host, NativeSig, RetType};
 use crate::{ScriptWorld, Value};
 
@@ -144,6 +145,16 @@ pub struct WorldHost {
     pub parm_hits: usize,
     pub parm_misses: usize,
     pub calls_by_name: BTreeMap<String, (ImplKind, usize)>,
+    /// Interactable components from `.AP` (`AddComponent_Interactable=True`), by actor.
+    pub interactables: BTreeMap<u32, Interactable>,
+    /// `.AP` commands waiting for their `commandDelay`: (seconds left, owner, triggering actor).
+    pub delayed_commands: Vec<(f32, u32, u32, Command)>,
+    /// How often each `.AP` command type ran (`sendMsg`, `kill`, ...) and how often a type had
+    /// no implementation yet (`unhandled:<type>`).
+    pub command_counts: BTreeMap<String, usize>,
+    /// Every message sent so far (lower-case) with the order it was last sent in.
+    pub seen_messages: BTreeMap<String, u64>,
+    message_serial: u64,
 }
 
 impl Default for WorldHost {
@@ -172,6 +183,11 @@ impl WorldHost {
             parm_hits: 0,
             parm_misses: 0,
             calls_by_name: BTreeMap::new(),
+            interactables: BTreeMap::new(),
+            delayed_commands: Vec::new(),
+            command_counts: BTreeMap::new(),
+            seen_messages: BTreeMap::new(),
+            message_serial: 0,
         }
     }
 
@@ -196,6 +212,210 @@ impl WorldHost {
         for (k, v) in entries {
             a.params
                 .insert(normalize_param_key(k), Value::Str(v.clone()));
+        }
+        if let Some(i) = Interactable::from_params(&a.params) {
+            self.interactables.insert(handle, i);
+        }
+    }
+
+    /// Runs the `.AP` command block `prefix` of `owner` (as `ProcessCommand` does).
+    /// Returns false if the owner has no such block.
+    pub fn run_command_block(&mut self, owner: u32, prefix: &str, triggering: u32) -> bool {
+        let Some(cmd) = self
+            .actors
+            .get(&owner)
+            .and_then(|a| commands::parse_command(&a.params, prefix))
+        else {
+            return false;
+        };
+        self.exec_command(owner, triggering, cmd);
+        true
+    }
+
+    /// Runs every `initialcmd` block whose object sets `initialCommandEnabled=True`.
+    /// No script runs these, so the engine must do it when the level starts (inferred).
+    pub fn run_initial_commands(&mut self) -> usize {
+        let owners: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| {
+                a.params
+                    .get("initialcommandenabled")
+                    .is_some_and(|v| parse_param_int(v) != 0)
+            })
+            .map(|(&h, _)| h)
+            .collect();
+        let mut n = 0;
+        for h in owners {
+            if self.run_command_block(h, "initialcmd", 0) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Best guess whether a trigger script would act on `ActorEntered` right now, from its
+    /// `.AP` on/off parameters and the messages sent so far. `querytrigger.sx` starts from
+    /// `active` and routes `onMessage`/`offMessage` to its activate/deactivate handlers;
+    /// `walkintrigger.sx` uses `ai/activeMessage`/`ai/offMessage` the same way (inferred from
+    /// the names). `None` when the object has none of these keys.
+    pub fn trigger_active_guess(&self, handle: u32) -> Option<(bool, String)> {
+        let a = self.actors.get(&handle)?;
+        let get = |k: &str| a.params.get(k).map(|v| v.as_str().trim().to_owned());
+        let on = get("onmessage")
+            .or_else(|| get("ai/activemessage"))
+            .filter(|m| !m.is_empty());
+        let off = get("offmessage")
+            .or_else(|| get("ai/offmessage"))
+            .filter(|m| !m.is_empty());
+        let start = a.params.get("active").map(|v| parse_param_int(v) != 0);
+        if on.is_none() && off.is_none() && start.is_none() {
+            return None;
+        }
+        let last = |m: &Option<String>| {
+            m.as_ref()
+                .and_then(|m| self.seen_messages.get(&m.to_ascii_lowercase()).copied())
+        };
+        let (on_at, off_at) = (last(&on), last(&off));
+        let active = match (on_at, off_at) {
+            (Some(a), Some(b)) => a > b,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => start.unwrap_or(true),
+        };
+        let why = if active {
+            String::new()
+        } else {
+            match on {
+                Some(m) => format!("inactive until message {m:?}"),
+                None => "inactive".to_owned(),
+            }
+        };
+        Some((active, why))
+    }
+
+    /// The player uses an interactable: runs its `interactcmd` if it is enabled.
+    pub fn interact(&mut self, handle: u32) -> bool {
+        let Some(i) = self.interactables.get_mut(&handle) else {
+            return false;
+        };
+        if !i.usable() {
+            return false;
+        }
+        i.used = true;
+        let avatar = self.avatar_handle;
+        self.run_command_block(handle, "interactcmd", avatar);
+        true
+    }
+
+    fn resolve_targets(&self, owner: u32, triggering: u32, target: &CmdTarget) -> Vec<u32> {
+        match target {
+            CmdTarget::SelfActor => vec![owner],
+            CmdTarget::TriggeringActor => vec![triggering],
+            CmdTarget::OtherActor(name) => self
+                .name_to_handle
+                .get(&name.to_ascii_lowercase())
+                .copied()
+                .into_iter()
+                .collect(),
+            CmdTarget::All | CmdTarget::Unknown(_) => Vec::new(),
+        }
+    }
+
+    fn count_command(&mut self, key: String) {
+        *self.command_counts.entry(key).or_insert(0) += 1;
+    }
+
+    fn exec_command(&mut self, owner: u32, triggering: u32, mut cmd: Command) {
+        if cmd.delay > 0.0 {
+            let d = cmd.delay;
+            cmd.delay = 0.0;
+            self.delayed_commands.push((d, owner, triggering, cmd));
+            return;
+        }
+        let kind = cmd.kind.to_ascii_lowercase();
+        let targets = self.resolve_targets(owner, triggering, &cmd.target);
+        let handled = match kind.as_str() {
+            "none" => true,
+            "sendmsg" => {
+                let msg = cmd.message.clone().unwrap_or_default();
+                let data = cmd.data.clone().map(Value::Str).unwrap_or(Value::Int(0));
+                if !msg.is_empty() {
+                    if cmd.target == CmdTarget::All {
+                        self.pending_actions.push(HostAction::SendToAll {
+                            sender: owner,
+                            msg,
+                            data,
+                        });
+                    } else {
+                        for t in &targets {
+                            self.pending_actions.push(HostAction::SendToActor {
+                                target: *t,
+                                sender: owner,
+                                msg: msg.clone(),
+                                data: data.clone(),
+                            });
+                        }
+                    }
+                }
+                true
+            }
+            "visibilityon" | "visibilityoff" => {
+                let hidden = kind == "visibilityoff";
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.hidden = hidden;
+                    }
+                    self.pending_actions
+                        .push(HostAction::ActorHidden { actor: t, hidden });
+                }
+                true
+            }
+            "kill" => {
+                for t in targets {
+                    if t == self.avatar_handle {
+                        if let Some(a) = self.actors.get_mut(&t) {
+                            a.health = 0.0;
+                            self.pending_actions.push(HostAction::HealthChanged {
+                                actor: t,
+                                health: 0.0,
+                                max_health: a.max_health,
+                            });
+                        }
+                        self.pending_actions
+                            .push(HostAction::ActorDied { actor: t });
+                    } else if let Some(a) = self.actors.get_mut(&t) {
+                        // Killed objects disappear (guess: no death effects yet).
+                        a.hidden = true;
+                        self.pending_actions.push(HostAction::ActorHidden {
+                            actor: t,
+                            hidden: true,
+                        });
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            self.count_command(cmd.kind.clone());
+        } else {
+            self.count_command(format!("unhandled:{}", cmd.kind));
+        }
+        for sub in cmd.subs {
+            self.exec_command(owner, triggering, sub);
+        }
+    }
+
+    /// Lets `.AP` components react to a message (interactables' enable/disable messages).
+    fn component_message(&mut self, target: Option<u32>, msg: &str) {
+        self.message_serial += 1;
+        self.seen_messages
+            .insert(msg.to_ascii_lowercase(), self.message_serial);
+        for (h, i) in self.interactables.iter_mut() {
+            if target.is_none_or(|t| t == *h) {
+                i.on_message(msg);
+            }
         }
     }
 
@@ -227,6 +447,22 @@ impl WorldHost {
         self.time += dt;
         if dt <= 0.0 {
             return;
+        }
+        if !self.delayed_commands.is_empty() {
+            let mut due = Vec::new();
+            self.delayed_commands
+                .retain_mut(|(left, owner, trig, cmd)| {
+                    *left -= dt;
+                    if *left <= 0.0 {
+                        due.push((*owner, *trig, cmd.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            for (owner, trig, cmd) in due {
+                self.exec_command(owner, trig, cmd);
+            }
         }
         for (&handle, actor) in &mut self.actors {
             if let Some((start, end, mut elapsed, dur)) = actor.move_target {
@@ -288,7 +524,17 @@ impl WorldHost {
     /// visual/audio actions (PlaySfx, Speak, StartAction, StartMotion, ActorHidden).
     pub fn apply_to_world(&mut self, world: &mut ScriptWorld) -> Vec<HostAction> {
         let mut external = Vec::new();
-        for action in self.pending_actions.drain(..) {
+        let pending = std::mem::take(&mut self.pending_actions);
+        for action in &pending {
+            match action {
+                HostAction::SendToActor { target, msg, .. } => {
+                    self.component_message(Some(*target), msg)
+                }
+                HostAction::SendToAll { msg, .. } => self.component_message(None, msg),
+                _ => {}
+            }
+        }
+        for action in pending {
             match action {
                 HostAction::RouteMessage {
                     actor,
@@ -645,6 +891,29 @@ impl Host for WorldHost {
                     .push(HostAction::ActorHidden { actor: h, hidden });
                 Vec::new()
             }
+            "ProcessCommand" => {
+                // ProcessCommand(prefix, triggeringActor): run the caller's .AP command block.
+                self.record_call(name, ImplKind::Real);
+                let prefix = args.first().map(Value::as_str).unwrap_or_default();
+                let trig = args.get(1).map(Value::as_handle).unwrap_or(0);
+                self.run_command_block(caller, &prefix, trig);
+                Vec::new()
+            }
+            "ActorEnableInteraction" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let on = args.get(1).map(Value::as_bool).unwrap_or(true);
+                if let Some(i) = self.interactables.get_mut(&h) {
+                    i.enabled = on;
+                }
+                Vec::new()
+            }
+            "ActorIsInteractionEnabled" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let on = self.interactables.get(&h).is_some_and(Interactable::usable);
+                vec![Value::Int(on as i32)]
+            }
             "FindActorByInstanceName" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args
@@ -819,9 +1088,11 @@ impl Host for WorldHost {
             }
             "DamageRadius" => {
                 self.record_call(name, ImplKind::Real);
-                let center = read_vec3(args, 0);
-                let radius = args.get(3).map(Value::as_f32).unwrap_or(0.0);
-                let dmg = args.get(4).map(Value::as_f32).unwrap_or(0.0);
+                // DamageRadius(source, x, y, z, radius, damage, ""): the only caller
+                // (robotscrewball.sx) passes its explosion radius and damage in that order.
+                let center = read_vec3(args, 1);
+                let radius = args.get(4).map(Value::as_f32).unwrap_or(0.0);
+                let dmg = args.get(5).map(Value::as_f32).unwrap_or(0.0);
                 let av = self.avatar_handle;
                 if let Some(a) = self.actors.get_mut(&av) {
                     let dx = a.position[0] - center[0];
@@ -844,7 +1115,9 @@ impl Host for WorldHost {
             }
             "SetupCheckpoint" => {
                 self.record_call(name, ImplKind::Real);
-                let pos = read_vec3(args, 0);
+                // SetupCheckpoint(0, position xyz, facing xyz): checkpoint.sx pushes 0, then
+                // ActorGetPosition(self), then ActorGetFacingVector(self).
+                let pos = read_vec3(args, 1);
                 self.pending_actions.push(HostAction::SetCheckpoint { pos });
                 Vec::new()
             }
@@ -1250,6 +1523,109 @@ fn parse_param_float(v: &Value) -> f32 {
 mod tests {
     use super::*;
     use crate::natives::signature;
+
+    fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn ap_commands_interactables_and_kill() {
+        let mut host = WorldHost::new("test");
+        let mut world = ScriptWorld::default();
+        host.register_actor(1, "player", [0.0; 3]);
+        host.set_avatar(1);
+        host.register_actor(2, "Lever", [0.0; 3]);
+        host.register_actor(3, "Pit", [0.0; 3]);
+        host.register_actor(4, "Door", [0.0; 3]);
+        host.load_ap_section(
+            2,
+            &kv(&[
+                ("AddComponent_Interactable", "True"),
+                ("interactInitialState", "False"),
+                ("interactEnableMessage", "power_on"),
+                ("interactcmd/commandType", "sendMsg"),
+                ("interactcmd/commandTarget", "all"),
+                ("interactcmd/message", "go"),
+                ("interactcmd/sub1", "True"),
+                ("interactcmd/sub1/commandType", "visibilityOff"),
+                ("interactcmd/sub1/commandTarget", "otherActor"),
+                ("interactcmd/sub1/instanceName", "Door"),
+            ]),
+        );
+        host.load_ap_section(
+            3,
+            &kv(&[
+                ("entrycmd/commandType", "kill"),
+                ("entrycmd/commandTarget", "triggeringActor"),
+                ("entrycmd/sub1", "False"),
+            ]),
+        );
+
+        // Disabled until its enable message is seen.
+        assert!(!host.interact(2));
+        host.pending_actions.push(HostAction::SendToAll {
+            sender: 1,
+            msg: "power_on".into(),
+            data: Value::Int(0),
+        });
+        host.apply_to_world(&mut world);
+        assert!(host.interact(2));
+        assert!(host.pending_actions.contains(&HostAction::SendToAll {
+            sender: 2,
+            msg: "go".into(),
+            data: Value::Int(0),
+        }));
+        assert!(host.actors[&4].hidden);
+
+        // ProcessCommand("entrycmd", who) on the pit kills whoever entered it.
+        host.call_native(
+            3,
+            "ProcessCommand",
+            &[Value::Str("entrycmd".into()), Value::Handle(1)],
+            &signature("ProcessCommand", -2),
+        )
+        .unwrap();
+        assert!(host
+            .pending_actions
+            .contains(&HostAction::ActorDied { actor: 1 }));
+    }
+
+    #[test]
+    fn damage_radius_and_checkpoint_argument_order() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "player", [10.0, 0.0, 0.0]);
+        host.set_avatar(1);
+        // DamageRadius(source, x, y, z, radius, damage, "")
+        let args = [
+            Value::Handle(9),
+            Value::Float(9.0),
+            Value::Float(0.0),
+            Value::Float(0.0),
+            Value::Float(2.0),
+            Value::Float(30.0),
+            Value::Str(String::new()),
+        ];
+        host.call_native(9, "DamageRadius", &args, &signature("DamageRadius", -7))
+            .unwrap();
+        assert_eq!(host.actors[&1].health, 70.0);
+        // SetupCheckpoint(0, position xyz, facing xyz)
+        let args = [1.0, 2.0, 3.0, 0.0, 0.0, 1.0].map(Value::Float);
+        let mut full = vec![Value::Int(0)];
+        full.extend(args);
+        host.call_native(
+            9,
+            "SetupCheckpoint",
+            &full,
+            &signature("SetupCheckpoint", -7),
+        )
+        .unwrap();
+        assert!(host.pending_actions.contains(&HostAction::SetCheckpoint {
+            pos: [1.0, 2.0, 3.0]
+        }));
+    }
 
     #[test]
     fn world_host_math_globals_sprintf_and_actors() {

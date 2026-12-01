@@ -54,6 +54,9 @@ pub struct ScriptRuntime {
     pub spawn_pos: [f32; 3],
     pub pending_respawn: Option<[f32; 3]>,
     last_warp_point: Option<String>,
+    /// Debug key `L`: count Wilbur as standing inside this trigger for the given seconds, so
+    /// trigger scripts that poll `TriggerBox_ActorCount` see him there.
+    forced_inside: Option<(u32, f32)>,
     logged_once: HashSet<String>,
     triggers_uploaded: bool,
 }
@@ -131,10 +134,13 @@ impl ScriptRuntime {
         let ap_path = file.with_extension("AP");
         let mut ap_count = 0usize;
         let mut trigger_boxes = Vec::new();
+        // Objects with no script still carry engine components (interactables, command blocks).
+        let mut unscripted: Vec<(String, Vec<(String, String)>)> = Vec::new();
         if let Ok(ap_text) = std::fs::read_to_string(&ap_path) {
             if let Ok(ap) = ApFile::parse(&ap_text) {
                 for sec in &ap.sections {
                     let Some(script_name) = sec.script() else {
+                        unscripted.push((sec.name.clone(), sec.entries.clone()));
                         continue;
                     };
                     let Some(p) = find_script_case_insensitive(&scripts_dir, script_name) else {
@@ -215,10 +221,30 @@ impl ScriptRuntime {
             }
         }
 
+        for (name, entries) in &unscripted {
+            let key = name.to_ascii_lowercase();
+            let h = match host.name_to_handle.get(&key) {
+                Some(&h) => h,
+                None => {
+                    let pos = node_pos.get(&key).copied().unwrap_or([0.0; 3]);
+                    host.register_actor(next_static, name, pos);
+                    next_static += 1;
+                    next_static - 1
+                }
+            };
+            host.load_ap_section(h, entries);
+        }
+
         if world.instances.is_empty() {
             println!("scripts: none found for {stem}");
             return None;
         }
+        let initial = host.run_initial_commands();
+        println!(
+            "scripts: ran {initial} initialcmd blocks; {} interactables ({} enabled)",
+            host.interactables.len(),
+            host.interactables.values().filter(|i| i.usable()).count()
+        );
 
         println!(
             "scripts: {} instances ({ap_count} from .AP, {} triggers, {} distinct .sx), {} actors registered",
@@ -257,6 +283,7 @@ impl ScriptRuntime {
             spawn_pos,
             pending_respawn: None,
             last_warp_point: None,
+            forced_inside: None,
             logged_once: HashSet::new(),
             triggers_uploaded: false,
         })
@@ -268,9 +295,15 @@ impl ScriptRuntime {
             if let Some(a) = self.host.actors.get_mut(&avatar) {
                 a.position = pos;
             }
-            let mut died = false;
+            let forced = self.forced_inside.map(|(h, _)| h);
+            if let Some((_, left)) = self.forced_inside.as_mut() {
+                *left -= dt;
+                if *left <= 0.0 {
+                    self.forced_inside = None;
+                }
+            }
             for t in &mut self.trigger_boxes {
-                let now_inside = t.contains(pos);
+                let now_inside = t.contains(pos) || forced == Some(t.handle);
                 if now_inside {
                     self.host.trigger_occupants.insert(t.handle, vec![avatar]);
                 } else {
@@ -285,9 +318,6 @@ impl ScriptRuntime {
                         "ActorEntered".into(),
                         Value::Handle(avatar),
                     );
-                    if t.name.to_ascii_lowercase().contains("death_plane") {
-                        died = true;
-                    }
                 } else if !now_inside && t.inside {
                     t.inside = false;
                     println!("scripts: trigger EXIT {} ({})", t.name, t.script);
@@ -298,9 +328,6 @@ impl ScriptRuntime {
                         Value::Handle(avatar),
                     );
                 }
-            }
-            if died {
-                self.kill_avatar();
             }
         }
 
@@ -618,40 +645,191 @@ impl ScriptRuntime {
         !hidden && !t.initially_off
     }
 
-    /// Fires the nearest enabled `warptrigger.sx` or `switchlevel.sx` to `pos` (debug key `L`).
-    pub fn fire_nearest_warp(&mut self, pos: [f32; 3]) -> bool {
-        let mut best: Option<(usize, f32)> = None;
-        let mut skipped = 0usize;
-        for (i, t) in self.trigger_boxes.iter().enumerate() {
-            if !t.is_warp {
-                continue;
-            }
-            if !self.is_trigger_enabled(t) {
-                skipped += 1;
-                continue;
-            }
-            let cx = 0.5 * (t.min[0] + t.max[0]);
-            let cy = 0.5 * (t.min[1] + t.max[1]);
-            let cz = 0.5 * (t.min[2] + t.max[2]);
-            let d2 = (cx - pos[0]).powi(2) + (cy - pos[1]).powi(2) + (cz - pos[2]).powi(2);
-            if best.is_none_or(|(_, bd)| d2 < bd) {
-                best = Some((i, d2));
+    /// Who can make a message-driven warp fire: every object whose `.AP` command block sends
+    /// `msg` with `sendMsg`, as (handle, top-level block name, e.g. `interactcmd`).
+    fn message_senders(&self, msg: &str) -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        for (&h, a) in &self.host.actors {
+            for (k, v) in &a.params {
+                let Some(prefix) = k.strip_suffix("/message") else {
+                    continue;
+                };
+                if !v.as_str().trim().eq_ignore_ascii_case(msg) {
+                    continue;
+                }
+                let block = prefix.split('/').next().unwrap_or(prefix);
+                let is_send = mtr_vm::commands::parse_command(&a.params, prefix)
+                    .is_some_and(|c| c.kind.eq_ignore_ascii_case("sendmsg"));
+                if is_send
+                    && !out
+                        .iter()
+                        .any(|(oh, ob): &(u32, String)| *oh == h && ob == block)
+                {
+                    out.push((h, block.to_owned()));
+                }
             }
         }
-        let Some((idx, _)) = best else {
-            println!("scripts: no enabled warp trigger available ({skipped} disabled/hidden)");
+        out
+    }
+
+    fn actor_name(&self, h: u32) -> String {
+        self.host
+            .actors
+            .get(&h)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| format!("#{h}"))
+    }
+
+    /// Tries to fire warp trigger `idx` the way the game would. Walk-in warps (no `ai/message`)
+    /// get `ActorEntered`. Warps with `ai/message` are fired through whatever sends that message:
+    /// an enabled interactable is used, an enabled trigger is entered. Returns a reason on failure.
+    fn fire_warp_by_rules(&mut self, idx: usize) -> Result<String, String> {
+        let t = self.trigger_boxes[idx].clone();
+        if !self.is_trigger_enabled(&t) {
+            return Err(format!("{} is hidden or initially off", t.name));
+        }
+        let msg = self
+            .host
+            .actors
+            .get(&t.handle)
+            .and_then(|a| a.params.get("ai/message"))
+            .map(|v| v.as_str().trim().to_owned())
+            .filter(|m| !m.is_empty());
+        let Some(msg) = msg else {
+            self.forced_inside = Some((t.handle, 3.0));
+            return Ok(format!("entered walk-in warp {}", t.name));
+        };
+        let senders = self.message_senders(&msg);
+        if senders.is_empty() {
+            return Err(format!(
+                "{} waits for message {msg:?}, which no .AP command sends (a script must)",
+                t.name
+            ));
+        }
+        let mut reasons = Vec::new();
+        for (h, block) in senders {
+            let name = self.actor_name(h);
+            if block.eq_ignore_ascii_case("interactcmd") {
+                let Some(i) = self.host.interactables.get(&h).cloned() else {
+                    reasons.push(format!("{name}: interactcmd without interactable"));
+                    continue;
+                };
+                if i.usable() && self.host.interact(h) {
+                    return Ok(format!("used interactable {name} -> {msg:?} -> {}", t.name));
+                }
+                let how = i
+                    .enable_message
+                    .map(|m| format!("until message {m:?}"))
+                    .unwrap_or_else(|| "(no enable message)".into());
+                reasons.push(format!("interactable {name} is disabled {how}"));
+            } else if let Some(ti) = self.trigger_boxes.iter().position(|b| b.handle == h) {
+                let tb = self.trigger_boxes[ti].clone();
+                if let Some((false, why)) = self.host.trigger_active_guess(h) {
+                    reasons.push(format!("trigger {name} is {why}"));
+                    continue;
+                }
+                if self.is_trigger_enabled(&tb) {
+                    self.forced_inside = Some((tb.handle, 3.0));
+                    return Ok(format!(
+                        "entered trigger {name} (its {block} sends {msg:?})"
+                    ));
+                }
+                reasons.push(format!("trigger {name} is hidden or initially off"));
+            } else {
+                reasons.push(format!(
+                    "{name} sends it from {block} (not something L can do)"
+                ));
+            }
+        }
+        Err(format!("{} needs {msg:?}: {}", t.name, reasons.join("; ")))
+    }
+
+    /// Debug key `L`: fires the nearest warp trigger the game would currently allow (see
+    /// `fire_warp_by_rules`). With `force` (Shift+L) it enters the nearest warp regardless.
+    pub fn fire_nearest_warp(&mut self, pos: [f32; 3], force: bool) -> bool {
+        let mut warps: Vec<(usize, f32)> = self
+            .trigger_boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.is_warp)
+            .map(|(i, t)| {
+                let c = [
+                    0.5 * (t.min[0] + t.max[0]),
+                    0.5 * (t.min[1] + t.max[1]),
+                    0.5 * (t.min[2] + t.max[2]),
+                ];
+                let d2 =
+                    (c[0] - pos[0]).powi(2) + (c[1] - pos[1]).powi(2) + (c[2] - pos[2]).powi(2);
+                (i, d2)
+            })
+            .collect();
+        warps.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if warps.is_empty() {
+            println!("scripts: no warp triggers in this level");
+            return false;
+        }
+        if force {
+            let t = &self.trigger_boxes[warps[0].0];
+            println!("scripts: debug FORCE warp {} ({})", t.name, t.script);
+            let (h, avatar) = (t.handle, self.host.avatar_handle);
+            self.world
+                .send_to_actor(h, h, "ActorEntered".into(), Value::Handle(avatar));
+            return true;
+        }
+        let mut why = Vec::new();
+        for (idx, _) in warps {
+            match self.fire_warp_by_rules(idx) {
+                Ok(how) => {
+                    println!("scripts: debug warp: {how}");
+                    return true;
+                }
+                Err(e) => why.push(e),
+            }
+        }
+        println!("scripts: no warp is available right now (Shift+L forces one):");
+        for w in why {
+            println!("  - {w}");
+        }
+        false
+    }
+
+    /// Sends `msg` to every script and component, as a script's `SendMessageToAll` would.
+    pub fn send_debug_message(&mut self, msg: &str) {
+        let me = self.host.avatar_handle;
+        self.host.pending_actions.push(HostAction::SendToAll {
+            sender: me,
+            msg: msg.to_owned(),
+            data: Value::Int(0),
+        });
+    }
+
+    /// Debug/interact key `I`: uses the nearest enabled interactable within 4 m of `pos`.
+    pub fn interact_nearest(&mut self, pos: [f32; 3]) -> bool {
+        let mut best: Option<(u32, f32)> = None;
+        for (&h, i) in &self.host.interactables {
+            if !i.usable() {
+                continue;
+            }
+            let Some(a) = self.host.actors.get(&h) else {
+                continue;
+            };
+            let d2 = (0..3)
+                .map(|k| (a.position[k] - pos[k]).powi(2))
+                .sum::<f32>();
+            if d2 <= 16.0 && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((h, d2));
+            }
+        }
+        let Some((h, d2)) = best else {
+            println!("scripts: no enabled interactable within 4 m");
             return false;
         };
-        let t = &self.trigger_boxes[idx];
-        let avatar = self.host.avatar_handle;
-        println!("scripts: debug fire warp {} ({})", t.name, t.script);
-        self.world.send_to_actor(
-            t.handle,
-            t.handle,
-            "ActorEntered".into(),
-            Value::Handle(avatar),
+        println!(
+            "scripts: interact {} ({:.1} m)",
+            self.actor_name(h),
+            d2.sqrt()
         );
-        true
+        self.host.interact(h)
     }
 
     /// Prints persistent globals and nearby triggers (debug key `G`).

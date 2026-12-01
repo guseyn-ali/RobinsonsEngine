@@ -458,6 +458,24 @@ fn run_level(
         }
     }
 
+    // 5. Objects without a script still carry engine components (interactables, `.AP` command
+    //    blocks); load them and run `initialcmd` blocks, as the viewer does.
+    if load_ap_params {
+        for sec in ap.sections.iter().filter(|s| s.script().is_none()) {
+            let key = sec.name.to_ascii_lowercase();
+            let h = match host.inner.name_to_handle.get(&key) {
+                Some(&h) => h,
+                None => {
+                    host.inner.register_actor(next_static, &sec.name, [0.0; 3]);
+                    next_static += 1;
+                    next_static - 1
+                }
+            };
+            host.inner.load_ap_section(h, &sec.entries);
+        }
+        host.inner.run_initial_commands();
+    }
+
     let mut faults = Vec::new();
     for frame in 0..=frames {
         let dt = if frame == 0 { 0.0 } else { 1.0 / 30.0 };

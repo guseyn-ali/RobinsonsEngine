@@ -104,6 +104,15 @@ struct Cli {
     /// Fire the nearest warp trigger after stepping (for --screenshot tests)
     #[arg(long)]
     fire_warp: bool,
+    /// With --fire-warp: enter the nearest warp even if the game would not allow it (Shift+L)
+    #[arg(long)]
+    force_warp: bool,
+    /// Before --fire-warp: send this message to every object, as if a script had (testing)
+    #[arg(long)]
+    send_msg: Option<String>,
+    /// Before --fire-warp: use the nearest enabled interactable (the I key)
+    #[arg(long)]
+    interact: bool,
     /// Benchmark average frame time (ms) over N frames when --screenshot is set
     #[arg(long, default_value_t = 0)]
     bench_frames: usize,
@@ -358,25 +367,46 @@ fn main() -> Result<()> {
             for f in 0..=frames {
                 s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut cast);
             }
+            if let Some(m) = &cli.send_msg {
+                println!("debug: sending {m:?} to all");
+                s.send_debug_message(m);
+                for _ in 0..5 {
+                    s.step(1.0 / 30.0, ppos, &mut cast);
+                }
+            }
+            if cli.interact {
+                s.interact_nearest(ppos.unwrap_or([0.0; 3]));
+                for _ in 0..10 {
+                    s.step(1.0 / 30.0, ppos, &mut cast);
+                }
+            }
             if cli.fire_warp {
                 let pos = ppos.unwrap_or([0.0; 3]);
-                if s.fire_nearest_warp(pos) {
-                    for _ in 0..10 {
+                if s.fire_nearest_warp(pos, cli.force_warp) {
+                    // 2 s: enough for most delayed .AP commands.
+                    for _ in 0..60 {
                         s.step(1.0 / 30.0, ppos, &mut cast);
                     }
                 }
+                println!("scripts: .AP commands run: {:?}", s.host.command_counts);
             }
         }
-        if let Some((target_level, warp_point)) = scripts.as_mut().and_then(|s| s.pending_warp.take())
+        if let Some((target_level, warp_point)) =
+            scripts.as_mut().and_then(|s| s.pending_warp.take())
         {
             if let Some(next_dbl) =
                 scripts::ScriptRuntime::resolve_level_dbl(&cli.file, &target_level)
             {
-                println!("level transition -> {} ({})", target_level, next_dbl.display());
+                println!(
+                    "level transition -> {} ({})",
+                    target_level,
+                    next_dbl.display()
+                );
                 let mut next_cli = cli.clone();
                 next_cli.file = next_dbl;
                 next_cli.at = warp_point;
-                let (ns, np, mut nc, npk, mut nsc) = load_level_bundle(&next_cli, scripts.as_ref())?;
+                let (ns, np, mut nc, npk, mut nsc) =
+                    load_level_bundle(&next_cli, scripts.as_ref())?;
                 if let Some(s) = nsc.as_mut() {
                     let ppos = np.as_ref().map(|p| p.player.pos.to_array());
                     for f in 0..=30 {
@@ -422,7 +452,8 @@ fn load_level_bundle(
     Vec<pickups::Pickup>,
     Option<scripts::ScriptRuntime>,
 )> {
-    let bytes = std::fs::read(&cli.file).with_context(|| format!("reading {}", cli.file.display()))?;
+    let bytes =
+        std::fs::read(&cli.file).with_context(|| format!("reading {}", cli.file.display()))?;
     let scene = Scene::load(&bytes, None, None)?;
     let mut play = if cli.fly {
         None
@@ -430,7 +461,11 @@ fn load_level_bundle(
         play::Play::load(&cli.file, &scene).ok().flatten()
     };
     if let (Some(p), Some(at)) = (play.as_mut(), cli.at.as_deref()) {
-        if let Some(n) = scene.node_positions.iter().find(|n| n.0.eq_ignore_ascii_case(at)) {
+        if let Some(n) = scene
+            .node_positions
+            .iter()
+            .find(|n| n.0.eq_ignore_ascii_case(at))
+        {
             p.player = player::Player::new(glam::Vec3::from(n.1), n.2);
             p.player.settle(&p.world);
         }
@@ -717,7 +752,10 @@ impl App {
             None => name,
         };
         let name = match &self.scripts {
-            Some(sc) => format!("{name} — HP {:.0}/{:.0}", sc.player_health, sc.player_max_health),
+            Some(sc) => format!(
+                "{name} — HP {:.0}/{:.0}",
+                sc.player_health, sc.player_max_health
+            ),
             None => name,
         };
         if self.play.is_some() && !self.fly {
@@ -872,7 +910,14 @@ impl ApplicationHandler for App {
                                 .as_ref()
                                 .map(|p| p.player.pos.to_array())
                                 .unwrap_or_else(|| s.camera.pos.to_array());
-                            sc.fire_nearest_warp(pos);
+                            let force = s.keys.contains(&KeyCode::ShiftLeft)
+                                || s.keys.contains(&KeyCode::ShiftRight);
+                            sc.fire_nearest_warp(pos, force);
+                        }
+                    }
+                    KeyCode::KeyI => {
+                        if let (Some(sc), Some(p)) = (self.scripts.as_mut(), self.play.as_ref()) {
+                            sc.interact_nearest(p.player.pos.to_array());
                         }
                     }
                     KeyCode::KeyG => {

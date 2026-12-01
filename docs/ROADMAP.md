@@ -263,9 +263,19 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   and implement the remaining high-frequency AI/navigation natives (`Ains*`, `UseNavMesh_*`).
 
 ### E16: Visible world (per-object geometry, health, checkpoints)
-- **Status:** done (Antigravity, branch ai/E16-visible-world) · **Size:** XL · **Depends:** E14
+- **Status:** mostly done (Antigravity, branch ai/E16-visible-world). Review: G1–G3, G5, G7 verified; G4 only logs object animations; G6's `L` gating didn't cover the A2_robinson case and its science fair explanation was wrong; death planes went by node name and `DamageRadius`/`SetupCheckpoint` read arguments one slot early. All fixed in E17. · **Size:** XL · **Depends:** E14
 - **Touches:** `crates/mtr-viewer/src/{scene,gpu,collide,play,player,scripts,main}.rs`, `crates/mtr-vm/src/{world_host,natives}.rs`
 - **Goal:** split level geometry and prop collision per `0x60` scene node so `ActorHide`, `MoveTo*`,
   and `Rotate*` visibly hide/move/rotate doors, barriers, and platforms; check object animations;
   add Wilbur health, damage, death planes, and checkpoints; fix ScienceFair flicker and gate `L`
   on enabled warp triggers; reclassify fixed-value natives honestly and colour-code trigger volumes in `C`.
+
+### E17: `.AP` command blocks, script states, opcode fixes
+- **Status:** done (Claude, branch ai/E17-script-gating) · **Size:** L · **Depends:** E16
+- **Touches:** `crates/mtr-vm/src/{commands,lib,world_host}.rs`, `crates/mtr-formats/src/sx_ops.rs`, `crates/mtr-viewer/src/{scripts,main}.rs`, `crates/mtr-tool/src/vm.rs`
+- **Done:** `ProcessCommand` + `.AP` command blocks (`sendMsg`, visibility, `kill`, delays), interactables, `initialcmd`; message-driven warp gating for `L` (Shift+L forces, I interacts); script state switching by returned function name; opcode fixes `0x0D`/`0x0E` (swapped), `0x1C` (not a negation), `0x0A` (`swap`); `DamageRadius`/`SetupCheckpoint` argument order. See docs/vm.md.
+
+### E18: Remaining `.AP` command types (proposed)
+- **Status:** open · **Size:** M · **Depends:** E17
+- **Touches:** `crates/mtr-vm/src/{commands,world_host}.rs`, `crates/mtr-viewer/src/scripts.rs`
+- **Goal:** run `constVel`/`constRot`/`moveRel` (moving props), `collisionOn`/`collisionOff`, `spawnPickups`, `slaveTo`, `visibilityInstance`, and the `eventN`/`deathcmd` blocks. Prove each with a whole-install count and a screenshot.
