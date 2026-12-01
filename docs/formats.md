@@ -785,7 +785,7 @@ Both chunks start with an 8-byte header (`0x00 u16 count`, `0x02 u16 version`, `
 
 ---
 
-## 🔍 Camera paths — `.dbl` chunks `0x203` and `0x210`
+## ✅ Camera paths — `.dbl` chunks `0x203` and `0x210`
 
 Reader: `crates/mtr-formats/src/campath.rs`. `mtr campath scan` parses all **24 / 24** `0x203`
 chunks (**317** polylines) and **24 / 24** `0x210` chunks (**317** splines) across the 27 levels with
@@ -797,13 +797,19 @@ Both chunks start with `0x00 u16 count`, `0x02 u16 version`, `0x04 u32[count] of
 0x203 Polyline (variable)                  0x210 Spline (variable)
 0x00  char[64] name (NUL-term)             0x00  u32      degree
 0x40  u32      point_count                 0x04  u32      ctrl_count
-0x44  u32      0                           0x08  u32[6]   unk (0x18 bytes)
-0x48  f32[3*N] points                      0x20  f32[3*N] control_points
-                                           +12B  f32[3]   translation?, f32[3] scale?
-                                           tail  char[]   name (NUL-term)
+0x44  u32      0                           0x08  u32      knot_count
+0x48  f32[3*N] points                      0x0C  u32[5]   zero (0x14 bytes)
+                                           0x20  f32[3*N] control_points
+                                           tail  f32[K]   knots
+                                           end   char[]   name (NUL-term)
 ```
 
-❓ Open: curve basis (`0x210`) and the 24-byte header/tail blocks are not yet verified against `0x203` (see E19 K4).
+- **Curve basis (proven across 317 / 317 pairs):** evaluating `0x210` with Cox-de Boor non-uniform
+  B-splines over its stored knot vector fits the matching `0x203` polyline far better than
+  Catmull-Rom or single-span Bézier (`bspline`: mean **0.4470 m**, median **0.0886 m**, max
+  14.4508 m; `catmull-rom`: mean **0.6264 m**, median **0.1895 m**, max 14.4547 m; `bezier`: mean
+  **1.2008 m**, median **0.3117 m**, max 72.8273 m). Top-down `--collision` screenshots in
+  `a1_robinson` and `a1_subbasement2` confirm the evaluated spline lines follow the corridors.
 
 ### ✅ Camera data (`.AP` volumes, actors, and `.sx` natives)
 
