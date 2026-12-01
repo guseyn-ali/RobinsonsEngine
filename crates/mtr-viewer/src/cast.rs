@@ -88,6 +88,22 @@ pub struct CastMember {
 }
 
 impl CastMember {
+    pub fn unanimated(node: String, model: String, pos: [f32; 3], scene: Rc<Scene>) -> Self {
+        Self {
+            node,
+            model,
+            anim_file: String::new(),
+            pos,
+            facing: 0.0,
+            scene,
+            clip: None,
+            phase: 0.0,
+            hidden: false,
+            looping: false,
+            start_time: None,
+        }
+    }
+
     /// Vertices posed at `time` seconds, turned to face `facing` and placed at `pos`.
     pub fn posed(&self, time: f32) -> Vec<Vec<GpuVertex>> {
         if self.hidden {
@@ -138,24 +154,72 @@ impl CastMember {
 
 /// Rotates model-space vertices (facing +Z) to `facing` around Y and moves them to `pos`.
 pub fn place(batches: Vec<Vec<GpuVertex>>, pos: [f32; 3], facing: f32) -> Vec<Vec<GpuVertex>> {
-    let (s, c) = facing.sin_cos();
-    let turn = |v: [f32; 3]| [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+    place_transform(batches, pos, glam::Quat::from_rotation_y(facing), [1.0, 1.0, 1.0])
+}
+
+/// Applies `scale`, `rot`, and translation `pos` to model-space vertices.
+pub fn place_transform(
+    batches: Vec<Vec<GpuVertex>>,
+    pos: [f32; 3],
+    rot: glam::Quat,
+    scale: [f32; 3],
+) -> Vec<Vec<GpuVertex>> {
+    let sc = glam::Vec3::from(scale);
+    let tr = glam::Vec3::from(pos);
     batches
         .into_iter()
         .map(|batch| {
             batch
                 .into_iter()
                 .map(|v| {
-                    let p = turn(v.position);
+                    let p = rot * (glam::Vec3::from(v.position) * sc) + tr;
+                    let n = (rot * glam::Vec3::from(v.normal)).normalize_or_zero();
                     GpuVertex {
-                        position: [p[0] + pos[0], p[1] + pos[1], p[2] + pos[2]],
-                        normal: turn(v.normal),
+                        position: p.to_array(),
+                        normal: n.to_array(),
                         ..v
                     }
                 })
                 .collect()
         })
         .collect()
+}
+
+/// Loads a character/object `.DBL` by model path or stem (case-insensitive) for cutscenes.
+pub fn load_model_scene(root: &Path, spec: &str) -> Option<(String, Rc<Scene>)> {
+    let clean = spec
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .trim_end_matches(".dbl")
+        .trim_end_matches(".mdb")
+        .to_owned();
+    let stem = clean.rsplit('/').next().unwrap_or(&clean);
+    for sub in ["characters", "avatars", "objects"] {
+        let dir = root.join("data_dx").join(sub);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for p in entries.flatten().map(|e| e.path()) {
+            let is_dbl = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbl"));
+            let matches_stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(stem));
+            if is_dbl && matches_stem {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if let Ok(sc) = Scene::load(&bytes, None, None) {
+                        let name = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(stem)
+                            .to_owned();
+                        return Some((name, Rc::new(sc)));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 struct AnimFile {

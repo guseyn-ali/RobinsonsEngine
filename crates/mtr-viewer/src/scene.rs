@@ -478,9 +478,22 @@ impl Scene {
     /// Vertices of every batch posed by animation `clip` at key time `time`
     /// (bind pose for batches that are not skinned, or with no animation).
     pub fn posed_vertices(&self, clip: Option<usize>, time: f32) -> Vec<Vec<GpuVertex>> {
-        let skin = match (&self.skeleton, &self.anims, clip) {
-            (Some(skel), Some(set), Some(c)) if c < set.anims.len() => {
-                let posed = anim::pose(skel, set, &set.anims[c], time);
+        match (&self.anims, clip) {
+            (Some(set), Some(c)) if c < set.anims.len() => self.posed_vertices_with(set, c, time),
+            _ => self.batches.iter().map(|b| b.vertices.clone()).collect(),
+        }
+    }
+
+    /// Vertices posed by `set.anims[clip]` at key time `time` (mapped by bone name).
+    pub fn posed_vertices_with(
+        &self,
+        set: &anim::AnimSet,
+        clip: usize,
+        time: f32,
+    ) -> Vec<Vec<GpuVertex>> {
+        let skin = match (&self.skeleton, set.anims.get(clip)) {
+            (Some(skel), Some(anim)) => {
+                let posed = anim::pose(skel, set, anim, time);
                 Some(
                     (0..skel.len())
                         .map(|b| anim::mat4_mul(&skel[b].inverse_bind, &posed.world[b]))
@@ -511,6 +524,12 @@ impl Scene {
                 _ => b.vertices.clone(),
             })
             .collect()
+    }
+
+    pub fn skeleton_bones(&self) -> Vec<String> {
+        self.skeleton
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.iter().map(|b| b.name.clone()).collect())
     }
 
     pub fn clip_names(&self) -> Vec<String> {

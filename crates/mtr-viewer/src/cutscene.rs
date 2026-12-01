@@ -1,7 +1,7 @@
 //! Cutscene player (`CutscenePlayer`): loads `.cut` files, advances the timeline,
 //! evaluates camera/character Bézier curves, and fires sound/message/text cues.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -12,8 +12,10 @@ use mtr_formats::cut::{
     KIND_TIMELINE,
 };
 
+use crate::cast::{self, CastMember};
 use crate::gamecam::CamView;
 use crate::music;
+use crate::scene::{GpuVertex, Scene};
 
 /// Resolves a cutscene argument or `PlayCutScene` path (e.g. `lz_fly.cut` or
 /// `cutscene\lz_fly.cut`) relative to the game root or filesystem.
@@ -109,7 +111,6 @@ impl CameraTrack {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct CutClip {
     pub time: f32,
@@ -118,7 +119,6 @@ pub struct CutClip {
     pub looping: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ActorTrack {
     pub track_type: String,
@@ -134,7 +134,6 @@ pub struct ActorTrack {
     pub starts_hidden: bool,
 }
 
-#[allow(dead_code)]
 impl ActorTrack {
     pub fn eval_pose(&self, t: f32) -> ([f32; 3], Quat, [f32; 3]) {
         let pos = [
@@ -210,7 +209,15 @@ pub struct StepResult {
     pub finished: bool,
 }
 
-#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct CutActorBinding {
+    pub actor_idx: usize,
+    pub cast_idx: usize,
+    pub was_hidden: bool,
+    pub spawned: bool,
+    pub hidden_in_cut: bool,
+}
+
 pub struct CutscenePlayer {
     pub name: String,
     pub duration: f32,
@@ -220,6 +227,7 @@ pub struct CutscenePlayer {
     pub actors: Vec<ActorTrack>,
     pub anim_set: AnimSet,
     pub events: Vec<CutEvent>,
+    pub bindings: Vec<CutActorBinding>,
     next_event: usize,
 }
 
@@ -439,8 +447,151 @@ impl CutscenePlayer {
             actors,
             anim_set,
             events,
+            bindings: Vec::new(),
             next_event: 0,
         })
+    }
+
+    pub fn attach_cast(&mut self, root: Option<&Path>, cast: &mut Vec<CastMember>) -> bool {
+        self.bindings.clear();
+        let mut spawned_any = false;
+        let anim_bones: HashSet<String> = self
+            .anim_set
+            .bones
+            .iter()
+            .map(|b| b.name.clone())
+            .collect();
+
+        for (actor_idx, track) in self.actors.iter().enumerate() {
+            let clean_inst = track
+                .instance
+                .strip_prefix("Shortcut to ")
+                .unwrap_or(&track.instance);
+            let existing = if track.track_type == "MainCharacter" {
+                None
+            } else {
+                cast.iter().position(|m| {
+                    m.node.eq_ignore_ascii_case(&track.instance)
+                        || m.node.eq_ignore_ascii_case(clean_inst)
+                })
+            };
+
+            let (cast_idx, was_hidden, spawned) = if let Some(idx) = existing {
+                let was_hidden = cast[idx].hidden;
+                (idx, was_hidden, false)
+            } else {
+                let loaded = if track.track_type == "MainCharacter" {
+                    root.and_then(|r| cast::load_model_scene(r, "avatars/wilbur_low"))
+                } else {
+                    let model_spec = track
+                        .model_name
+                        .as_deref()
+                        .or_else(|| cast::model_for(clean_inst))
+                        .unwrap_or(clean_inst);
+                    root.and_then(|r| cast::load_model_scene(r, model_spec))
+                };
+                let Some((model_name, scene)) = loaded else {
+                    eprintln!(
+                        "cutscene {}: could not resolve model for {} ({:?})",
+                        self.name, track.instance, track.model_name
+                    );
+                    continue;
+                };
+                let idx = cast.len();
+                cast.push(CastMember::unanimated(
+                    track.instance.clone(),
+                    model_name,
+                    track.base_pos,
+                    scene,
+                ));
+                spawned_any = true;
+                (idx, false, true)
+            };
+
+            let skel_bones = cast[cast_idx].scene.skeleton_bones();
+            let pct = cast::bone_match(&skel_bones, &anim_bones) * 100.0;
+            println!(
+                "cutscene {}: track {} ({}) -> {} ({:.0}% of {} skeleton bones)",
+                self.name,
+                track.instance,
+                track.track_type,
+                cast[cast_idx].model,
+                pct,
+                skel_bones.len()
+            );
+
+            self.bindings.push(CutActorBinding {
+                actor_idx,
+                cast_idx,
+                was_hidden,
+                spawned,
+                hidden_in_cut: track.starts_hidden,
+            });
+        }
+        spawned_any
+    }
+
+    pub fn detach_cast(&mut self, cast: &mut Vec<CastMember>) -> bool {
+        let mut removed_any = false;
+        let mut to_remove = Vec::new();
+        for b in &self.bindings {
+            if b.spawned {
+                to_remove.push(b.cast_idx);
+            } else if let Some(m) = cast.get_mut(b.cast_idx) {
+                m.hidden = b.was_hidden;
+            }
+        }
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        for idx in to_remove.into_iter().rev() {
+            if idx < cast.len() {
+                cast.remove(idx);
+                removed_any = true;
+            }
+        }
+        self.bindings.clear();
+        removed_any
+    }
+
+    pub fn apply_event(&mut self, ev: &CutEventKind) {
+        match ev {
+            CutEventKind::ActorShow(a) => {
+                if let Some(b) = self.bindings.iter_mut().find(|b| b.actor_idx == *a) {
+                    b.hidden_in_cut = false;
+                }
+            }
+            CutEventKind::ActorHide(a) => {
+                if let Some(b) = self.bindings.iter_mut().find(|b| b.actor_idx == *a) {
+                    b.hidden_in_cut = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn pose_cast_member(&self, cast_idx: usize, scene: &Scene) -> Option<Vec<Vec<GpuVertex>>> {
+        let binding = self.bindings.iter().find(|b| b.cast_idx == cast_idx)?;
+        if binding.hidden_in_cut {
+            return Some(vec![Vec::new(); scene.batches.len()]);
+        }
+        let track = &self.actors[binding.actor_idx];
+        let (pos, rot, scale) = track.eval_pose(self.time);
+        let batches = if let Some((clip, elapsed_s)) = track.active_clip(self.time) {
+            if let Some(anim_idx) = self.anim_set.anims.iter().position(|a| a.name == clip.name) {
+                let end = (self.anim_set.anims[anim_idx].end_time() as f32).max(1.0);
+                let ticks = if clip.looping {
+                    (elapsed_s * 300.0) % end
+                } else {
+                    (elapsed_s * 300.0).min(end)
+                };
+                scene.posed_vertices_with(&self.anim_set, anim_idx, ticks)
+            } else {
+                scene.posed_vertices(None, 0.0)
+            }
+        } else {
+            scene.posed_vertices(None, 0.0)
+        };
+        Some(cast::place_transform(batches, pos, rot, scale))
     }
 
     pub fn step(&mut self, dt: f32) -> StepResult {
@@ -578,6 +729,7 @@ mod tests {
                     },
                 },
             ],
+            bindings: Vec::new(),
             next_event: 0,
         };
         let r1 = p.step(1.0);
