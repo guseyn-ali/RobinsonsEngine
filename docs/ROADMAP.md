@@ -242,12 +242,22 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   Never bundle game files.
 
 ### E13: Script VM
-- **Status:** in progress (Antigravity, branch ai/E13-script-vm) · **Size:** XL · **Depends:** F2
-- **Touches:** new `viewer/src/vm.rs` (or `mtr-vm` crate), `scene.rs`, `main.rs` (shared)
+- **Status:** done · **Size:** XL · **Depends:** F2
+- **Touches:** new `crates/mtr-vm/`, `crates/mtr-tool/src/vm.rs`, `crates/mtr-viewer/src/scripts.rs`, `docs/vm.md`
 - **Goal:** cooperative stack-based VM executing `.sx` (`SLNG`) scripts (`0x00..0x32` opcodes,
   `wait`/`yield` coroutines, `0x4C` variable slots, `SendMessageToAll`/`RouteMessageToFunction`
-  dispatch). Implement the highest-frequency `0x54` natives first: `MotionEnded` (861),
-  `EndAction` (808), `SetAction` (751), `ActorGetPosition` (646), `StartAction` (608),
-  `ParmGetString` (584), `RegisterActionAnim` (577), `StartMotion` (574), `SendMessageToAll`
-  (537), `SetPersistentGlobalData` (535), `AttachComponent` (518), `ParmGetInt` (443),
-  `SfxPlay` (414), `SendMessageToActor` (382), `sprintf` (374).
+  dispatch, `WorldHost` real implementations for core natives). All 247 `.sx` scripts run
+  600 frames with 0 faults (`235,106` real / `39,786` stub / `147,492` unknown native calls),
+  and `mtr-viewer --scripts` steps level + cast scripts alongside rendering.
+
+### E14: Live VM effects in the viewer
+- **Status:** open · **Size:** M · **Depends:** E13
+- **Touches:** `crates/mtr-viewer/src/scripts.rs`, `cast.rs`, `music.rs`, `main.rs`
+- **Goal:** connect `WorldHost` `HostAction`s (`StartMotion`, `ActorHidden`, `PlaySfx`, `Speak`,
+  `ActorSetPosition`) to `CastMember` animations, node visibility, and `rodio` SFX playback.
+
+### E15: `.var` script parameters & remaining native coverage
+- **Status:** open · **Size:** M · **Depends:** E13
+- **Touches:** `crates/mtr-vm/src/world_host.rs`, `crates/mtr-vm/src/natives.rs`
+- **Goal:** preload `WorldHost::params` from `.var` / `0x209` actor properties for `ParmGet*`
+  and implement the remaining high-frequency AI/navigation natives (`Ains*`, `UseNavMesh_*`).

@@ -1,16 +1,18 @@
 # Architecture
 
-Three crates. Data flows one way: **bytes → `mtr-formats` → tools / viewer**.
+Four crates. Data flows one way: **bytes → `mtr-formats` → `mtr-vm` → tools / viewer**.
 
 ```
 game install (read-only)
-   │  .dbl .mdb .hog .var WorldDatabase.txt
+   │  .dbl .mdb .hog .var .sx WorldDatabase.txt
    ▼
 mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
    │
-   ├──► mtr-tool     `mtr` CLI: list / scan / export / software render (inspection + regression)
+   ├──► mtr-vm        cooperative `.sx` script VM + `WorldHost` (pure, no I/O, no GPU)
    │
-   └──► mtr-viewer   real-time proto-engine: wgpu (Metal), winit, rodio
+   ├──► mtr-tool      `mtr` CLI: list / scan / export / vm / software render
+   │
+   └──► mtr-viewer    real-time proto-engine: wgpu (Metal), winit, rodio (`--scripts` optional)
 ```
 
 ## `crates/mtr-formats`: one module per format
@@ -37,7 +39,7 @@ touch the file system, and carry their byte layout in the module's `//!` docs.
 
 ## `crates/mtr-tool`: the `mtr` inspector
 
-Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `sx`. Each has `list`
+Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `sx`, `vm`. Each has `list`
 (one file) and `scan` (the whole install, with a problem count); some can export (PNG, OBJ).
 `render.rs` is a small orthographic software rasteriser, used by `mtr mesh png` to check
 geometry, textures and poses without a GPU.
@@ -57,6 +59,7 @@ geometry, textures and poses without a GPU.
 | `cast.rs` | Characters standing in levels: a node name → model + idle animation table |
 | `pickups.rs` | Pickup models at their nodes: spinning, bobbing, collected on touch |
 | `music.rs` | Level music: `WorldDatabase.txt` → `music.hog` → looped with rodio |
+| `scripts.rs` | Optional `--scripts` cooperative `.sx` VM runtime (`mtr-vm` `ScriptWorld` + `WorldHost`) |
 
 Frame loop (play mode): input → `Play::step` (controller against `CollisionWorld`, animation
 time) → CPU-pose the actor and cast → upload vertices → `Renderer::draw` (scene pass) → `post`.
