@@ -418,12 +418,18 @@ Track types: Camera 47, EnvironmentalActor 66, MainCharacter 41, TextPoint 34, S
 Trigger 5, ParticleEmitter 1. Proven: track count = `0x02` (47/47), every track closed by
 `0x08` (208/208). Element times lie in `[0, duration]` and never decrease in 207/208 tracks.
 Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound files: 14.
-Channel numbers on curve links look like 1–3 position, 4–6 rotation, 30 field of view (camera
-`_30` holds 34.5) — **guess** until playback shows it.
+
+**Curve channels & rotation (proven across all 47 `.cut` files):**
+* Channels `1–3` = position `(X, Y, Z)` (matches kind-6 `0x17..0x19` at `t=0` in 151/152 curved tracks; only `ar_sphere.cut:ParticleEmitter` differs).
+* Channels `4–6` (+ `7` when present) = rotation (matches kind-8 `0x17..0x1A` at `t=0` with `0.000000` max error across all 47 `Camera`, 63 `EnvironmentalActor`, and 41 `MainCharacter` tracks):
+  * Without channel `7` (44/47 `Camera` tracks, `0x1A = 0`): Euler angles `(rx, ry, rz)` in **radians**.
+  * With channel `7` (3/47 `Camera` tracks — `gg_001`, `st_107`, `wm_001` — and all 104 curved `MainCharacter`/`EnvironmentalActor` tracks): quaternion `(qx, qy, qz, qw) × 100` (normalize before use).
+* Channels `8–10` = scale `(sx, sy, sz)` (`1.0` in sampled tracks; 17 `EnvironmentalActor`, 24 `MainCharacter`).
+* Channel `12` = camera FOV in degrees (matches kind-12 `0x1E` at `t=0` in 26/26 tracks with `0.000000` max error; channel `30` does not appear).
 
 **Still open:** keys `0x01`, `0x05`, `0x0E`, `0x14`, `0x1D`, `0x21`, `0x22`, `0x27`–`0x2A`,
-`0x2D`–`0x36`, `0x3A`, `0x3C`; rotation's 4 values and the curve channel numbering; element
-kinds 10/11; how 0x0100 bone names map onto each character's skeleton; how `.cut` sound names
+`0x2D`–`0x36`, `0x3A`, `0x3C`; Euler rotation order (`YXZ` vs `XYZ`) to be confirmed visually in playback;
+element kinds 10/11; how `0x0100` bone names map onto each character's skeleton; how `.cut` sound names
 map to the sound banks (F7).
 
 ## ❓ Binary formats still to decode

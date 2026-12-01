@@ -22,12 +22,15 @@ pub enum CutCmd {
     },
     /// Parse every .cut under a directory and report problems
     Scan { dir: PathBuf },
+    /// Deep check of curves, channels, rotations, models, and keyframes across all .cut files
+    Check { dir: PathBuf },
 }
 
 pub fn run(cmd: CutCmd) -> Result<()> {
     match cmd {
         CutCmd::List { file, all } => list(&file, all),
         CutCmd::Scan { dir } => scan(&dir),
+        CutCmd::Check { dir } => check(&dir),
     }
 }
 
@@ -295,6 +298,209 @@ fn scan(dir: &Path) -> Result<()> {
     println!("messages ({}): {:?}", t.messages.len(), t.messages);
     for p in problems.iter().take(20) {
         println!("PROBLEM {p}");
+    }
+    Ok(())
+}
+
+fn check(dir: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    collect_ext(dir, "cut", &mut files)?;
+    files.sort();
+
+    // (track_type, channel) -> count
+    let mut chan_counts: BTreeMap<(String, i32), usize> = BTreeMap::new();
+    // channel -> (matched, total, max_err)
+    let mut pos_match = [0usize; 3];
+    let mut pos_total = [0usize; 3];
+    let mut pos_max_err = [0.0f32; 3];
+
+    // Rotation comparison by track type: (track_type, channel) -> (matched, total, max_err)
+    let mut rot_match: BTreeMap<(String, i32), (usize, usize, f32)> = BTreeMap::new();
+    let mut lens_match = (0usize, 0usize, 0.0f32); // channel 12 vs 0x1E
+    let mut ch8_10_samples: Vec<(String, i32, f32, f32, f32)> = Vec::new();
+    let mut cam_ch7_files: Vec<(String, [f32; 4])> = Vec::new();
+    let mut pos_mismatches: Vec<(String, i32, f32, f32, f32)> = Vec::new();
+
+    // Kind-8 stats by track_type: (count, min_norm, max_norm, min_w, max_w, max_abs_xyz)
+    let mut rot8_stats: BTreeMap<String, (usize, f32, f32, f32, f32, f32)> = BTreeMap::new();
+    let mut cam_rot_samples: Vec<(String, [f32; 4])> = Vec::new();
+    let mut actor_rot_samples: Vec<(String, [f32; 4])> = Vec::new();
+
+    for f in &files {
+        let fname = f
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let bytes = read_file(f)?;
+        let cut = CutFile::parse(&bytes)?;
+        let tl = Timeline::from_tokens(&parse_timeline(cut.chunk(KIND_TIMELINE).unwrap())?);
+        let curves = parse_curves(cut.chunk(KIND_CURVES).unwrap())?;
+        let curve_map: BTreeMap<&str, _> = curves.iter().map(|c| (c.name.as_str(), c)).collect();
+
+        for tr in &tl.tracks {
+            let pos = tr.elements.iter().find(|e| e.kind == 6);
+            let rot = tr.elements.iter().find(|e| e.kind == 8);
+            let lens = tr.elements.iter().find(|e| e.kind == 12);
+
+            if let Some(r) = rot {
+                let v = [
+                    r.get(0x17).map_or(0.0, CutValue::as_f32),
+                    r.get(0x18).map_or(0.0, CutValue::as_f32),
+                    r.get(0x19).map_or(0.0, CutValue::as_f32),
+                    r.get(0x1A).map_or(0.0, CutValue::as_f32),
+                ];
+                let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt();
+                let st = rot8_stats.entry(tr.name.clone()).or_insert((
+                    0,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    0.0,
+                ));
+                st.0 += 1;
+                st.1 = st.1.min(norm);
+                st.2 = st.2.max(norm);
+                st.3 = st.3.min(v[3]);
+                st.4 = st.4.max(v[3]);
+                st.5 = st.5.max(v[0].abs().max(v[1].abs()).max(v[2].abs()));
+                if tr.name == "Camera" && cam_rot_samples.len() < 8 {
+                    cam_rot_samples.push((fname.clone(), v));
+                } else if tr.name != "Camera" && actor_rot_samples.len() < 8 {
+                    actor_rot_samples.push((format!("{fname}:{}", tr.name), v));
+                }
+            }
+
+            for e in tr.elements.iter().filter(|e| e.kind == 5) {
+                let ch = e.get(0x15).map_or(-1, CutValue::as_i32);
+                *chan_counts.entry((tr.name.clone(), ch)).or_default() += 1;
+                let cname = e.get(0x16).and_then(CutValue::as_str).unwrap_or("");
+                let Some(curve) = curve_map.get(cname) else {
+                    continue;
+                };
+                let v0 = curve.eval(0.0);
+                match ch {
+                    1..=3 => {
+                        let idx = (ch - 1) as usize;
+                        if let Some(p) = pos {
+                            let key = [0x17, 0x18, 0x19][idx];
+                            let ev = p.get(key).map_or(0.0, CutValue::as_f32);
+                            let err = (v0 - ev).abs();
+                            pos_total[idx] += 1;
+                            if err < 1e-2 {
+                                pos_match[idx] += 1;
+                            } else {
+                                pos_mismatches.push((
+                                    format!("{fname}:{}", tr.name),
+                                    ch,
+                                    e.time,
+                                    v0,
+                                    ev,
+                                ));
+                            }
+                            pos_max_err[idx] = pos_max_err[idx].max(err);
+                        }
+                    }
+                    4..=7 => {
+                        if let Some(r) = rot {
+                            let key = [0x17, 0x18, 0x19, 0x1A][(ch - 4) as usize];
+                            let ev = r.get(key).map_or(0.0, CutValue::as_f32);
+                            let err = (v0 - ev).abs();
+                            let entry = rot_match
+                                .entry((tr.name.clone(), ch))
+                                .or_insert((0, 0, 0.0));
+                            entry.1 += 1;
+                            if err < 1e-2 {
+                                entry.0 += 1;
+                            }
+                            entry.2 = entry.2.max(err);
+                            if tr.name == "Camera" && ch == 7 {
+                                let v = [
+                                    r.get(0x17).map_or(0.0, CutValue::as_f32),
+                                    r.get(0x18).map_or(0.0, CutValue::as_f32),
+                                    r.get(0x19).map_or(0.0, CutValue::as_f32),
+                                    r.get(0x1A).map_or(0.0, CutValue::as_f32),
+                                ];
+                                cam_ch7_files.push((fname.clone(), v));
+                            }
+                        }
+                    }
+                    8..=10 => {
+                        if ch8_10_samples.len() < 12 {
+                            ch8_10_samples.push((
+                                format!("{fname}:{}", tr.name),
+                                ch,
+                                v0,
+                                curve.eval(curve.duration * 0.5),
+                                curve.eval(curve.duration),
+                            ));
+                        }
+                    }
+                    12 => {
+                        if let Some(l) = lens {
+                            let ev = l.get(0x1E).map_or(0.0, CutValue::as_f32);
+                            let err = (v0 - ev).abs();
+                            lens_match.1 += 1;
+                            if err < 1e-2 {
+                                lens_match.0 += 1;
+                            }
+                            lens_match.2 = lens_match.2.max(err);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    println!("=== Curve channels by track type ===");
+    for ((tt, ch), cnt) in &chan_counts {
+        println!("  {tt:<20} ch {ch:>2}: {cnt}");
+    }
+    println!("=== Position (ch 1..3 vs kind-6 0x17..0x19 at t=0) ===");
+    for i in 0..3 {
+        println!(
+            "  ch {}: {}/{} matched (<0.01), max_err = {:.6}",
+            i + 1,
+            pos_match[i],
+            pos_total[i],
+            pos_max_err[i]
+        );
+    }
+    println!("=== Rotation (ch 4..7 vs kind-8 0x17..0x1A at t=0) ===");
+    for ((tt, ch), (m, tot, max_e)) in &rot_match {
+        println!("  {tt:<20} ch {ch}: {m}/{tot} matched (<0.01), max_err = {max_e:.6}");
+    }
+    println!(
+        "=== Lens (ch 12 vs kind-12 0x1E at t=0): {}/{} matched (<0.01), max_err = {:.6} ===",
+        lens_match.0, lens_match.1, lens_match.2
+    );
+    println!("=== Position mismatches ===");
+    for m in &pos_mismatches {
+        println!("  {:?}", m);
+    }
+    println!("=== Camera tracks with ch 7 ===");
+    for (f, v) in &cam_ch7_files {
+        println!("  {f:<20} {:?}", v);
+    }
+    println!("=== Sample ch 8..10 ===");
+    for s in &ch8_10_samples {
+        println!("  {:<32} ch {}: start={:.3} mid={:.3} end={:.3}", s.0, s.1, s.2, s.3, s.4);
+    }
+    println!("=== Kind-8 stats by track type ===");
+    for (tt, (cnt, min_n, max_n, min_w, max_w, max_xyz)) in &rot8_stats {
+        println!(
+            "  {tt:<20} n={cnt:>3}  norm=[{min_n:.3}, {max_n:.3}]  w=[{min_w:.3}, {max_w:.3}]  max|xyz|={max_xyz:.3}"
+        );
+    }
+    println!("=== Sample Camera kind-8 ===");
+    for (f, v) in &cam_rot_samples {
+        println!("  {f:<20} {:?}", v);
+    }
+    println!("=== Sample Actor kind-8 ===");
+    for (f, v) in &actor_rot_samples {
+        println!("  {f:<32} {:?}", v);
     }
     Ok(())
 }
