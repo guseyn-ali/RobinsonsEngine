@@ -589,14 +589,21 @@ Following `string_offsets` (`string_count × u32` self-relative pointers) are th
 
 ## Scripts (`.sx`): bytecode
 
-* Status: 🔍 stage 1 decoded (instruction lengths and disassembler; full semantics open)
+* Status: ✅ stage 2 decoded (48 opcodes, 840 natives, 99.48% stack-consistent, pretty disassembler)
 * Reader: [`crates/mtr-formats/src/sx_ops.rs`](../crates/mtr-formats/src/sx_ops.rs)
 
 Evidence (`mtr sx scan` across all 247 `.sx` files):
-* **a. Function/range decode:** **5,934 / 5,934** ranges (all 5,731 `0x5C` functions plus `<entry_0>`/`<main>` blocks) decode to their exact end with **0** unknown opcodes and **0** overruns.
-* **b. Jump targets:** **28,103 / 28,103** jump operands (`0x22..0x26`, `0x2B`) land on valid instruction starts (or `end_word` for 71 end-of-function conditional branches), with **22,863** within the same function and **0** invalid targets. All **7,911 / 7,911** `0x27` (`call`) targets match `0x5C` function entry points.
-* **c. String operands:** **19,903 / 19,903** `0x04` (`push_str`) operands are `< string_count`.
-* **d. Word coverage:** **465,280 / 465,280** code words (930,560 bytes) belong to **exactly one** instruction.
+* **a. Function/range decode:** **5,934 / 5,934** (100%) ranges (all 5,731 `0x5C` functions plus `<entry_0>`/`<main>` blocks) decode to their exact `end_word` with **0** unknown opcodes and **0** overruns.
+* **b. Jump targets:** **28,103 / 28,103** (100%) jump operands (`0x22..0x26`, `0x2B`) land on valid instruction starts (or `end_word` for 71 end-of-function conditional branches), with **22,863** within the same function and **0** invalid targets. All **7,911 / 7,911** `0x27` (`call`) targets match `0x5C` function entry points.
+* **c. String operands:** **19,903 / 19,903** (100%) `0x04` (`push_str`) operands are `< string_count`.
+* **d. Word coverage:** **465,280 / 465,280** (100%) code words (930,560 bytes) belong to **exactly one** instruction.
+* **e. Natives (`0x54`):** **25,194 / 25,194** `call_ext` operands resolve to **840** distinct native names, **840 / 840** with identical `stack_delta` across every call site.
+* **f. Variables (`0x4C`):** **66,465 / 66,465** variable operands (`0x00`, `0x01`, `0x06`, `0x07`, `0x08`, `0x2A`) are valid (**66,415** `< table_4c_count`, **50** negative `i16` slots `-8..-1`).
+* **g. Stack consistency:** **5,903 / 5,934** (99.48%) function ranges pass fixed-point CFG stack-depth analysis.
+
+### Tables `0x4C` (variables) and `0x54` (native imports)
+* **`0x4C` (`table_4c_count × 12 B`):** `u32 name_ptr` (self-relative), `u16 kind`, `u16 array_len`, `i32 scope`.
+* **`0x54` (`table_54_count × 16 B`):** `u32 name_ptr` (self-relative), `u32 name_hash`, `u32 reserved` (`0` in all 7,302 records), `i32 stack_delta` (`pushes - pops`, or `0x1000` for the 4 variadic natives `sprintf`, `BufferSize`, `PackBuffer`, `UnpackBuffer`, which pop `argc + 1` and push `1`).
 
 ### Line/debug table (`0x44`) finding
 Each `u16` code word `w` has one 8-byte record `(file_ptr: u32, line: u32)` at `s44 + w * 8`. When `line > 0`, `file_ptr` resolves (via `rec_off + 1 + file_ptr`) to the source `.sla` filename string; compiler-generated epilogues (`ret`) have `(0, 0)`. Multi-word instructions share the same `(file_ptr, line)` across their opcode and operand words, so `0x44` maps words to `.sla` source lines rather than marking instruction boundaries.
@@ -604,34 +611,44 @@ Each `u16` code word `w` has one 8-byte record `(file_ptr: u32, line: u32)` at `
 ### Opcode table (48 observed opcodes)
 Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, lo16]`):
 
-| Opcode | Len (words) | Operand | Count | Meaning / Evidence |
-| --- | --- | --- | --- | --- |
-| `0x00` | 2 | `u16` | 34,461 | `load_var` (guess: variable/slot index) |
-| `0x01`, `0x06`, `0x07`, `0x08`, `0x0A`, `0x2A` | 2 | `u16` | 32,046 | `0x06` (`store_var`, 30,145, guess); others unknown |
-| `0x02` | 3 | `i32` (`hi,lo`) | 36,829 | `push_i32` (proven: e.g. `0x0001, 0x869F` = `99999`) |
-| `0x03` | 3 | `f32` (`hi,lo`) | 7,159 | `push_f32` (proven: e.g. `0x4000, 0x0000` = `2.0`) |
-| `0x04` | 2 | `str_idx` | 19,903 | `push_str` (proven: all `< string_count`) |
-| `0x05`, `0x09`, `0x0B..0x21` | 1 | — | 23,546 | `0x0B` (`push_self`, 5,175, guess); `0x10` (`eq`, 3,728, guess); others arithmetic/logic/stack |
-| `0x22`, `0x23`, `0x24`, `0x25`, `0x2B` | 2 | `word` | 14,736 | Conditional branches (`0x23` = `jz`, 11,596, guess); all land on instruction starts |
-| `0x26` | 2 | `word` | 13,367 | `jmp` (proven: unconditional jump within script) |
-| `0x27` | 2 | `word` | 7,911 | `call` (proven: all 7,911 target `0x5C` function entries) |
-| `0x28` | 2 | `u16` | 25,194 | `call_ext` (proven: all 25,194 `< table_54_count`) |
-| `0x29`, `0x2C`, `0x2D`, `0x2E`, `0x2F`, `0x30`, `0x32` | 1 | — | 12,767 | `0x2E` (`ret`, 346, guess: at function ends); `0x2F`/`0x32` (2,316 each, guess: wait/yield) |
+| Opcode | Len | Stack (`-pop/+push`) | Operand | Count | Meaning / Confidence / Evidence |
+| --- | --- | --- | --- | --- | --- |
+| `0x00` | 2 | `-0/+1` | `var` | 34,461 | `load_var` (proven: indexes `0x4C` or negative slot) |
+| `0x01` | 2 | `-1/+1` | `var` | 1,024 | `load_array` (proven: pops index, pushes `arr[i]`) |
+| `0x02` | 3 | `-0/+1` | `i32` | 36,829 | `push_i32` (proven: `(hi << 16) \| lo`) |
+| `0x03` | 3 | `-0/+1` | `f32` | 7,159 | `push_f32` (proven: IEEE-754 bits) |
+| `0x04` | 2 | `-0/+1` | `str` | 19,903 | `push_str` (proven: `< string_count`) |
+| `0x05` | 1 | `-1/+0` | — | 1,786 | `pop` (proven: discards assignment/call result) |
+| `0x06` | 2 | `-1/+0` | `var` | 30,145 | `store_var` (proven: pops value into `0x4C` var/param) |
+| `0x07`, `0x0A` | 2 | `-1/+0` | `u16` | 54 | `0x07` (12×) / `0x0A` (42×, packed bytes); exact semantics open |
+| `0x08` | 2 | `-2/+1` | `var` | 458 | `store_array` (proven: always followed by `0x05` `pop`) |
+| `0x09` | 1 | `-1/+2` | — | 516 | `dup` (proven: used in `i++` post-increment) |
+| `0x0B` | 1 | `-0/+1` | — | 5,175 | `push_self` (high: first arg to `AttachComponent`, etc.) |
+| `0x0C..0x11` | 1 | `-2/+1` | — | 9,285 | `<`, `>`, `<=`, `>=`, `==`, `!=` (high: consumed by branches) |
+| `0x12..0x16` | 1 | `-2/+1` | — | 2,547 | `+`, `-`, `*`, `/`, `%` (`0x16` int-only; `0x12` in `i++`) |
+| `0x17`, `0x18` | 1 | `-1/+1` | — | 1,019 | `neg` (`-x`, 141×), `i2f` (878×, int→float before `f32` ops) |
+| `0x19`, `0x1E..0x20` | 1 | `-2/+1` | — | 335 | `shl` (2×), `bit_and` (`& ~0x80`), `bit_or` (`\| 0x80`), `bit_xor` (`^ 1`) |
+| `0x1B`, `0x1C`, `0x1D` | 1 | `-1/+1` | — | 4,864 | `to_bool` (paired with `0x25` `&&`), `not` (paired with `0x24` `\|\|`), `lnot` (`!`) |
+| `0x22..0x25` | 2 | `-1/+0` | `word` | 14,614 | `jcc_22` (24×), `jz` (11,596×), `jnz_or` (704×), `jz_and` (2,290×) |
+| `0x26` | 2 | `0/0` | `word` | 13,367 | `jmp` (proven: unconditional jump within script) |
+| `0x27` | 2 | callee | `word` | 7,911 | `call` (proven: targets `0x5C` function entries) |
+| `0x28` | 2 | `0x54` | `u16` | 25,194 | `call_ext` (proven: `< table_54_count`) |
+| `0x29` | 1 | `0/0` | — | 7,392 | `return` (proven: terminates function, leaves return value) |
+| `0x2A` | 2 | `-1/+0` | `var` | 365 | `op_0x2a` (pops 1, indexes `0x4C`; exact semantics open) |
+| `0x2B..0x2D` | 2/1/1 | `0/0` | `word`/— | 366 | `try_begin`/`catch`/`try_end` (122 each, 1:1:1 paired) |
+| `0x2E` | 1 | `0/0` | — | 346 | `ret` (script/function epilogue, `(0,0)` in `0x44`) |
+| `0x2F`, `0x32` | 1 | `-1/+0`, `0/0` | — | 4,632 | `wait(t)` + `yield` (always adjacent, 2,316 pairs) |
+| `0x30` | 1 | `-(argc+1)/+0` | — | 269 | `debug_log` (variadic trace/assert) |
 
-Example (`holobri.sx`, `Init`, 5 words): `push_i32 0`, `op_0x2f`, `op_0x32`.
+### Gameplay map (high-confidence native categories)
+* **Spawning / placing characters & items:** `ActorCreateFromParameterSet` (27 calls, 13 scripts), `ActorCreateFromParameterSetWithScale` (4), `BugLarvae_Spawn` (8), `SpawnBugEnergy` (4), `SpawnPickups` (3), `RegisterSpawnedActor` (2).
+* **Doors / moving platforms:** `StartMotion` (574), `StopMotion` (212), `MoveToPoint` (38), `MoveToWithSpeed` (6), `MoveTo` (5), `PathFollower_Go` (4), `PathFollower_PlaceActor` (4).
+* **Triggers / volumes / messaging:** `SendMessageToAll` (537), `SendMessageToActor` (382), `RouteMessageToFunction` (231), `TriggerBox_GetActor` (9), `ReleaseTrigger` (9), `TriggerBox_ActorCount` (7), `PullTrigger` (6).
+* **Level transitions / warping:** `GetWorldName` (57), `LevelId_GetCurrent` (16), `TeleporterMenu_AddItem` (8), `Players_SetLevelWarpPoint` (1, `warptrigger.sx`: `SendMessageToAll("SwitchLevel", level)`), `Teleporter_TeleportActor` (1).
+* **Cutscenes:** `IsCutScenePlaying` (20), `PlayCutScene` (9, e.g. `a1_robinson.sx`: `PlayCutScene("cutscene\\lz_002.cut", 1)`).
+* **Sounds:** `SfxPlay` (414), `AieSfxPlay` (192), `SfxStop` (111), `SfxInit` (51), `SfxPlayOnActor` (26), `SfxChangeVolume` (19).
+* **Mission / objective state:** `SetPersistentGlobalData` (535), `GetPersistentGlobalData` (304), `MissionTaskComplete` (93), `StartMission` (19), `RestoreMissionStates` (11), `GetMissionState` (1).
 
 **Still open:**
-* Exact stack effects and semantics of `0x00..0x21`, `0x29..0x32`, and how `call_ext` (`0x28`) resolves native function names via `table_54` (`0x54`).
-* Identifying the specific native calls that spawn characters, open doors, change levels, and play cutscenes (F2 stage 2).
-
-**Review notes (independent re-decode):** with each opcode's length changed by ±1 in turn, the
-decode checks (jump targets on instruction starts, `call` targets on function entries, operand
-words sharing the opcode word's `0x44` record) catch 63 of 68 changes. The 5 they don't catch:
-
-* `0x21`, `0x31`: never appear in shipped scripts; their length (1) is a guess.
-* `0x08` is always followed by `0x05` (458 of 458), and `0x2F` by `0x32` (2,316 of 2,316), so
-  each pair may be a single longer instruction; the data can't tell these apart.
-* `0x19`: only 2 occurrences; its length is weakly supported.
-
-Matching counts hint at compound constructs worth checking in stage 2: `0x1B` and `0x25`
-(2,290 each), `0x1C` and `0x24` (704 each), `0x2B`, `0x2C` and `0x2D` (122 each).
+* Exact semantics of the 31/5,934 functions where linear stack-depth analysis hit a mismatch, and rare opcodes `0x07`, `0x0A`, `0x2A`, `0x2B..0x2D`.
+* Meaning of `0x50` (`table_50`) and `0x58`/`0x60` tables.

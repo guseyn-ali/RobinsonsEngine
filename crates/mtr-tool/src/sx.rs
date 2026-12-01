@@ -31,6 +31,8 @@ pub enum SxCmd {
     },
     /// List every native engine function called across .sx scripts
     Natives { dir: PathBuf },
+    /// Find every script and function that mentions a given string
+    Xref { dir: PathBuf, name: String },
     /// Parse every .sx script under a directory and cross-check string names
     Scan { dir: PathBuf },
 }
@@ -256,6 +258,65 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                     scripts = s.scripts.len(),
                 );
             }
+        }
+        SxCmd::Xref { dir, name } => {
+            let mut sx_files = Vec::new();
+            collect_ext(&dir, "sx", &mut sx_files)?;
+            sx_files.sort();
+            let needle = name.to_lowercase();
+            let mut hits = 0usize;
+            for f in &sx_files {
+                let rel = f.strip_prefix(&dir).unwrap_or(f).display().to_string();
+                let bytes = read_file(f)?;
+                let sx = SxScript::parse(&bytes)?;
+                let mut matched_fns = Vec::new();
+                for fd in disassemble(&sx) {
+                    if let Ok(instrs) = fd.result {
+                        let mut found = Vec::new();
+                        if fd.name.to_lowercase().contains(&needle) {
+                            found.push(format!("fn:{}", fd.name));
+                        }
+                        for ins in instrs {
+                            match ins.operand {
+                                Operand::Str(idx) => {
+                                    if let Some(s) = sx.strings.get(idx as usize) {
+                                        if s.to_lowercase().contains(&needle) {
+                                            found.push(s.clone());
+                                        }
+                                    }
+                                }
+                                Operand::ExtCall(idx) => {
+                                    if let Some(nat) = sx.natives.get(idx as usize) {
+                                        if nat.name.to_lowercase().contains(&needle) {
+                                            found.push(format!("call {}", nat.name));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !found.is_empty() {
+                            found.sort();
+                            found.dedup();
+                            matched_fns.push((fd.name, found));
+                        }
+                    }
+                }
+                if !matched_fns.is_empty() {
+                    hits += matched_fns.len();
+                    println!("{rel}:");
+                    for (fname, strs) in matched_fns {
+                        println!("  fn {fname}: {}", strs.join(", "));
+                    }
+                } else if sx
+                    .strings
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&needle))
+                {
+                    println!("{rel}: (in string table only)");
+                }
+            }
+            println!("{hits} function matches for {name:?}");
         }
         SxCmd::Scan { dir } => {
             let mut sx_files = Vec::new();

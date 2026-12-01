@@ -518,6 +518,14 @@ pub fn pretty_function(
 
     let mut lines = Vec::new();
     let mut stack: Vec<(String, bool)> = Vec::new(); // (expr, already_emitted)
+                                                     // Leading store_var / op_0x07 at function entry pop caller-pushed parameters.
+    let param_count = instrs
+        .iter()
+        .take_while(|i| matches!(i.opcode, 0x0006 | 0x0007))
+        .count();
+    for i in (0..param_count).rev() {
+        stack.push((format!("arg{i}"), false));
+    }
     let mut clean = true;
 
     for (idx_i, ins) in instrs.iter().enumerate() {

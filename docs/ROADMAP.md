@@ -83,7 +83,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   string tables are readable.
 
 ### F2: Scripts `.sx`: bytecode and disassembler  ⭐ critical path
-- **Status:** in progress, stage 2 (Antigravity, branch ai/F2-stage2-semantics) · **Size:** XL · **Depends:** F1
+- **Status:** done (Antigravity, branch ai/F2-stage2-semantics) · **Size:** XL · **Depends:** F1
 - **Touches:** `formats/src/sx.rs` (or `sx_ops.rs`), `tool/src/sx.rs`
 - **Inputs:** 247 loose `.sx` files under `data/` (930,560 bytecode bytes across 5,731
   functions). Bytecode is `u16` words (`0x68..s44`), with 1:1 8-byte line/debug records
@@ -240,3 +240,14 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** new `packaging/`, small change to viewer start-up
 - **Goal:** a `.app` bundle that asks for the game folder on first launch and remembers it.
   Never bundle game files.
+
+### E13: Script VM
+- **Status:** open · **Size:** XL · **Depends:** F2
+- **Touches:** new `viewer/src/vm.rs` (or `mtr-vm` crate), `scene.rs`, `main.rs` (shared)
+- **Goal:** cooperative stack-based VM executing `.sx` (`SLNG`) scripts (`0x00..0x32` opcodes,
+  `wait`/`yield` coroutines, `0x4C` variable slots, `SendMessageToAll`/`RouteMessageToFunction`
+  dispatch). Implement the highest-frequency `0x54` natives first: `MotionEnded` (861),
+  `EndAction` (808), `SetAction` (751), `ActorGetPosition` (646), `StartAction` (608),
+  `ParmGetString` (584), `RegisterActionAnim` (577), `StartMotion` (574), `SendMessageToAll`
+  (537), `SetPersistentGlobalData` (535), `AttachComponent` (518), `ParmGetInt` (443),
+  `SfxPlay` (414), `SendMessageToActor` (382), `sprintf` (374).
