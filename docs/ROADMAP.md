@@ -242,7 +242,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   Never bundle game files.
 
 ### E13: Script VM
-- **Status:** done · **Size:** XL · **Depends:** F2
+- **Status:** VM done; level wiring partial (scripts picked by file name, effects only logged; see E14) · **Size:** XL · **Depends:** F2
 - **Touches:** new `crates/mtr-vm/`, `crates/mtr-tool/src/vm.rs`, `crates/mtr-viewer/src/scripts.rs`, `docs/vm.md`
 - **Goal:** cooperative stack-based VM executing `.sx` (`SLNG`) scripts (`0x00..0x32` opcodes,
   `wait`/`yield` coroutines, `0x4C` variable slots, `SendMessageToAll`/`RouteMessageToFunction`

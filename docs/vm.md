@@ -9,7 +9,7 @@
   - `ScriptInstance::new(name, &SxScript, self_handle)` initializes `0x4C` global/local slots and `0x5C` function map.
   - Entry point: every script begins at `word 0` (`<entry_0>` when unnamed, or the `0x5C` function at word 0 in 32 of 247 scripts).
   - Cooperative coroutines: `wait` (`0x2F`) suspends for `dt` seconds; `yield` (`0x32`) suspends until the next `step(dt)`.
-  - Calls and frames: supports `call` (`0x27`), `return` (`0x29`), `ret` (`0x2E`), negative `i16` parameter slots, `load_array`/`store_array` (`0x01`/`0x07`), and `i2f` (`0x0F`).
+  - Calls and frames: supports `call` (`0x27`), `return` (`0x29`), `ret` (`0x2E`), negative `i16` parameter slots, `load_array`/`store_array` (`0x01`/`0x08`), and `i2f` (`0x18`).
   - Approximate opcodes (`0x07`, `0x0A`, `0x2A..0x2D`): execute with their proven stack effects and increment `approximate_ops` instead of guessing semantics.
   - Faults: every bad jump, underflow, invalid var/string/native index, or step-limit overrun returns a `VmFault` (`script`, `function`, `word`, `FaultKind`) without panicking.
   - `ScriptWorld`: manages multiple `ScriptInstance`s and a `QueuedMessage` queue (`send_to_actor`, `send_to_all`, `step_all`) invoking registered `RouteMessageToFunction` handlers.
@@ -30,9 +30,11 @@ Stepping all 247 `.sx` scripts for 600 frames at `1/30` s (`20` s virtual time):
 
 ## Viewer integration (`--scripts`)
 
-`crates/mtr-viewer/src/scripts.rs` loads `<game>/data/scripts/<level>.sx` and matching cast `.sx` scripts when `--scripts` is passed, registers scene placeholders and cast members in `WorldHost`, and steps `ScriptWorld` each frame (logging `StartMotion`, `StartAction`, `Speak`, `PlaySfx`). Without `--scripts`, the viewer behaves identically to baseline.
+`crates/mtr-viewer/src/scripts.rs` loads `<game>/data/scripts/<level>.sx` and cast `.sx` scripts whose file name matches a cast member (a name-matching guess: how the game assigns scripts to placed objects is not yet known, so e.g. `a1_robinson` loads 3 scripts for 166 placed objects) when `--scripts` is passed, registers scene placeholders and cast members in `WorldHost`, and steps `ScriptWorld` each frame (logging `StartMotion`, `StartAction`, `Speak`, `PlaySfx`). Without `--scripts`, the viewer behaves identically to baseline.
 
 ## Still open
+
+- **Which script each placed object runs:** not found yet. Until it is, doors, triggers and most props run no script.
 
 - **Hook actions into live viewer rendering/audio:** wire `HostAction::StartMotion`, `ActorHidden`, `PlaySfx`, and `ActorSetPosition` to `CastMember` poses, visibility, and `rodio` SFX playback.
 - **`.var` / `0x209` parameter preloading:** populate `WorldHost::params` from level/character `.var` files so `ParmGet*` returns real configured values instead of defaults.
