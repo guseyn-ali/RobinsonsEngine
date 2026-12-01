@@ -1,0 +1,369 @@
+//! Host interface and native signature table for `.sx` scripts.
+
+use std::collections::BTreeMap;
+
+use crate::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    Proven,
+    High,
+    Heuristic,
+    Guess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetType {
+    Int,
+    Float,
+    Str,
+    Handle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSig {
+    /// `None` means variadic (`stack_delta == 0x1000`, `argc` pushed last).
+    pub arity: Option<usize>,
+    pub ret: usize,
+    pub ret_types: &'static [RetType],
+    pub confidence: Confidence,
+    pub note: &'static str,
+}
+
+const RET_NONE: &[RetType] = &[];
+const RET_INT: &[RetType] = &[RetType::Int];
+const RET_FLOAT: &[RetType] = &[RetType::Float];
+const RET_STR: &[RetType] = &[RetType::Str];
+const RET_HANDLE: &[RetType] = &[RetType::Handle];
+const RET_VEC3: &[RetType] = &[RetType::Float, RetType::Float, RetType::Float];
+
+/// Looks up a native's `(arity, ret)` signature, falling back to `stack_delta` heuristics.
+pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
+    let explicit = match name {
+        "MotionEnded" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "bool result used in branches (861 sites)",
+        )),
+        "EndAction" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void (delta -2, never consumed)",
+        )),
+        "SetAction" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void (delta -1, never consumed)",
+        )),
+        "ActorGetPosition" | "ActorGetVelocity" => Some((
+            Some(1),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops 1 actor, pushes 3 floats (delta +2)",
+        )),
+        "StartAction" => Some((Some(2), 0, RET_NONE, Confidence::High, "void (delta -2)")),
+        "ParmGetString" => Some((
+            Some(1),
+            1,
+            RET_STR,
+            Confidence::High,
+            "pops key str, pushes string (delta 0)",
+        )),
+        "RegisterActionAnim" => Some((Some(5), 0, RET_NONE, Confidence::High, "void (delta -5)")),
+        "StartMotion" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(name, flags, blend) (delta -3)",
+        )),
+        "SendMessageToAll" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(msg, data) (delta -2)",
+        )),
+        "SetPersistentGlobalData" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(key, val) (delta -2)",
+        )),
+        "AttachComponent" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(actor, comp) (delta -2)",
+        )),
+        "ParmGetInt" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops key str, pushes int (delta 0)",
+        )),
+        "SfxPlay" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void(name) (delta -1)",
+        )),
+        "SendMessageToActor" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(actor, msg, data) (delta -3)",
+        )),
+        "sprintf" | "BufferSize" | "PackBuffer" | "UnpackBuffer" => Some((
+            None,
+            1,
+            RET_STR,
+            Confidence::Proven,
+            "variadic (0x1000), pops argc+1, pushes 1",
+        )),
+        "ActionInProgress" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "bool result (delta 0)",
+        )),
+        "ParmGetFloat" => Some((
+            Some(1),
+            1,
+            RET_FLOAT,
+            Confidence::High,
+            "pops key str, pushes float (delta 0)",
+        )),
+        "GameTime" => Some((
+            Some(0),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "0-arg float (delta +1)",
+        )),
+        "AnimFrame" => Some((Some(1), 1, RET_INT, Confidence::High, "int frame (delta 0)")),
+        "GetPersistentGlobalData" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops key str, pushes value (delta 0)",
+        )),
+        "Vector3Sub" | "Vector3Add" | "Vector3Cross" => Some((
+            Some(6),
+            3,
+            RET_VEC3,
+            Confidence::High,
+            "pops two vec3s (6), pushes vec3 (3) (delta -3)",
+        )),
+        "Vector3Scale" => Some((
+            Some(4),
+            3,
+            RET_VEC3,
+            Confidence::High,
+            "pops vec3+scalar (4), pushes vec3 (3) (delta -1)",
+        )),
+        "Vector3Normalize" => Some((
+            Some(3),
+            3,
+            RET_VEC3,
+            Confidence::High,
+            "pops vec3 (3), pushes vec3 (3) (delta 0)",
+        )),
+        "Vector3Length" | "Vector3LengthSquared" => Some((
+            Some(3),
+            1,
+            RET_FLOAT,
+            Confidence::High,
+            "pops vec3 (3), pushes float (1) (delta -2)",
+        )),
+        "MotionExists" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "bool result (delta 0)",
+        )),
+        "GetRandomReal" => Some((
+            Some(2),
+            1,
+            RET_FLOAT,
+            Confidence::High,
+            "pops min, max (2), pushes float (1) (delta -1)",
+        )),
+        "GetRandomInt" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops min, max (2), pushes int (1) (delta -1)",
+        )),
+        "RouteMessageToFunction" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(msg, fn_name) (delta -2)",
+        )),
+        "Players_GetActor" | "Players_GetAvatar" => Some((
+            Some(1),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "pops index (1), pushes handle (1) (delta 0)",
+        )),
+        "PlayCutScene" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "void(path, flags) (delta -2)",
+        )),
+        "IsCutScenePlaying" => Some((
+            Some(0),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "0-arg bool (delta +1)",
+        )),
+        "GetWorldName" => Some((
+            Some(0),
+            1,
+            RET_STR,
+            Confidence::Proven,
+            "0-arg string (delta +1)",
+        )),
+        _ => None,
+    };
+
+    if let Some((arity, ret, ret_types, confidence, note)) = explicit {
+        return NativeSig {
+            arity,
+            ret,
+            ret_types,
+            confidence,
+            note,
+        };
+    }
+
+    if stack_delta == 0x1000 {
+        return NativeSig {
+            arity: None,
+            ret: 1,
+            ret_types: RET_STR,
+            confidence: Confidence::Proven,
+            note: "variadic (0x1000)",
+        };
+    }
+    if stack_delta >= 2 {
+        let ret = if stack_delta == 2 {
+            3
+        } else {
+            stack_delta as usize
+        };
+        let arity = ret - stack_delta as usize;
+        return NativeSig {
+            arity: Some(arity),
+            ret,
+            ret_types: if ret == 3 { RET_VEC3 } else { RET_INT },
+            confidence: Confidence::Heuristic,
+            note: "from stack_delta >= 2",
+        };
+    }
+    if stack_delta == 1 {
+        return NativeSig {
+            arity: Some(0),
+            ret: 1,
+            ret_types: RET_INT,
+            confidence: Confidence::Heuristic,
+            note: "from stack_delta == +1",
+        };
+    }
+    if stack_delta == 0 {
+        return NativeSig {
+            arity: Some(1),
+            ret: 1,
+            ret_types: RET_INT,
+            confidence: Confidence::Heuristic,
+            note: "from stack_delta == 0",
+        };
+    }
+    NativeSig {
+        arity: Some((-stack_delta) as usize),
+        ret: 0,
+        ret_types: RET_NONE,
+        confidence: Confidence::Heuristic,
+        note: "from stack_delta < 0",
+    }
+}
+
+pub trait Host {
+    fn call_native(
+        &mut self,
+        caller: u32,
+        name: &str,
+        args: &[Value],
+        sig: &NativeSig,
+    ) -> Result<Vec<Value>, String>;
+}
+
+/// Default host that counts native calls, optionally logs them, and returns typed defaults.
+#[derive(Debug, Default)]
+pub struct StubHost {
+    pub calls: BTreeMap<String, usize>,
+    pub total_calls: usize,
+    pub record_log: bool,
+    pub log: Vec<String>,
+}
+
+impl StubHost {
+    pub fn new(record_log: bool) -> Self {
+        Self {
+            record_log,
+            ..Self::default()
+        }
+    }
+}
+
+impl Host for StubHost {
+    fn call_native(
+        &mut self,
+        caller: u32,
+        name: &str,
+        args: &[Value],
+        sig: &NativeSig,
+    ) -> Result<Vec<Value>, String> {
+        *self.calls.entry(name.to_owned()).or_default() += 1;
+        self.total_calls += 1;
+        if self.record_log {
+            let arg_list: Vec<String> = args.iter().map(|v| format!("{v}")).collect();
+            self.log
+                .push(format!("[{caller:#x}] {name}({})", arg_list.join(", ")));
+        }
+        let mut out = Vec::with_capacity(sig.ret);
+        for i in 0..sig.ret {
+            let ty = sig.ret_types.get(i).copied().unwrap_or(RetType::Int);
+            let val = match ty {
+                RetType::Int => Value::Int(0),
+                RetType::Float => Value::Float(0.0),
+                RetType::Str => Value::Str(String::new()),
+                RetType::Handle => Value::Handle(0),
+            };
+            out.push(val);
+        }
+        Ok(out)
+    }
+}

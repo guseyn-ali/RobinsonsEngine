@@ -1,13 +1,15 @@
 //! Cooperative bytecode VM for Meet the Robinsons `.sx` (`SLNG`) scripts.
 
+pub mod natives;
 pub mod value;
 
 use std::collections::BTreeMap;
 
-use mtr_formats::sx::SxScript;
+use mtr_formats::sx::{NativeImport, SxScript};
 use mtr_formats::sx_ops::{code_words, opcode_info};
 use thiserror::Error;
 
+pub use natives::{Host, StubHost};
 pub use value::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub enum FaultKind {
     InvalidArrayIndex { index: u16, array_idx: i32 },
     InvalidString { index: u16 },
     InvalidNative { index: u16 },
+    NativeError { name: String, message: String },
     UnknownOpcode { opcode: u16 },
     TruncatedOpcode { opcode: u16 },
     StepLimitExceeded { steps: usize },
@@ -53,6 +56,7 @@ pub struct ScriptInstance {
     pub self_handle: u32,
     words: Vec<u16>,
     strings: Vec<String>,
+    natives: Vec<NativeImport>,
     func_names: BTreeMap<usize, String>,
     vars: Vec<Vec<Value>>,
     neg_slots: [Value; 16],
@@ -84,6 +88,7 @@ impl ScriptInstance {
             self_handle,
             words,
             strings: script.strings.clone(),
+            natives: script.natives.clone(),
             func_names,
             vars,
             neg_slots: std::array::from_fn(|_| Value::Int(0)),
@@ -199,7 +204,12 @@ impl ScriptInstance {
     }
 
     /// Advances the coroutine by `dt` seconds, executing at most `max_steps` instructions.
-    pub fn step(&mut self, dt: f32, max_steps: usize) -> Result<ExecState, VmFault> {
+    pub fn step(
+        &mut self,
+        dt: f32,
+        max_steps: usize,
+        host: &mut dyn Host,
+    ) -> Result<ExecState, VmFault> {
         if matches!(self.state, ExecState::Finished | ExecState::Faulted) {
             return Ok(self.state);
         }
@@ -415,8 +425,31 @@ impl ScriptInstance {
                     self.pc = target;
                 }
                 0x0028 => {
-                    // Host call stubbed in M1; M2 adds the Host trait.
-                    return Err(self.fault(pc, FaultKind::InvalidNative { index: w1 }));
+                    let Some(nat) = self.natives.get(w1 as usize).cloned() else {
+                        return Err(self.fault(pc, FaultKind::InvalidNative { index: w1 }));
+                    };
+                    let sig = natives::signature(&nat.name, nat.stack_delta);
+                    let arity = match sig.arity {
+                        Some(n) => n,
+                        None => self.pop(pc)?.as_i32().max(0) as usize,
+                    };
+                    let mut args = Vec::with_capacity(arity);
+                    for _ in 0..arity {
+                        args.push(self.pop(pc)?);
+                    }
+                    args.reverse();
+                    let results = host
+                        .call_native(self.self_handle, &nat.name, &args, &sig)
+                        .map_err(|message| {
+                            self.fault(
+                                pc,
+                                FaultKind::NativeError {
+                                    name: nat.name.clone(),
+                                    message,
+                                },
+                            )
+                        })?;
+                    self.stack.extend(results);
                 }
                 0x0029 | 0x002E => {
                     let frame = self.frames.pop();
@@ -592,8 +625,12 @@ mod tests {
         words[17] = 35;
         let sx = make_script(&words, vec![var("sum"), var("i")]);
         let mut vm = ScriptInstance::new("test.sx", &sx, 1);
+        let mut host = StubHost::default();
         vm.start_at(0, "Main", &[]);
-        assert_eq!(vm.step(0.0, 10_000).unwrap(), ExecState::Finished);
+        assert_eq!(
+            vm.step(0.0, 10_000, &mut host).unwrap(),
+            ExecState::Finished
+        );
         assert_eq!(vm.var(0), Some(&Value::Int(10)));
         assert_eq!(vm.var(1), Some(&Value::Int(5)));
     }
@@ -619,20 +656,25 @@ mod tests {
         ];
         let sx = make_script(&words, vec![var("x"), var("res")]);
         let mut vm = ScriptInstance::new("test.sx", &sx, 1);
+        let mut host = StubHost::default();
         vm.start_at(0, "Main", &[]);
-        assert_eq!(vm.step(0.0, 1000).unwrap(), ExecState::Suspended);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Suspended);
         assert_eq!(vm.var(1), Some(&Value::Int(6)));
-        assert_eq!(vm.step(0.25, 1000).unwrap(), ExecState::Suspended);
-        assert_eq!(vm.step(0.30, 1000).unwrap(), ExecState::Finished);
+        assert_eq!(
+            vm.step(0.25, 1000, &mut host).unwrap(),
+            ExecState::Suspended
+        );
+        assert_eq!(vm.step(0.30, 1000, &mut host).unwrap(), ExecState::Finished);
     }
 
     #[test]
     fn faults_cleanly_on_underflow_bad_jump_and_bad_var() {
+        let mut host = StubHost::default();
         let sx1 = make_script(&[0x0005], vec![]);
         let mut vm1 = ScriptInstance::new("a.sx", &sx1, 1);
         vm1.start_at(0, "Main", &[]);
         assert!(matches!(
-            vm1.step(0.0, 10).unwrap_err().kind,
+            vm1.step(0.0, 10, &mut host).unwrap_err().kind,
             FaultKind::StackUnderflow { .. }
         ));
 
@@ -640,7 +682,7 @@ mod tests {
         let mut vm2 = ScriptInstance::new("b.sx", &sx2, 1);
         vm2.start_at(0, "Main", &[]);
         assert!(matches!(
-            vm2.step(0.0, 10).unwrap_err().kind,
+            vm2.step(0.0, 10, &mut host).unwrap_err().kind,
             FaultKind::InvalidJump { target: 999 }
         ));
 
@@ -648,8 +690,35 @@ mod tests {
         let mut vm3 = ScriptInstance::new("c.sx", &sx3, 1);
         vm3.start_at(0, "Main", &[]);
         assert!(matches!(
-            vm3.step(0.0, 10).unwrap_err().kind,
+            vm3.step(0.0, 10, &mut host).unwrap_err().kind,
             FaultKind::InvalidVar { index: 42 }
         ));
+    }
+
+    #[test]
+    fn invokes_stub_host_for_native_calls() {
+        use mtr_formats::sx::NativeImport;
+        let mut sx = make_script(
+            &[
+                0x0002, 0x0000, 0x0001, // push 1
+                0x0002, 0x0000, 0x0002, // push 2
+                0x0028, 0x0000, // call_ext GetRandomInt (delta -1 -> arity 2, ret 1)
+                0x0006, 0x0000, // store var 0
+                0x002E, // ret
+            ],
+            vec![var("r")],
+        );
+        sx.natives.push(NativeImport {
+            name: "GetRandomInt".to_owned(),
+            name_hash: 0,
+            reserved: 0,
+            stack_delta: -1,
+        });
+        let mut vm = ScriptInstance::new("nat.sx", &sx, 1);
+        let mut host = StubHost::new(true);
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 100, &mut host).unwrap(), ExecState::Finished);
+        assert_eq!(host.calls.get("GetRandomInt"), Some(&1));
+        assert_eq!(host.log, vec!["[0x1] GetRandomInt(1, 2)"]);
     }
 }
