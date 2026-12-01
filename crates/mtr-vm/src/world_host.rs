@@ -84,6 +84,10 @@ pub enum HostAction {
         actor: u32,
         motion: String,
     },
+    LoadMotion {
+        actor: u32,
+        mdb_path: String,
+    },
     ActorHidden {
         actor: u32,
         hidden: bool,
@@ -888,6 +892,19 @@ impl Host for WorldHost {
             "GetCurrentWorldID" => {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Int(0)]
+            }
+            "ActorLoadMotion" => {
+                self.record_call(name, ImplKind::Real);
+                let (actor, path) = if args.len() >= 3 {
+                    (args[0].as_handle(), args[1].as_str())
+                } else {
+                    (caller, args.first().map(Value::as_str).unwrap_or_default())
+                };
+                self.pending_actions.push(HostAction::LoadMotion {
+                    actor,
+                    mdb_path: path,
+                });
+                Vec::new()
             }
             "SetProceduralPosition" => {
                 self.record_call(name, ImplKind::Real);

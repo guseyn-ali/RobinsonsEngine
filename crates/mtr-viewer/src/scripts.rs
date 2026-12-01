@@ -418,6 +418,18 @@ impl ScriptRuntime {
                         format!("scripts: StartMotion({who}, {motion:?})"),
                     );
                 }
+                HostAction::LoadMotion { actor, mdb_path } => {
+                    let who = self
+                        .host
+                        .actors
+                        .get(&actor)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "actor".into());
+                    self.log_once(
+                        format!("loadmotion:{who}:{mdb_path}"),
+                        format!("scripts: ActorLoadMotion({who}, {mdb_path:?})"),
+                    );
+                }
                 HostAction::SetWarpPoint { warp_name } => {
                     println!("scripts: SetLevelWarpPoint({warp_name:?})");
                     self.last_warp_point = Some(warp_name);
