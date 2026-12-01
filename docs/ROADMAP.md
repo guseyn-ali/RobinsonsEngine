@@ -139,7 +139,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   and death surfaces in the viewer's collision view.
 
 ### F9: Material and render-group flags
-- **Status:** open · **Size:** M
+- **Status:** open (group flag `0x08` = single-sided, proven in E20 K14) · **Size:** M
 - **Touches:** `formats/src/material.rs`, `formats/src/mesh.rs`
 - **Goal:** the layer flag bytes, the colour word, environment-map layers, render-group flags,
   and the mesh `list1` records. Cross-check with the `.AuxImageAttr` text files (`TwoSidedFaces`,
@@ -152,9 +152,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   model header flags.
 
 ### F11: Cutscenes `.cut`
-- **Status:** format done (Claude, branch ai/F11-cutscenes): container, timeline, curves and
-  animations of all 47 files parse with 0 problems (`mtr cut scan`). Some timeline keys still
-  unnamed; see docs/formats.md. Playback is E11.
+- **Status:** format + channels done (Claude F11; Antigravity E20): container, timeline, curves and
+  animations of all 47 files parse with 0 problems (`mtr cut scan` / `mtr cut check`); curve
+  channels (`1–3` pos, `4–7` Euler-rad / quat×100, `8–10` scale, `12` FOV), `0x21`/`0x3C`/`0x1D`,
+  kinds `10`/`11`, and `common.hog` sound mapping proven. Remaining unnamed header/track keys listed
+  in `docs/formats.md`.
 - **Touches:** `crates/mtr-formats/src/cut.rs`, `crates/mtr-tool/src/cut.rs`
 - **Inputs:** `data/cutscene/` (46 `.cut`), `data/CutPreview.cut`.
 
@@ -233,7 +235,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** blocked · **Depends:** F12, F14
 
 ### E11: Cutscene player
-- **Status:** open (F11 format done) · **Depends:** F11, F13 (only for Bink movies)
+- **Status:** needs owner check (implemented in E20: `CutscenePlayer`, `--cut`, `PlayCutScene`/`IsCutScenePlaying`, `0x0100` character posing, `common.hog` sounds, `Enter` skip; needs in-window check; Bink FMVs remain F13) · **Depends:** F11, F13 (only for Bink movies)
 - **Goal:** play a `.cut` from `PlayCutScene`: camera from its curves/lens, characters from the
   cut's own animations, sounds and script messages at their times; check the camera curve
   channels (guessed 1–3 position, 4–6 rotation, 30 field of view) by eye.
@@ -290,3 +292,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Goal:** Replace the viewer's simple chase camera with the game's camera driven by camera volumes, camera paths (`0x203`/`0x210`), named camera actors, and camera/path natives; fix E18 review loose ends (`.dba` via `Dbl::parse`, magnifier model & empty sound name checks, house-style docs).
 - **Progress:** K1–K12 done (all 4 phases complete: E18 loose ends fixed, `mtr camera survey`, `0x210` B-spline basis verified, `Path_*`/`PathFollower_*` natives, `GameCamera` follow/volumes/path/scripted/queries/shake/controls/`--cam`, docs & final verification)
 - **K13 (Claude, review fixes):** `0x210` periodic flag decoded (43 closed paths had been evaluated with "degree 35"); exact `0x203`↔`0x210` check replaces the basis-comparison table; `PathFollower` loops on closed paths; `pathfollowercam.sx` cameras now start only on `ActorActivatePathFollowerCam`, stationary ones at their own node and path ones on their `path_name` curve (before, every `SetPathCam*` call put the camera on the level's first path); camera shake now applies on every camera mode, not just follow; screenshot mode applies camera events without `--walk`.
+
+### E20: Cutscene player + Prometheus arena camera
+- **Status:** done (Antigravity, branch ai/E20-cutscene-player; needs owner in-window check) · **Size:** XL · **Depends:** E19, F11
+- **Touches:** `crates/mtr-viewer/src/{cutscene(new),main,scripts,gamecam,cast,sfx,scene}.rs`, `crates/mtr-tool/src/cut.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/*`
+- **Goal:** `PlayCutScene("cutscene\\xxx.cut")` plays `.cut` cutscenes in `mtr-viewer` (camera curves, character `0x0100` animations at tracked positions, sounds and script messages at their times, restoring the game when done), plus fix the `a2_prometheus` General arena camera.
+- **Progress:** K1–K12 done (all 5 phases complete: cutscene survey, curve channels/rotations/FOV, `CutscenePlayer` + `--cut` + `0x0100` posing + `common.hog` sounds + VM `PlayCutScene`/`IsCutScenePlaying`, bulk check 47/47 + 6 renders, `a2_prometheus` `General` arena camera fix, docs).
+- **K14 (Claude, review fixes):** back-face culling on render-group flag `0x08` (the Lazlo cutscene showed only a wall without it; mirrored nodes get reversed triangles); bones matched by `anim::bone_key` (lower-case, first 15 characters: clip bones found in their skeleton 24.7 % → 88.2 % by the right measure); `mtr cut check` finds the game root itself and reports clip-bone coverage; K2 rotation order and quaternion scale, and K10's General-camera rule, now marked as guesses with their evidence; 2 new clippy warnings fixed.

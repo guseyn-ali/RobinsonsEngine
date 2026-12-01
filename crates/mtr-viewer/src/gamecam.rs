@@ -269,9 +269,7 @@ impl GameCamera {
             }
             CameraEvent::SetGeneralCam { eye, target } => {
                 self.general_pose = Some((eye, target));
-                if matches!(self.scripted, ScriptedMode::General { .. }) {
-                    self.scripted = ScriptedMode::General { eye, target };
-                }
+                self.scripted = ScriptedMode::General { eye, target };
             }
             CameraEvent::SetBossCamTargetPos(pos) => {
                 self.boss_target = pos;
@@ -357,35 +355,6 @@ impl GameCamera {
     }
 
     fn step_base(&mut self, dt: f32, play: &Play, fov_deg: f32) {
-        match self.scripted {
-            ScriptedMode::General { eye, target } | ScriptedMode::Named { eye, target } => {
-                self.view = CamView {
-                    eye,
-                    target,
-                    fov_deg,
-                };
-                return;
-            }
-            ScriptedMode::Boss => {
-                let focus = play.focus();
-                let target = self.boss_target.map(Vec3::from).unwrap_or(focus);
-                let dir = (target - focus).normalize_or_zero();
-                let back = if dir.length_squared() > 1e-6 {
-                    dir
-                } else {
-                    forward_from_yaw_pitch(self.yaw, 0.0)
-                };
-                let wanted = focus - back * self.boss_distance + Vec3::Y * 1.4;
-                let eye = pull_in_eye(focus, wanted, |a, b| play.world.ray(a, b));
-                self.view = CamView {
-                    eye: eye.to_array(),
-                    target: target.to_array(),
-                    fov_deg,
-                };
-                return;
-            }
-            ScriptedMode::None => {}
-        }
         if let Some(pc) = &mut self.path_cam {
             let target = pc
                 .target_point
@@ -426,6 +395,35 @@ impl GameCamera {
                 self.path_cam = None;
             }
             return;
+        }
+        match self.scripted {
+            ScriptedMode::General { eye, target } | ScriptedMode::Named { eye, target } => {
+                self.view = CamView {
+                    eye,
+                    target,
+                    fov_deg,
+                };
+                return;
+            }
+            ScriptedMode::Boss => {
+                let focus = play.focus();
+                let target = self.boss_target.map(Vec3::from).unwrap_or(focus);
+                let dir = (target - focus).normalize_or_zero();
+                let back = if dir.length_squared() > 1e-6 {
+                    dir
+                } else {
+                    forward_from_yaw_pitch(self.yaw, 0.0)
+                };
+                let wanted = focus - back * self.boss_distance + Vec3::Y * 1.4;
+                let eye = pull_in_eye(focus, wanted, |a, b| play.world.ray(a, b));
+                self.view = CamView {
+                    eye: eye.to_array(),
+                    target: target.to_array(),
+                    fov_deg,
+                };
+                return;
+            }
+            ScriptedMode::None => {}
         }
         let desired = self.desired_follow();
         if dt > 0.0 {

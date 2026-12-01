@@ -163,6 +163,12 @@ Structure:
     format record*.
   - **Render groups (32 bytes each):** flags, an unknown word, `100.0f`, and a material
     index into the file's `0x67` list. A draw's group field selects one.
+  - ✅ **Group flag `0x08` = single-sided (cull back faces).** Set on 32,144 of 50,487 level
+    draws (27 levels). Proven by eye on `lz_fly.cut`, whose camera sits behind a one-sided
+    wall of `a1_robinson`: drawn two-sided the whole shot is that wall; with back faces
+    culled it shows Lazlo flying past; culling front faces instead still shows the wall. 50
+    such draws sit on 34 mirroring nodes (negative determinant), whose triangles the viewer
+    reverses so the visible side survives. Other group flag bits (`0x02`, `0x04`) are ❓.
   - **Bone palettes (skinned parts):** count at `P+0x2C`, list at `P+0x30`. Each entry is
     `{u32 count, u32 offset}`, pointing at `{u8 bone, u8 slot}` pairs with slots 0, 1, 2… in order.
     A draw's palette field selects one. See "Skinning" below.
@@ -383,7 +389,30 @@ always `0x0403`, `0x0092`, `0x0100`, in that order.
 **`0x0100` animation ✅.** Same layout as `.mdb` chunk `0x100`; the existing reader parses all
 47. One animation per animated character (157 in all, 1–3 per file), named `<cut>_<character>`
 or after a motion (`AR_801_Stanley`, `_001_WilburAllB`, `lbur_motion_run`; names keep the last
-15 characters).
+15 characters). All animations in a `.cut` share `set.bones`, while each `Animation` holds only
+that character's `tracks`. Bone names match the model's skeleton by `anim::bone_key`: lower-case
+and the first 15 characters, because skeleton names (chunk `0x23`) are stored lower-case and cut
+to 15 characters while clip bone names keep their case and run to 16 (`lowereyelid1Righ`).
+With that rule **88.2 %** of a clip's animated bones are found in its model's skeleton (mean over
+90 resolved character tracks, range 31–100 %; 9 tracks at 100 %). Whole-name, case-sensitive
+matching found far fewer (e.g. `ar_001.cut` Wilbur: 64 of 193, vs 156 of 193 now). The rest are
+mostly face bones whose names differ between clip and rig (`BrowLeft1` vs `uppereyelidleft`) and
+props carried in the clip (`album`, `bag`, `camera`) ❓.
+
+**Character placement & open keys (proven across 47 `.cut` files):**
+* `MainCharacter` / `EnvironmentalActor` track positions sit directly in **level world coordinates**
+  (e.g. `lz_fly.cut` `unclelazlo` lands at `(19.31, 7.49, -23.39)` next to `A1_robinson` node `(21.00, 8.34, -23.95)`;
+  `gs_can.cut` `unclegaston` stands at `(-38.84, -0.11, 4.02)` near node `(-37.68, 0.47, 8.70)`).
+* `0x0F` `model_name=` resolves to `data_dx/{characters,avatars,objects}/*.DBL` for all shipped
+  cutscenes (only `CutPreview.cut`'s `characters\carl_hi` is absent; `carl_low.DBL` exists). Tracks
+  without `model_name=` use the level actor (`MainCharacter` → `wilbur_low`, `EnvironmentalActor` →
+  `0x0D` instance name).
+* `0x21` (kind 12): `1` in all 44 Euler-radian `Camera` tracks, `2` in all 3 quaternion `Camera` tracks.
+* `0x3C` (kind 3): animation playback speed (`1.0` in 157/192 clips, `0.47..2.40` in 35/192).
+* `0x1D` (kind 3): `0` in 191/192 clips, `1` in 1/192 (loop flag).
+* `0x14` (track): track category/flags (`0`: 54, `3`: 3, `4`: 1, `6`: 19, `7`: 90, `8`: 1, `10`: 40).
+* Kinds `10` / `11`: show/activate (`114`: 71 `EnvironmentalActor`, 42 `MainCharacter`, 1 `ParticleEmitter`)
+  and hide/deactivate (`8`: 6 `EnvironmentalActor`, 1 `MainCharacter`, 1 `ParticleEmitter`).
 
 **`0x0092` curves ✅ (layout), evaluation 🔍.** A `u16` count, `u16` 1, then `u32` offsets
 (`offs[0] = 4 + 4·count`). Each curve is `char[16]` name (last 15 characters of the channel
@@ -418,13 +447,33 @@ Track types: Camera 47, EnvironmentalActor 66, MainCharacter 41, TextPoint 34, S
 Trigger 5, ParticleEmitter 1. Proven: track count = `0x02` (47/47), every track closed by
 `0x08` (208/208). Element times lie in `[0, duration]` and never decrease in 207/208 tracks.
 Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound files: 14.
-Channel numbers on curve links look like 1–3 position, 4–6 rotation, 30 field of view (camera
-`_30` holds 34.5) — **guess** until playback shows it.
 
-**Still open:** keys `0x01`, `0x05`, `0x0E`, `0x14`, `0x1D`, `0x21`, `0x22`, `0x27`–`0x2A`,
-`0x2D`–`0x36`, `0x3A`, `0x3C`; rotation's 4 values and the curve channel numbering; element
-kinds 10/11; how 0x0100 bone names map onto each character's skeleton; how `.cut` sound names
-map to the sound banks (F7).
+**Curve channels & rotation (47 `.cut` files; what is proven and what is not is marked):**
+* Channels `1–3` = position `(X, Y, Z)` (matches kind-6 `0x17..0x19` at `t=0` in 151/152 curved tracks; only `ar_sphere.cut:ParticleEmitter` differs).
+* ✅ Channels `4–6` (+ `7` when present) hold the same rotation values as the kind-8 element
+  (`0x17..0x1A`) at `t = 0`, exactly, in all 47 `Camera`, 63 `EnvironmentalActor` and 41
+  `MainCharacter` tracks. This proves which channels are rotation; it says nothing about how to
+  interpret the numbers, which are the same values stored twice.
+  * 🔍 Without channel `7` (44/47 `Camera` tracks, `0x1A = 0`): Euler angles in radians, applied in
+    `YXZ` order with `+Z` forward. The order was chosen **by eye** (the six cutscene shots in this
+    section frame their subjects), not proven numerically.
+  * 🔍 With channel `7` (3/47 `Camera` tracks — `gg_001`, `st_107`, `wm_001` — and all 104 curved
+    character tracks): a quaternion `(x, y, z, w)` scaled by about 100. Of the 105 kind-8 values
+    on such tracks, 95 have length 100.0 (±1 %); 10 do not (98.0 to 280.2, e.g. `ar_801.cut`
+    280.2, `old_02.cut` 165.8, `sub_boss2.cut` 159.9). The viewer normalizes them; why those 10
+    differ is ❓.
+* Channels `8–10` = scale `(sx, sy, sz)` (`1.0` in sampled tracks; 17 `EnvironmentalActor`, 24 `MainCharacter`).
+* Channel `12` = camera FOV in degrees (matches kind-12 `0x1E` at `t=0` in 26/26 tracks with `0.000000` max error; channel `30` does not appear).
+
+**Bulk verification (`mtr cut check`, all 47 `.cut` files):**
+* **Cameras:** `47 / 47` finite across `t = 0, duration/2, duration`; FOV range `[20.0°, 70.0°]`.
+* **Explicit `model_name=`:** `16 / 17` distinct paths resolve in `data_dx/{characters,avatars,objects}/` (only `CutPreview.cut`'s `characters\carl_hi` is absent; `carl_low.DBL` exists).
+* **`0x0100` clip bones found in the model's skeleton:** 31–100 %, mean 88.2 % over 90 resolved character tracks (matched with `anim::bone_key`). `mtr cut check` takes `data/` or `data/cutscene/` and finds the game root by looking for `data_dx` above it.
+* **Sounds:** `12 / 14` resolve to `<stem>.OGG` in `data_dx/stream/common.hog` (`convTest.wav`, `lab_explode` absent).
+
+**Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`.
+(Euler `YXZ` with `+Z` forward chosen by eye from `gs_can.cut`, `lz_002.cut`, `fk_001.cut`,
+`ar_sphere.cut`, `st_101.cut`, `or_001.cut`, and since back-face culling `lz_fly.cut`.)
 
 ## ❓ Binary formats still to decode
 
@@ -713,7 +762,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 * **Doors / moving platforms:** `StartMotion` (574), `StopMotion` (212), `MoveToPoint` (38), `MoveToWithSpeed` (6), `MoveTo` (5), `PathFollower_Go` (4), `PathFollower_PlaceActor` (4).
 * **Triggers / volumes / messaging:** `SendMessageToAll` (537), `SendMessageToActor` (382), `RouteMessageToFunction` (231), `TriggerBox_GetActor` (9), `ReleaseTrigger` (9), `TriggerBox_ActorCount` (7), `PullTrigger` (6).
 * **Level transitions / warping:** `GetWorldName` (57), `LevelId_GetCurrent` (16), `TeleporterMenu_AddItem` (8), `Players_SetLevelWarpPoint` (1, `warptrigger.sx`: `SendMessageToAll("SwitchLevel", level)`), `Teleporter_TeleportActor` (1).
-* **Cutscenes:** `IsCutScenePlaying` (20), `PlayCutScene` (9, e.g. `a1_robinson.sx`: `PlayCutScene("cutscene\\lz_002.cut", 1)`).
+* **Cutscenes:** `IsCutScenePlaying` (20 calls / 16 scripts, polled in `wait(0); yield;` loops or checked before starting), `PlayCutScene` (9 calls / 7 scripts, signature `(path, flag)` where `flag` is `1` in 7 sites and `0` in `a2_magma`/`a2_magma_interior`). No `Movie`/`Bink`/`Letterbox`/`Subtitle` natives exist. 10/12 script-referenced `.cut` paths exist in `data/cutscene/`; `guardian.sx` references two absent files (`guardian_bighit.cut`, `guardian_defeated.cut`).
 * **Sounds:** `SfxPlay` (414), `AieSfxPlay` (192), `SfxStop` (111), `SfxInit` (51), `SfxPlayOnActor` (26), `SfxChangeVolume` (19).
 * **Mission / objective state:** `SetPersistentGlobalData` (535), `GetPersistentGlobalData` (304), `MissionTaskComplete` (93), `StartMission` (19), `RestoreMissionStates` (11), `GetMissionState` (1).
 

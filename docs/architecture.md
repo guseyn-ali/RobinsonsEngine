@@ -54,6 +54,7 @@ geometry, textures and poses without a GPU.
 |---|---|
 | `main.rs` | CLI flags, winit event loop, input, `active_view` camera routing, mode switching (play / free / model / collision view) |
 | `gamecam.rs` | `GameCamera` & `CamView`: third-person follow with wall pull-in, camera volumes, path cameras, scripted cameras, shake |
+| `cutscene.rs` | `CutscenePlayer`: plays `.cut` timelines, camera/actor Bézier curves, `0x0100` character animations, `common.hog` sounds & script messages |
 | `scene.rs` | `Scene::load(dbl, mdb)`: turns a file into GPU-ready batches and images, places level geometry through nodes, CPU skinning (`posed_vertices`), spawn-point ranking |
 | `gpu.rs` | `Renderer`: wgpu pipeline (MSAA, mipmaps, alpha-to-coverage, blending modes, reversed depth), per-node transforms/visibility & trigger AABBs, uploads, `draw`, off-screen `screenshot` |
 | `post.rs` | Exposure adaptation, bright pass, blur, bloom composite, tone mapping (DirectX HDR sample formulas) |

@@ -392,9 +392,18 @@ impl Posed {
     }
 }
 
+/// The key a bone is matched by: its name lower-cased and cut to 15 characters. Skeleton
+/// bone names (chunk `0x23`) are stored lower-case and at most 15 characters long
+/// (`unscale thighle`), while animation bone names keep their case and run to 16
+/// (`lowereyelid1Righ`), so whole-name matching misses bones. With this key a cutscene
+/// clip such as `ar_001.cut`'s Wilbur drives 156 of its 193 bones instead of 141.
+pub fn bone_key(name: &str) -> String {
+    name.chars().take(15).collect::<String>().to_lowercase()
+}
+
 /// Poses `skeleton` with `anim` at key time `time`.
 ///
-/// Tracks are matched to skeleton bones by name (case-insensitive). Keys are offsets from
+/// Tracks are matched to skeleton bones by [`bone_key`] (case-insensitive, first 15 characters). Keys are offsets from
 /// the rest pose: a bone's local transform is `scale × R(anim quaternion) × R(rest)`
 /// with translation `rest + anim translation`, where "rest" is the bind-local transform
 /// `bind × inverse(parent bind)`. Confirmed visually on Wilbur's stance and walk: the
@@ -410,7 +419,7 @@ pub fn pose(
     let tracks: HashMap<String, &Track> = anim
         .tracks
         .iter()
-        .map(|t| (set.bones[t.bone].name.to_lowercase(), t))
+        .map(|t| (bone_key(&set.bones[t.bone].name), t))
         .collect();
     let n = skeleton.len();
     let parent_of = |i: usize| -> Option<usize> {
@@ -424,7 +433,7 @@ pub fn pose(
                 Some(p) => mat4_mul(&skeleton[i].bind, &skeleton[p].inverse_bind),
                 None => skeleton[i].bind,
             };
-            let Some(track) = tracks.get(&skeleton[i].name.to_lowercase()) else {
+            let Some(track) = tracks.get(&bone_key(&skeleton[i].name)) else {
                 return rest;
             };
             matched += 1;
@@ -476,6 +485,19 @@ pub fn pose(
     Posed {
         world: world.into_iter().map(|w| w.unwrap()).collect(),
         matched,
+    }
+}
+
+#[cfg(test)]
+mod bone_key_tests {
+    use super::bone_key;
+
+    #[test]
+    fn bone_key_ignores_case_and_15_char_truncation() {
+        // A 16-character animation name matches the skeleton's 15-character copy.
+        assert_eq!(bone_key("lowereyelid1Righ"), bone_key("lowereyelid1rig"));
+        assert_eq!(bone_key("Spine1"), "spine1");
+        assert_ne!(bone_key("cheek1Right"), bone_key("cheek1left"));
     }
 }
 

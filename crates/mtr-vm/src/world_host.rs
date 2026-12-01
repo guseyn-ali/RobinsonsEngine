@@ -260,6 +260,7 @@ pub struct WorldHost {
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub camera_facing: [f32; 3],
+    pub cutscene_playing: bool,
 }
 
 impl Default for WorldHost {
@@ -302,6 +303,7 @@ impl WorldHost {
             camera_eye: [0.0, 2.0, -3.5],
             camera_target: [0.0, 1.0, 0.0],
             camera_facing: [0.0, 0.0, 1.0],
+            cutscene_playing: false,
         }
     }
 
@@ -2007,6 +2009,10 @@ impl Host for WorldHost {
                 self.pending_actions
                     .push(HostAction::PlayCutScene { name: cs });
                 Vec::new()
+            }
+            "IsCutScenePlaying" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(i32::from(self.cutscene_playing))]
             }
             "IsMultiPlayer" | "IsComponentActive" => {
                 self.record_call(name, ImplKind::Stub);

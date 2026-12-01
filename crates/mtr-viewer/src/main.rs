@@ -12,6 +12,7 @@
 
 mod cast;
 mod collide;
+mod cutscene;
 mod gamecam;
 mod gpu;
 mod look;
@@ -122,6 +123,9 @@ struct Cli {
     /// Camera mode: follow, fly, or path:NAME (for --screenshot or startup)
     #[arg(long)]
     cam: Option<String>,
+    /// Play a .cut cutscene immediately on load (path or name under data/cutscene/)
+    #[arg(long)]
+    cut: Option<String>,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -543,6 +547,22 @@ fn main() -> Result<()> {
             }
         }
     }
+    let cutscene = if let Some(spec) = cli.cut.as_deref() {
+        let path = cutscene::resolve_cut_path(&cli.file, spec)
+            .with_context(|| format!("cutscene {spec:?} not found"))?;
+        let mut p = cutscene::CutscenePlayer::load(&path)?;
+        let root = music::game_root(&cli.file);
+        p.attach_cast(root.as_deref(), &mut cast);
+        println!(
+            "cutscene: {} ({:.2} s, {} actors)",
+            p.name,
+            p.duration,
+            p.actors.len()
+        );
+        Some(p)
+    } else {
+        None
+    };
     let debug_msg = cli.send_msg.clone().map(|m| (m, 1.0));
     let mut app = App {
         cli,
@@ -561,6 +581,7 @@ fn main() -> Result<()> {
         collected: Default::default(),
         debug_msg,
         scripts,
+        cutscene,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -660,14 +681,125 @@ fn upload_movers(r: &mut gpu::Renderer, cast: &[cast::CastMember], pickups: &[pi
     }
 }
 
+/// Starts a script-triggered cutscene if its `.cut` file exists on disk.
+fn start_script_cutscene(
+    level_file: &Path,
+    spec: &str,
+    cast: &mut Vec<cast::CastMember>,
+    scripts: Option<&mut scripts::ScriptRuntime>,
+    r: &mut gpu::Renderer,
+    pickups: &[pickups::Pickup],
+) -> Option<cutscene::CutscenePlayer> {
+    let Some(path) = cutscene::resolve_cut_path(level_file, spec) else {
+        eprintln!("cutscene: {spec:?} not found on disk; skipping");
+        if let Some(sc) = scripts {
+            sc.host.cutscene_playing = false;
+        }
+        return None;
+    };
+    match cutscene::CutscenePlayer::load(&path) {
+        Ok(mut p) => {
+            let root = music::game_root(level_file);
+            if p.attach_cast(root.as_deref(), cast) {
+                upload_movers(r, cast, pickups);
+            }
+            if let Some(sc) = scripts {
+                sc.host.cutscene_playing = true;
+            }
+            println!(
+                "cutscene: started {} ({:.2} s, {} actors)",
+                p.name,
+                p.duration,
+                p.actors.len()
+            );
+            Some(p)
+        }
+        Err(e) => {
+            eprintln!("cutscene: failed to load {spec:?}: {e}");
+            if let Some(sc) = scripts {
+                sc.host.cutscene_playing = false;
+            }
+            None
+        }
+    }
+}
+
+/// Stops/skips the active cutscene and restores cast & gameplay state.
+fn stop_active_cutscene(
+    cs_opt: &mut Option<cutscene::CutscenePlayer>,
+    cast: &mut Vec<cast::CastMember>,
+    scripts: Option<&mut scripts::ScriptRuntime>,
+    r: &mut gpu::Renderer,
+    pickups: &[pickups::Pickup],
+) {
+    if let Some(mut cs) = cs_opt.take() {
+        if cs.detach_cast(cast) {
+            upload_movers(r, cast, pickups);
+        }
+        println!("cutscene: finished {}", cs.name);
+    }
+    if let Some(sc) = scripts {
+        sc.host.cutscene_playing = false;
+    }
+}
+
+/// Advances the active cutscene by `dt`, dispatching sounds/messages and finishing at end.
+fn step_active_cutscene(
+    cs_opt: &mut Option<cutscene::CutscenePlayer>,
+    dt: f32,
+    cast: &mut Vec<cast::CastMember>,
+    mut scripts: Option<&mut scripts::ScriptRuntime>,
+    mut sfx: Option<&mut sfx::SfxEngine>,
+    r: &mut gpu::Renderer,
+    pickups: &[pickups::Pickup],
+) {
+    let mut finished = false;
+    if let Some(cs) = cs_opt.as_mut() {
+        let step = cs.step(dt);
+        for ev in &step.events {
+            cs.apply_event(ev);
+            match ev {
+                cutscene::CutEventKind::Sound(wav) => {
+                    let ok = sfx.as_mut().is_some_and(|e| e.play_cutscene_sound(wav));
+                    println!(
+                        "cutscene {}: sound {wav:?} ({})",
+                        cs.name,
+                        if ok { "playing" } else { "not found" }
+                    );
+                }
+                cutscene::CutEventKind::Message { msg, target } => {
+                    println!("cutscene {}: message {msg:?} -> {target:?}", cs.name);
+                    if let Some(sc) = scripts.as_deref_mut() {
+                        sc.send_cutscene_message(msg, target);
+                    }
+                }
+                cutscene::CutEventKind::TextCue { id } => {
+                    println!("cutscene {}: text cue {id:?} at {:.2}s", cs.name, cs.time);
+                }
+                _ => {}
+            }
+        }
+        finished = step.finished;
+    }
+    if finished {
+        stop_active_cutscene(cs_opt, cast, scripts, r, pickups);
+    }
+}
+
 /// Vertices for [`upload_movers`]' list at `seconds`.
 fn posed_movers(
     cast: &[cast::CastMember],
     pickups: &[pickups::Pickup],
     seconds: f32,
+    cutscene: Option<&cutscene::CutscenePlayer>,
 ) -> Vec<Vec<scene::GpuVertex>> {
     cast.iter()
-        .flat_map(|m| m.posed(seconds))
+        .enumerate()
+        .flat_map(|(i, m)| {
+            cutscene
+                .and_then(|cs| cs.pose_cast_member(i, &m.scene))
+                .unwrap_or_else(|| m.posed(seconds))
+        })
         .chain(pickups.iter().flat_map(|p| p.posed(seconds)))
         .collect()
 }
@@ -796,6 +928,29 @@ fn screenshot(
         }
         g
     });
+    let mut sfx = sfx::SfxEngine::load(
+        music::game_root(&cli.file).as_deref(),
+        music::level_name(&cli.file).as_deref(),
+        true,
+    );
+    let mut cut_player = if let Some(spec) = cli.cut.as_deref() {
+        let path = cutscene::resolve_cut_path(&cli.file, spec)
+            .with_context(|| format!("cutscene {spec:?} not found"))?;
+        let mut p = cutscene::CutscenePlayer::load(&path)?;
+        let root = music::game_root(&cli.file);
+        if p.attach_cast(root.as_deref(), cast) {
+            upload_movers(&mut r, cast, &pickups);
+        }
+        let evs = p.seek(cli.time);
+        for ev in &evs {
+            p.apply_event(ev);
+        }
+        Some(p)
+    } else if let Some(spec) = scripts.as_mut().and_then(|s| s.pending_cutscene.take()) {
+        start_script_cutscene(&cli.file, &spec, cast, scripts.as_mut(), &mut r, &pickups)
+    } else {
+        None
+    };
     if let Some(p) = play.as_mut() {
         // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
         if cli.yaw == 0.0 {
@@ -828,14 +983,42 @@ fn screenshot(
         let steps = (cli.walk * 60.0).round() as usize;
         let mut got = 0;
         for _ in 0..steps {
-            p.step(1.0 / 60.0, intent_from_keys(&keys, &cam));
+            let intent = if cut_player.is_some() {
+                player::Intent::default()
+            } else {
+                intent_from_keys(&keys, &cam)
+            };
+            p.step(1.0 / 60.0, intent);
             let collected = pickups::collect(&mut pickups, p.player.pos);
             for (kind, node) in &collected {
                 println!("collected pickup: {kind} ({node})");
             }
             got += collected.len();
+            if cut_player.is_some() {
+                step_active_cutscene(
+                    &mut cut_player,
+                    1.0 / 60.0,
+                    cast,
+                    scripts.as_mut(),
+                    Some(&mut sfx),
+                    &mut r,
+                    &pickups,
+                );
+            }
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
+                if cut_player.is_none() {
+                    if let Some(spec) = s.pending_cutscene.take() {
+                        cut_player = start_script_cutscene(
+                            &cli.file,
+                            &spec,
+                            cast,
+                            Some(s),
+                            &mut r,
+                            &pickups,
+                        );
+                    }
+                }
                 for ev in s.pending_cam.drain(..) {
                     if let Some(g) = gc.as_mut() {
                         g.handle_event(ev);
@@ -861,7 +1044,14 @@ fn screenshot(
         // Let the animation settle into the current motion for a moment.
         p.step(
             1.0 / 60.0,
-            intent_from_keys(&if steps > 0 { keys } else { HashSet::new() }, &cam),
+            intent_from_keys(
+                &if steps > 0 && cut_player.is_none() {
+                    keys
+                } else {
+                    HashSet::new()
+                },
+                &cam,
+            ),
         );
         println!(
             "after {:.1}s: Wilbur moved {:.2} m to {:.2?}, motion {:?}, on ground {}",
@@ -903,11 +1093,6 @@ fn screenshot(
             }
         }
         s.sync_scene(&mut r, scene, play.as_mut());
-        let mut sfx = sfx::SfxEngine::load(
-            music::game_root(&cli.file).as_deref(),
-            music::level_name(&cli.file).as_deref(),
-            true,
-        );
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         if cli.collision {
             r.add_debug_volumes(&sfx.emitter_debug_boxes());
@@ -925,25 +1110,40 @@ fn screenshot(
             );
         }
     } else if cli.collision {
-        let mut sfx = sfx::SfxEngine::load(None, None, true);
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         r.add_debug_volumes(&sfx.emitter_debug_boxes());
         r.add_debug_lines(&campath_debug_lines(&cli.file));
+    }
+    if let (Some(p), true) = (play.as_ref(), cut_player.is_some()) {
+        r.update_actor_vertices(&vec![Vec::new(); p.actor().batches.len()]);
     }
     let mover_time = if cli.scripts {
         cli.walk.max(cli.time)
     } else {
         cli.walk
     };
-    r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time));
+    r.update_cast_vertices(&posed_movers(
+        cast,
+        &pickups,
+        mover_time,
+        cut_player.as_ref(),
+    ));
     cam.fov = r.look.fov;
+    let cut_view = cut_player.as_ref().and_then(|p| p.view());
     let cam_fly = cli
         .cam
         .as_deref()
         .is_some_and(|c| c.eq_ignore_ascii_case("fly"));
     let cam_path = cli.cam.as_deref().is_some_and(|c| c.starts_with("path:"));
     let use_gamecam = !cam_fly && play.is_some() && (cli.scripts || cam_path);
-    let (eye, view_proj) = if use_gamecam {
+    let (eye, view_proj) = if let Some(v) = cut_view {
+        let near = (cam.speed * 0.01).clamp(0.003, 0.1);
+        println!(
+            "cutscene cam: eye {:.2?} target {:.2?} fov {:.1}",
+            v.eye, v.target, v.fov_deg
+        );
+        (v.eye, v.view_proj(w as f32 / h as f32, near, cam.far))
+    } else if use_gamecam {
         let v = gc.as_ref().unwrap().view();
         let gap = Vec3::from(v.eye).distance(Vec3::from(v.target));
         println!(
@@ -1007,20 +1207,27 @@ struct App {
     /// Pickups collected so far, by kind.
     collected: std::collections::BTreeMap<String, u32>,
     scripts: Option<scripts::ScriptRuntime>,
+    cutscene: Option<cutscene::CutscenePlayer>,
     /// `--send-msg` in the window: the message and the seconds left before it is sent (the
     /// scripts get a moment to run their Init first, like the screenshot path's warm-up).
     debug_msg: Option<(String, f32)>,
 }
 
 impl App {
-    /// Active camera view for play mode (and cutscenes once integrated).
+    /// Active camera view for play mode and cutscenes.
     fn active_view(
+        cutscene: Option<&cutscene::CutscenePlayer>,
         scripts_active: bool,
         fly: bool,
         play_active: bool,
         gamecam: &gamecam::GameCamera,
         cam: &Camera,
     ) -> gamecam::CamView {
+        if !fly {
+            if let Some(v) = cutscene.and_then(|cs| cs.view()) {
+                return v;
+            }
+        }
         if scripts_active && !fly && play_active {
             return gamecam.view();
         }
@@ -1110,7 +1317,12 @@ impl ApplicationHandler for App {
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
         upload_movers(&mut renderer, &self.cast, &self.pickups);
-        renderer.update_cast_vertices(&posed_movers(&self.cast, &self.pickups, 0.0));
+        renderer.update_cast_vertices(&posed_movers(
+            &self.cast,
+            &self.pickups,
+            0.0,
+            self.cutscene.as_ref(),
+        ));
         let mut camera = Camera::frame(&self.scene, &self.cli);
         if let Some(p) = &self.play {
             renderer.set_actor(p.actor());
@@ -1201,6 +1413,15 @@ impl ApplicationHandler for App {
                         }
                     }
                     KeyCode::KeyF if self.play.is_some() => self.fly = !self.fly,
+                    KeyCode::Enter if self.cutscene.is_some() => {
+                        stop_active_cutscene(
+                            &mut self.cutscene,
+                            &mut self.cast,
+                            self.scripts.as_mut(),
+                            &mut s.renderer,
+                            &self.pickups,
+                        );
+                    }
                     KeyCode::KeyP => s.playing = !s.playing,
                     KeyCode::KeyC => s.renderer.show_collision = !s.renderer.show_collision,
                     KeyCode::KeyL => {
@@ -1367,17 +1588,47 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+                if self.cutscene.is_none() {
+                    if let Some(spec) = self
+                        .scripts
+                        .as_mut()
+                        .and_then(|sc| sc.pending_cutscene.take())
+                    {
+                        self.cutscene = start_script_cutscene(
+                            &self.cli.file,
+                            &spec,
+                            &mut self.cast,
+                            self.scripts.as_mut(),
+                            &mut s.renderer,
+                            &self.pickups,
+                        );
+                    }
+                }
+                step_active_cutscene(
+                    &mut self.cutscene,
+                    dt,
+                    &mut self.cast,
+                    self.scripts.as_mut(),
+                    Some(&mut self.sfx),
+                    &mut s.renderer,
+                    &self.pickups,
+                );
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
                     s.renderer.update_cast_vertices(&posed_movers(
                         &self.cast,
                         &self.pickups,
                         self.cast_time,
+                        self.cutscene.as_ref(),
                     ));
                 }
                 match self.play.as_mut() {
                     Some(p) if !self.fly => {
-                        let intent = intent_from_keys(&s.keys, &s.camera);
+                        let intent = if self.cutscene.is_some() {
+                            player::Intent::default()
+                        } else {
+                            intent_from_keys(&s.keys, &s.camera)
+                        };
                         p.step(dt, intent);
                         for (kind, node) in pickups::collect(&mut self.pickups, p.player.pos) {
                             println!("collected pickup: {kind} ({node})");
@@ -1390,7 +1641,12 @@ impl ApplicationHandler for App {
                                 .count();
                             println!("picked up {kind}: {n} ({left} left)");
                         }
-                        s.renderer.update_actor_vertices(&p.posed_actor());
+                        if self.cutscene.is_some() {
+                            s.renderer
+                                .update_actor_vertices(&vec![Vec::new(); p.actor().batches.len()]);
+                        } else {
+                            s.renderer.update_actor_vertices(&p.posed_actor());
+                        }
                         // Arrow keys orbit the game camera with a 2.5 s manual hold timer.
                         let mut dyaw = 0.0f32;
                         let mut dpitch = 0.0f32;
@@ -1440,6 +1696,7 @@ impl ApplicationHandler for App {
                 let near = (s.camera.speed * 0.01).clamp(0.003, 0.1);
                 let far = s.camera.far;
                 let view_cam = Self::active_view(
+                    self.cutscene.as_ref(),
                     self.scripts.is_some(),
                     self.fly,
                     self.play.is_some(),

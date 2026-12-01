@@ -72,6 +72,7 @@ pub struct ScriptRuntime {
     pub spawn_pos: [f32; 3],
     pub pending_respawn: Option<[f32; 3]>,
     pub pending_respawn_yaw: Option<f32>,
+    pub pending_cutscene: Option<String>,
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
     pub pending_sfx: Vec<PendingSfx>,
@@ -361,6 +362,7 @@ impl ScriptRuntime {
             spawn_pos,
             pending_respawn: None,
             pending_respawn_yaw: None,
+            pending_cutscene: None,
             pending_pickups: Vec::new(),
             pending_music: None,
             pending_sfx: Vec::new(),
@@ -596,6 +598,7 @@ impl ScriptRuntime {
                         format!("cutscene:{name}"),
                         format!("scripts: PlayCutScene({name:?})"),
                     );
+                    self.pending_cutscene = Some(name);
                 }
                 HostAction::Speak { actor, line } => {
                     let (who, pos) = self
@@ -1316,6 +1319,38 @@ impl ScriptRuntime {
             msg: msg.to_owned(),
             data: Value::Int(0),
         });
+    }
+
+    /// Dispatches a cutscene kind-9 script message (`0x2B` msg, `0x0D` target).
+    pub fn send_cutscene_message(&mut self, msg: &str, target: &str) {
+        let me = self.host.avatar_handle;
+        if target.is_empty() {
+            self.host.pending_actions.push(HostAction::SendToAll {
+                sender: me,
+                msg: msg.to_owned(),
+                data: Value::Int(0),
+            });
+        } else if let Some(h) = self
+            .host
+            .actors
+            .iter()
+            .find(|(_, a)| a.name.eq_ignore_ascii_case(target))
+            .map(|(&h, _)| h)
+        {
+            self.host.pending_actions.push(HostAction::SendToActor {
+                target: h,
+                sender: me,
+                msg: msg.to_owned(),
+                data: Value::Int(0),
+            });
+        } else {
+            eprintln!("cutscene: message {msg:?} target {target:?} not found; broadcasting");
+            self.host.pending_actions.push(HostAction::SendToAll {
+                sender: me,
+                msg: msg.to_owned(),
+                data: Value::Int(0),
+            });
+        }
     }
 
     /// Debug/interact key `I`: uses the nearest enabled interactable within 4 m of `pos`.

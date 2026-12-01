@@ -54,7 +54,10 @@ pub struct Batch {
     pub node: Option<usize>,
 }
 
-/// Draw-group flag (group record +0x00) on single-sided geometry.
+/// Draw-group flag (group record +0x00) on single-sided geometry: back faces are culled.
+/// Set on 32,144 of 50,487 level draws. Proven by eye on `lz_fly.cut`, whose camera sits
+/// behind such a wall: with back faces culled the shot shows Lazlo; culling front faces, or
+/// none, shows only the wall.
 pub const GROUP_CULL: u32 = 0x08;
 
 /// How a batch combines with what is already drawn.
@@ -318,9 +321,31 @@ impl Scene {
                 let texture = material.and_then(|mat| mat.base_texture());
                 let image = texture.and_then(&mut decode);
                 let skinned = node.is_none() && !part.palettes.is_empty() && skel.is_some();
+                // Single-sided level geometry: the game draws these faces from the front only.
+                // Cutscene cameras rely on it (lz_fly.cut films from behind a one-sided wall),
+                // so drawing them two-sided hides whole shots.
+                let cull = node.is_some()
+                    && part
+                        .groups
+                        .get(d.group as usize)
+                        .is_some_and(|g| g.flags as u32 & GROUP_CULL != 0);
+                // A mirroring node transform (negative determinant) turns front faces into
+                // back faces; reverse those triangles so culling keeps the visible side.
+                let mirrored = node.is_some_and(|n| {
+                    let m = n.transform;
+                    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+                        < 0.0
+                });
                 let mut vertices = Vec::new();
                 let mut bones = Vec::new();
                 for t in d.triangles(&part.indices) {
+                    let t = if cull && mirrored {
+                        [t[0], t[2], t[1]]
+                    } else {
+                        t
+                    };
                     for i in t {
                         let v = &vb.vertices[i as usize];
                         let (position, normal) = match node {
@@ -378,14 +403,6 @@ impl Scene {
                     } else {
                         Blend::Opaque
                     };
-                    // Not enabled: the flag's meaning is unconfirmed, and culling showed no
-                    // difference in a1_robinson with the right winding.
-                    let cull = false
-                        && node.is_some()
-                        && part
-                            .groups
-                            .get(d.group as usize)
-                            .is_some_and(|g| g.flags as u32 & GROUP_CULL != 0);
                     batches.push(Batch {
                         cull,
                         blend,
@@ -478,9 +495,22 @@ impl Scene {
     /// Vertices of every batch posed by animation `clip` at key time `time`
     /// (bind pose for batches that are not skinned, or with no animation).
     pub fn posed_vertices(&self, clip: Option<usize>, time: f32) -> Vec<Vec<GpuVertex>> {
-        let skin = match (&self.skeleton, &self.anims, clip) {
-            (Some(skel), Some(set), Some(c)) if c < set.anims.len() => {
-                let posed = anim::pose(skel, set, &set.anims[c], time);
+        match (&self.anims, clip) {
+            (Some(set), Some(c)) if c < set.anims.len() => self.posed_vertices_with(set, c, time),
+            _ => self.batches.iter().map(|b| b.vertices.clone()).collect(),
+        }
+    }
+
+    /// Vertices posed by `set.anims[clip]` at key time `time` (mapped by bone name).
+    pub fn posed_vertices_with(
+        &self,
+        set: &anim::AnimSet,
+        clip: usize,
+        time: f32,
+    ) -> Vec<Vec<GpuVertex>> {
+        let skin = match (&self.skeleton, set.anims.get(clip)) {
+            (Some(skel), Some(anim)) => {
+                let posed = anim::pose(skel, set, anim, time);
                 Some(
                     (0..skel.len())
                         .map(|b| anim::mat4_mul(&skel[b].inverse_bind, &posed.world[b]))
@@ -511,6 +541,12 @@ impl Scene {
                 _ => b.vertices.clone(),
             })
             .collect()
+    }
+
+    pub fn skeleton_bones(&self) -> Vec<String> {
+        self.skeleton
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.iter().map(|b| b.name.clone()).collect())
     }
 
     pub fn clip_names(&self) -> Vec<String> {
