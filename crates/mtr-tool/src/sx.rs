@@ -183,7 +183,8 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                     if let Some(next) = instrs.get(idx_i + 1) {
                                         if next.opcode == 0x0005 {
                                             entry.popped += 1;
-                                        } else if matches!(next.opcode, 0x0006..=0x0025 | 0x002A) {
+                                        } else if matches!(next.opcode, 0x0006..=0x000A | 0x000C..=0x0025 | 0x002A)
+                                        {
                                             entry.used += 1;
                                         }
                                     }
