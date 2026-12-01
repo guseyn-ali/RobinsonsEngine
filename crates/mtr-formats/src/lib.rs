@@ -4,6 +4,7 @@
 //! see `docs/formats.md` for the byte layouts.
 
 pub mod anim;
+pub mod ap;
 pub mod collision;
 pub mod dbl;
 pub mod hog;
@@ -11,6 +12,7 @@ pub mod light;
 pub mod material;
 pub mod mesh;
 pub mod node;
+pub mod props;
 pub mod skeleton;
 pub mod sx;
 pub mod sx_ops;

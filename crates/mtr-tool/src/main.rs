@@ -5,6 +5,7 @@ mod hog;
 mod light;
 mod mat;
 mod mesh;
+mod props;
 mod render;
 mod skel;
 mod sx;
@@ -71,6 +72,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: light::LightCmd,
     },
+    /// Work with per-model properties (dbl chunk 0x209)
+    Props {
+        #[command(subcommand)]
+        cmd: props::PropsCmd,
+    },
     /// Work with compiled .sx scripts (SLNG)
     Sx {
         #[command(subcommand)]
@@ -89,6 +95,8 @@ pub(crate) enum WorldCmd {
     List { file: PathBuf },
     /// Check every level's nodes against its models
     Scan { dir: PathBuf },
+    /// List placed objects, their .sx scripts, and ai/ parameters from <level>.AP
+    Scripts { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -229,6 +237,7 @@ fn main() -> Result<()> {
         Cmd::Anim { cmd } => anim::run(cmd),
         Cmd::World { cmd } => world::run(cmd),
         Cmd::Light { cmd } => light::run(cmd),
+        Cmd::Props { cmd } => props::run(cmd),
         Cmd::Sx { cmd } => sx::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
     }

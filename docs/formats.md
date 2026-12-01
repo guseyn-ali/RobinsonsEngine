@@ -556,6 +556,14 @@ Header: `u16 count`, `u16 version` (`1` in every shipped file), followed by `cou
 * Why `0x200` stores duplicate `color2`/`position2` slots, and what `reserved_44` and `flags_84` (`0x70`) represent.
 * Exact meaning of the `params` floats at `0x60..0x84` (likely attenuation/range/intensity parameters, especially `+0x68`, `+0x78`, `+0x7C` on point lights).
 
+## ✅ Per-model properties — `.dbl` chunk `0x209`
+
+* Reader: [`crates/mtr-formats/src/props.rs`](../crates/mtr-formats/src/props.rs)
+
+Evidence: `mtr props scan` parses all **25 `0x209` chunks** (`2,977` records, `11` distinct keys) with **0 problems**.
+
+Layout: a flat sequence of NUL-terminated ASCII `(key, value)` string pairs (chunk padded to 16 bytes with `0xEE`, so read `chunk.trimmed()`). Each record begins with `"instance_index"` (`int`) followed by 10 `texture_transform_*` properties (`enable`/`initially_active` `bool`, `start_frame` `int`, `frame_rate`/`u`/`uvel`/`v`/`vvel`/`rot`/`rotvel` `float`). It does **not** hold object script assignments (those live in `<level>.AP`).
+
 ## Scripts (`.sx`): container
 
 * Status: 🔍 container and tables decoded (bytecode opcodes are F2)

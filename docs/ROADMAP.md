@@ -111,7 +111,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done when:** all levels scan; paths drawn over a top view line up with corridors.
 
 ### F5: Per-model properties `0x209`
-- **Status:** in progress (Antigravity, branch ai/E14-scripts-in-world) · **Size:** S
+- **Status:** done · **Size:** S
 - **Touches:** new `formats/src/props.rs`, `tool`
 - **Inputs:** key/value strings per model: `instance_index`, `texture_transform_uvel`
   (scrolling textures), …

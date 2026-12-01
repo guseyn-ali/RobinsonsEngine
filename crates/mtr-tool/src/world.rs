@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result};
+use mtr_formats::ap::ApFile;
 use mtr_formats::node::{is_placeholder, NO_MODEL};
 
 use crate::common::{collect_dbls, is_mesh_chunk, read_file};
@@ -207,6 +208,52 @@ pub fn run(cmd: WorldCmd) -> Result<()> {
             for p in problems.iter().take(20) {
                 println!("  PROBLEM {p}");
             }
+        }
+        WorldCmd::Scripts { file } => {
+            let ap_path = file.with_extension("AP");
+            let ap_text = std::fs::read_to_string(&ap_path)
+                .with_context(|| format!("reading {}", ap_path.display()))?;
+            let ap = ApFile::parse(&ap_text)?;
+
+            let bytes = read_file(&file)?;
+            let dbl = mtr_formats::dbl::Dbl::parse(&bytes)?;
+            let nodes = dbl
+                .chunks
+                .iter()
+                .find(|c| c.kind == NODES_CHUNK)
+                .map(|c| mtr_formats::node::parse_nodes(c.data))
+                .transpose()?
+                .unwrap_or_default();
+            let node_names: HashSet<String> =
+                nodes.iter().map(|n| n.name.to_ascii_lowercase()).collect();
+
+            let mut scripted = 0usize;
+            for sec in &ap.sections {
+                let Some(script) = sec.script() else {
+                    continue;
+                };
+                scripted += 1;
+                let class = sec.class().unwrap_or("-");
+                let in_nodes = if node_names.contains(&sec.name.to_ascii_lowercase()) {
+                    "node"
+                } else {
+                    "ap-only"
+                };
+                let params: Vec<String> =
+                    sec.ai_params().map(|(k, v)| format!("{k}={v}")).collect();
+                println!(
+                    "  {:28} [{in_nodes:7}, {class:10}] -> {:24} ({})",
+                    sec.name,
+                    script,
+                    params.join(", ")
+                );
+            }
+            println!(
+                "{}: {} AP sections, {scripted} with scripts, {} 0x60 nodes",
+                file.file_name().unwrap_or_default().to_string_lossy(),
+                ap.sections.len(),
+                nodes.len()
+            );
         }
     }
     Ok(())
