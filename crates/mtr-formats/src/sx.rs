@@ -158,12 +158,22 @@ impl SxFunction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeImport {
+    pub name: String,
+    pub name_hash: u32,
+    pub reserved: u32,
+    /// `pushes - pops` on the VM stack, or `0x1000` for variadic natives (`sprintf`, etc.).
+    pub stack_delta: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SxScript {
     pub header: SxHeader,
     pub sections: Vec<SectionRange>,
     pub bytecode: Vec<u8>,
     pub scopes: Vec<ScopeEntry>,
+    pub natives: Vec<NativeImport>,
     pub functions: Vec<SxFunction>,
     pub strings: Vec<String>,
     pub bytes_accounted: usize,
@@ -471,6 +481,22 @@ impl SxScript {
             });
         }
 
+        let mut natives = Vec::with_capacity(table_54_count as usize);
+        for i in 0..table_54_count as usize {
+            let off = s54 + i * 16;
+            let sp = resolve_ptr(data, off, "native name")?;
+            let (name, _) = read_cstr(data, sp, "native name")?;
+            let name_hash = read_u32(data, off + 4)?;
+            let reserved = read_u32(data, off + 8)?;
+            let stack_delta = read_u32(data, off + 12)? as i32;
+            natives.push(NativeImport {
+                name,
+                name_hash,
+                reserved,
+                stack_delta,
+            });
+        }
+
         let mut strings = Vec::with_capacity(string_count as usize);
         for i in 0..string_count as usize {
             let sp = resolve_ptr(data, s64 + i * 4, "string entry")?;
@@ -545,6 +571,7 @@ impl SxScript {
             sections,
             bytecode: data[s40..s44].to_vec(),
             scopes,
+            natives,
             functions,
             strings,
             bytes_accounted,
@@ -570,7 +597,8 @@ mod tests {
         let line_count = 6u32;
         let scope_count = 1u32;
         let func_slots = 2u32;
-        let strings = ["Init", "Main"];
+        let native_count = 1u32;
+        let strings = ["Init", "Main", "StartMotion"];
 
         let s40 = HEADER_SIZE;
         let s44 = s40 + code_words as usize * 2;
@@ -578,7 +606,7 @@ mod tests {
         let s4c = s48 + scope_count as usize * 8;
         let s50 = s4c;
         let s54 = s50;
-        let s58 = s54;
+        let s58 = s54 + native_count as usize * 16;
         let s5c = s58;
         let s60 = s5c + func_slots as usize * 12;
         let s64 = s60;
@@ -591,6 +619,7 @@ mod tests {
         put_u32(&mut buf, 0x18, code_words);
         put_u32(&mut buf, 0x1C, line_count);
         put_u32(&mut buf, 0x20, scope_count);
+        put_u32(&mut buf, 0x2C, native_count);
         put_u32(&mut buf, 0x30, strings.len() as u32);
         put_u32(&mut buf, 0x38, func_slots);
 
@@ -619,6 +648,12 @@ mod tests {
         for (i, &so) in str_offs.iter().enumerate() {
             put_ptr(&mut buf, s64 + i * 4, so);
         }
+
+        // Native import 0: "StartMotion"
+        put_ptr(&mut buf, s54, str_offs[2]);
+        put_u32(&mut buf, s54 + 4, 0x65FF_A5C1);
+        put_u32(&mut buf, s54 + 8, 0);
+        put_u32(&mut buf, s54 + 12, (-3i32) as u32);
 
         // Function hash table: 2 entries ("Init" at word 0, "Main" at word 2)
         put_u32(&mut buf, s5c, 0x1111_2222);
@@ -652,7 +687,10 @@ mod tests {
         assert_eq!(sx.bytes_accounted, bytes.len());
         assert_eq!(sx.header.source_sx, "test.sx");
         assert_eq!(sx.header.sla_name, "test.sla");
-        assert_eq!(sx.strings, vec!["Init", "Main"]);
+        assert_eq!(sx.strings, vec!["Init", "Main", "StartMotion"]);
+        assert_eq!(sx.natives.len(), 1);
+        assert_eq!(sx.natives[0].name, "StartMotion");
+        assert_eq!(sx.natives[0].stack_delta, -3);
         assert_eq!(sx.functions.len(), 2);
         assert_eq!(sx.functions[0].name, "Init");
         assert_eq!(sx.functions[0].bytecode_len(), 4);

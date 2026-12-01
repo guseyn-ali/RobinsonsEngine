@@ -26,6 +26,8 @@ pub enum SxCmd {
         #[arg(long)]
         function: Option<String>,
     },
+    /// List every native engine function called across .sx scripts
+    Natives { dir: PathBuf },
     /// Parse every .sx script under a directory and cross-check string names
     Scan { dir: PathBuf },
 }
@@ -125,7 +127,13 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                     let fname = func_at.get(&t).copied().unwrap_or("?");
                                     format!("w{t} ({fname})")
                                 }
-                                Operand::ExtCall(idx) => format!("ext#{idx}"),
+                                Operand::ExtCall(idx) => {
+                                    let name = sx
+                                        .natives
+                                        .get(idx as usize)
+                                        .map_or("<oob>", |n| n.name.as_str());
+                                    format!("{name} (#{idx})")
+                                }
                                 Operand::Word(w) => format!("{w:#x}"),
                             };
                             println!(
@@ -140,6 +148,43 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 }
             }
         }
+        SxCmd::Natives { dir } => {
+            let mut sx_files = Vec::new();
+            collect_ext(&dir, "sx", &mut sx_files)?;
+            sx_files.sort();
+            let mut stats: BTreeMap<String, (usize, BTreeSet<String>, BTreeSet<i32>)> =
+                BTreeMap::new();
+            for f in &sx_files {
+                let rel = f.strip_prefix(&dir).unwrap_or(f).display().to_string();
+                let bytes = read_file(f)?;
+                let sx = SxScript::parse(&bytes)?;
+                for fd in disassemble(&sx) {
+                    if let Ok(instrs) = fd.result {
+                        for ins in instrs {
+                            if let Operand::ExtCall(idx) = ins.operand {
+                                if let Some(nat) = sx.natives.get(idx as usize) {
+                                    let entry = stats.entry(nat.name.clone()).or_default();
+                                    entry.0 += 1;
+                                    entry.1.insert(rel.clone());
+                                    entry.2.insert(nat.stack_delta);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut rows: Vec<_> = stats.into_iter().collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
+            println!("{} distinct natives called:", rows.len());
+            for (name, (calls, scripts, deltas)) in rows {
+                let d_str: Vec<String> = deltas.iter().map(|d| format!("{d:+}")).collect();
+                println!(
+                    "  {calls:>5} calls  {:>3} scripts  delta [{}]  {name}",
+                    scripts.len(),
+                    d_str.join(",")
+                );
+            }
+        }
         SxCmd::Scan { dir } => {
             let mut sx_files = Vec::new();
             collect_ext(&dir, "sx", &mut sx_files)?;
@@ -151,6 +196,8 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             let (mut fn_ranges_total, mut fn_ranges_ok) = (0usize, 0usize);
             let (mut jumps_total, mut jumps_in_fn, mut jumps_in_script) = (0usize, 0usize, 0usize);
             let (mut strs_total, mut strs_ok) = (0usize, 0usize);
+            let (mut exts_total, mut exts_ok) = (0usize, 0usize);
+            let mut distinct_natives: BTreeSet<String> = BTreeSet::new();
             let (mut words_total, mut words_once) = (0usize, 0usize);
             let mut op_hist: BTreeMap<u16, (&'static str, usize)> = BTreeMap::new();
             let mut script_strings: BTreeSet<String> = BTreeSet::new();
@@ -199,17 +246,34 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                                 *slot += 1;
                                             }
                                         }
-                                        if let Operand::Str(idx) = ins.operand {
-                                            strs_total += 1;
-                                            if (idx as usize) < sx.strings.len() {
-                                                strs_ok += 1;
-                                            } else {
-                                                problems.push(format!(
-                                                    "{rel} {}: str #{idx} >= {}",
-                                                    fd.name,
-                                                    sx.strings.len()
-                                                ));
+                                        match ins.operand {
+                                            Operand::Str(idx) => {
+                                                strs_total += 1;
+                                                if (idx as usize) < sx.strings.len() {
+                                                    strs_ok += 1;
+                                                } else {
+                                                    problems.push(format!(
+                                                        "{rel} {}: str #{idx} >= {}",
+                                                        fd.name,
+                                                        sx.strings.len()
+                                                    ));
+                                                }
                                             }
+                                            Operand::ExtCall(idx) => {
+                                                exts_total += 1;
+                                                match sx.natives.get(idx as usize) {
+                                                    Some(n) if !n.name.is_empty() => {
+                                                        exts_ok += 1;
+                                                        distinct_natives.insert(n.name.clone());
+                                                    }
+                                                    _ => problems.push(format!(
+                                                        "{rel} {}: ext #{idx} >= {}",
+                                                        fd.name,
+                                                        sx.natives.len()
+                                                    )),
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                     }
                                     per_fn.push((fd.name, fd.end_word, fn_starts, instrs));
@@ -301,7 +365,8 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 problems.len()
             );
             println!(
-                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)"
+                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({} distinct natives), jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
+                distinct_natives.len()
             );
             println!(
                 "opcodes ({} distinct): {}",
