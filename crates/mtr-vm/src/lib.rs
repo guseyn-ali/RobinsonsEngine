@@ -3,7 +3,7 @@
 pub mod natives;
 pub mod value;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use mtr_formats::sx::{NativeImport, SxScript};
 use mtr_formats::sx_ops::{code_words, opcode_info};
@@ -58,6 +58,8 @@ pub struct ScriptInstance {
     strings: Vec<String>,
     natives: Vec<NativeImport>,
     func_names: BTreeMap<usize, String>,
+    func_by_name: BTreeMap<String, usize>,
+    pub routes: BTreeMap<String, String>,
     vars: Vec<Vec<Value>>,
     neg_slots: [Value; 16],
     stack: Vec<Value>,
@@ -78,6 +80,11 @@ impl ScriptInstance {
             .iter()
             .map(|f| (f.code_start_word as usize, f.name.clone()))
             .collect();
+        let func_by_name: BTreeMap<String, usize> = script
+            .functions
+            .iter()
+            .map(|f| (f.name.clone(), f.code_start_word as usize))
+            .collect();
         let vars = script
             .vars
             .iter()
@@ -90,6 +97,8 @@ impl ScriptInstance {
             strings: script.strings.clone(),
             natives: script.natives.clone(),
             func_names,
+            func_by_name,
+            routes: BTreeMap::new(),
             vars,
             neg_slots: std::array::from_fn(|_| Value::Int(0)),
             stack: Vec::new(),
@@ -108,6 +117,68 @@ impl ScriptInstance {
 
     pub fn var(&self, idx: usize) -> Option<&Value> {
         self.vars.get(idx).and_then(|v| v.first())
+    }
+
+    /// Starts execution at the script's top-level entry (`word 0`).
+    pub fn start(&mut self) {
+        let name = self
+            .func_names
+            .get(&0)
+            .cloned()
+            .unwrap_or_else(|| "<entry_0>".to_owned());
+        self.start_at(0, &name, &[]);
+    }
+
+    pub fn function_entry(&self, name: &str) -> Option<usize> {
+        self.func_by_name.get(name).copied()
+    }
+
+    /// Registers a message route (`RouteMessageToFunction(msg, fn_name)`).
+    pub fn add_route(&mut self, msg: String, func: String) {
+        self.routes.insert(msg, func);
+    }
+
+    /// Dispatches a message to a registered route or `Handle_<msg>`, running it synchronously
+    /// up to `max_steps`. Does not overwrite the main coroutine's PC/frames if it returns cleanly.
+    pub fn dispatch_message(
+        &mut self,
+        msg: &str,
+        data: Value,
+        sender: Value,
+        max_steps: usize,
+        host: &mut dyn Host,
+    ) -> Result<bool, VmFault> {
+        let target_fn = self.routes.get(msg).cloned().or_else(|| {
+            let candidate = format!("Handle_{msg}");
+            self.func_by_name
+                .contains_key(&candidate)
+                .then_some(candidate)
+        });
+        let Some(fname) = target_fn else {
+            return Ok(false);
+        };
+        let Some(&entry) = self.func_by_name.get(&fname) else {
+            return Ok(false);
+        };
+
+        let saved_pc = self.pc;
+        let saved_state = self.state;
+        let saved_wait = self.wait_remaining;
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_frames = std::mem::take(&mut self.frames);
+
+        // Handlers start with `store_var sender; store_var data` (or `data; sender`).
+        self.start_at(entry, &fname, &[data, sender]);
+        let res = self.step(0.0, max_steps, host);
+
+        self.pc = saved_pc;
+        self.state = saved_state;
+        self.wait_remaining = saved_wait;
+        self.stack = saved_stack;
+        self.frames = saved_frames;
+
+        res?;
+        Ok(true)
     }
 
     /// Starts execution at `entry_word` (with optional caller-pushed arguments).
@@ -493,6 +564,76 @@ impl ScriptInstance {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    /// `None` = broadcast to all instances (`SendMessageToAll`).
+    pub target: Option<u32>,
+    pub sender: u32,
+    pub msg: String,
+    pub data: Value,
+}
+
+/// Manages a collection of script instances and a shared message queue.
+#[derive(Default)]
+pub struct ScriptWorld {
+    pub instances: Vec<ScriptInstance>,
+    pub queue: VecDeque<QueuedMessage>,
+}
+
+impl ScriptWorld {
+    pub fn spawn(&mut self, name: impl Into<String>, script: &SxScript) -> u32 {
+        let handle = (self.instances.len() + 1) as u32;
+        let mut inst = ScriptInstance::new(name, script, handle);
+        inst.start();
+        self.instances.push(inst);
+        handle
+    }
+
+    pub fn send_to_actor(&mut self, target: u32, sender: u32, msg: String, data: Value) {
+        self.queue.push_back(QueuedMessage {
+            target: Some(target),
+            sender,
+            msg,
+            data,
+        });
+    }
+
+    pub fn send_to_all(&mut self, sender: u32, msg: String, data: Value) {
+        self.queue.push_back(QueuedMessage {
+            target: None,
+            sender,
+            msg,
+            data,
+        });
+    }
+
+    /// Steps all instances by `dt` and delivers any queued messages.
+    pub fn step_all(&mut self, dt: f32, max_steps: usize, host: &mut dyn Host) -> Vec<VmFault> {
+        let mut faults = Vec::new();
+        for inst in &mut self.instances {
+            if let Err(f) = inst.step(dt, max_steps, host) {
+                faults.push(f);
+            }
+        }
+        while let Some(m) = self.queue.pop_front() {
+            for inst in &mut self.instances {
+                if m.target.is_none_or(|t| t == inst.self_handle) {
+                    if let Err(f) = inst.dispatch_message(
+                        &m.msg,
+                        m.data.clone(),
+                        Value::Handle(m.sender),
+                        max_steps,
+                        host,
+                    ) {
+                        faults.push(f);
+                    }
+                }
+            }
+        }
+        faults
+    }
+}
+
 fn eval_binary(op: u16, lhs: &Value, rhs: &Value) -> Value {
     let is_float = matches!(lhs, Value::Float(_)) || matches!(rhs, Value::Float(_));
     if matches!(lhs, Value::Str(_)) || matches!(rhs, Value::Str(_)) {
@@ -720,5 +861,32 @@ mod tests {
         assert_eq!(vm.step(0.0, 100, &mut host).unwrap(), ExecState::Finished);
         assert_eq!(host.calls.get("GetRandomInt"), Some(&1));
         assert_eq!(host.log, vec!["[0x1] GetRandomInt(1, 2)"]);
+    }
+
+    #[test]
+    fn dispatches_messages_to_handler_in_world() {
+        // w0: ret
+        // w1 (Handle_Go): store_var sender(1); store_var data(0); return
+        let words = [
+            0x002E, // w0: ret
+            0x0006, 0x0001, // w1: store sender
+            0x0006, 0x0000, // w3: store data
+            0x0029, // w5: return
+        ];
+        let mut sx = make_script(&words, vec![var("data"), var("sender")]);
+        sx.functions = vec![SxFunction {
+            name: "Handle_Go".to_owned(),
+            hash: 0,
+            code_start_word: 1,
+            code_end_word: words.len() as u32,
+        }];
+        let mut world = ScriptWorld::default();
+        let h = world.spawn("test.sx", &sx);
+        world.send_to_actor(h, 99, "Go".to_owned(), Value::Int(77));
+        let mut host = StubHost::default();
+        let faults = world.step_all(0.0, 100, &mut host);
+        assert!(faults.is_empty());
+        assert_eq!(world.instances[0].var(0), Some(&Value::Int(77)));
+        assert_eq!(world.instances[0].var(1), Some(&Value::Handle(99)));
     }
 }
