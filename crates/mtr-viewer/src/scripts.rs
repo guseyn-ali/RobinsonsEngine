@@ -17,7 +17,6 @@ pub struct TriggerVolume {
     pub min: [f32; 3],
     pub max: [f32; 3],
     pub inside: bool,
-    #[allow(dead_code)]
     pub is_warp: bool,
 }
 
@@ -166,7 +165,8 @@ impl ScriptRuntime {
                             min,
                             max,
                             inside: false,
-                            is_warp: script_name.eq_ignore_ascii_case("warptrigger.sx"),
+                            is_warp: script_name.eq_ignore_ascii_case("warptrigger.sx")
+                                || script_name.eq_ignore_ascii_case("switchlevel.sx"),
                         });
                     }
                 }
@@ -361,8 +361,36 @@ impl ScriptRuntime {
         }
     }
 
-    /// Fires the nearest `warptrigger.sx` to `pos` (debug key `L`).
-    #[allow(dead_code)]
+    /// Resolves a `SwitchLevel` target name (e.g. `"A1_subbasement"`) to `<game>/data_dx/Worlds/<level>/<level>.DBL`.
+    pub fn resolve_level_dbl(current_file: &Path, level_name: &str) -> Option<PathBuf> {
+        let root = music::game_root(current_file)?;
+        let worlds_dir = root.join("data_dx/Worlds");
+        let target_lower = level_name.trim().to_ascii_lowercase();
+        let entries = std::fs::read_dir(&worlds_dir).ok()?;
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().to_ascii_lowercase() == target_lower {
+                let dir = entry.path();
+                if let Ok(files) = std::fs::read_dir(&dir) {
+                    for f in files.flatten() {
+                        let name = f.file_name().to_string_lossy().to_ascii_lowercase();
+                        if name == format!("{target_lower}.dbl") {
+                            return Some(f.path());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Transfers persistent globals (`SetPersistentGlobalData`) across a level transition.
+    pub fn transfer_persistent_state(&mut self, prev: &ScriptRuntime) {
+        for (k, v) in &prev.host.globals {
+            self.host.globals.insert(k.clone(), v.clone());
+        }
+    }
+
+    /// Fires the nearest `warptrigger.sx` or `switchlevel.sx` to `pos` (debug key `L`).
     pub fn fire_nearest_warp(&mut self, pos: [f32; 3]) -> bool {
         let mut best: Option<(usize, f32)> = None;
         for (i, t) in self.trigger_boxes.iter().enumerate() {

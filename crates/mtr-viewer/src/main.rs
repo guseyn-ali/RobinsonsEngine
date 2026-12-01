@@ -40,7 +40,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use scene::Scene;
 
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(
     name = "mtr-viewer",
     about = "View Meet the Robinsons models, levels and animations"
@@ -101,6 +101,9 @@ struct Cli {
     /// Run the level's .sx scripts in the cooperative VM
     #[arg(long)]
     scripts: bool,
+    /// Fire the nearest warp trigger after stepping (for --screenshot tests)
+    #[arg(long)]
+    fire_warp: bool,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -352,6 +355,33 @@ fn main() -> Result<()> {
             for f in 0..=frames {
                 s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut cast);
             }
+            if cli.fire_warp {
+                let pos = ppos.unwrap_or([0.0; 3]);
+                if s.fire_nearest_warp(pos) {
+                    for _ in 0..10 {
+                        s.step(1.0 / 30.0, ppos, &mut cast);
+                    }
+                }
+            }
+        }
+        if let Some((target_level, warp_point)) = scripts.as_mut().and_then(|s| s.pending_warp.take())
+        {
+            if let Some(next_dbl) =
+                scripts::ScriptRuntime::resolve_level_dbl(&cli.file, &target_level)
+            {
+                println!("level transition -> {} ({})", target_level, next_dbl.display());
+                let mut next_cli = cli.clone();
+                next_cli.file = next_dbl;
+                next_cli.at = warp_point;
+                let (ns, np, mut nc, npk, mut nsc) = load_level_bundle(&next_cli, scripts.as_ref())?;
+                if let Some(s) = nsc.as_mut() {
+                    let ppos = np.as_ref().map(|p| p.player.pos.to_array());
+                    for f in 0..=30 {
+                        s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut nc);
+                    }
+                }
+                return screenshot(&ns, &next_cli, None, out, np, &mut nc, &npk, nsc);
+            }
         }
         return screenshot(&scene, &cli, clip, out, play, &mut cast, &pickups, scripts);
     }
@@ -375,6 +405,48 @@ fn main() -> Result<()> {
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// Loads a level's scene, player, cast, pickups, and optional scripts (preserving globals).
+#[allow(clippy::type_complexity)]
+fn load_level_bundle(
+    cli: &Cli,
+    prev_scripts: Option<&scripts::ScriptRuntime>,
+) -> Result<(
+    Scene,
+    Option<play::Play>,
+    Vec<cast::CastMember>,
+    Vec<pickups::Pickup>,
+    Option<scripts::ScriptRuntime>,
+)> {
+    let bytes = std::fs::read(&cli.file).with_context(|| format!("reading {}", cli.file.display()))?;
+    let scene = Scene::load(&bytes, None, None)?;
+    let mut play = if cli.fly {
+        None
+    } else {
+        play::Play::load(&cli.file, &scene).ok().flatten()
+    };
+    if let (Some(p), Some(at)) = (play.as_mut(), cli.at.as_deref()) {
+        if let Some(n) = scene.node_positions.iter().find(|n| n.0.eq_ignore_ascii_case(at)) {
+            p.player = player::Player::new(glam::Vec3::from(n.1), n.2);
+            p.player.settle(&p.world);
+        }
+    }
+    let cast = if cli.no_cast {
+        Vec::new()
+    } else {
+        load_level_cast(&cli.file, &scene)
+    };
+    let pickups = load_level_pickups(&cli.file, &scene);
+    let mut scripts = if cli.scripts {
+        scripts::ScriptRuntime::load_level(&cli.file, &scene, &cast)
+    } else {
+        None
+    };
+    if let (Some(prev), Some(next)) = (prev_scripts, scripts.as_mut()) {
+        next.transfer_persistent_state(prev);
+    }
+    Ok((scene, play, cast, pickups, scripts))
 }
 
 /// The level's characters, placed at their nodes. Problems are reported, not fatal.
@@ -776,6 +848,16 @@ impl ApplicationHandler for App {
                     KeyCode::KeyF if self.play.is_some() => self.fly = !self.fly,
                     KeyCode::KeyP => s.playing = !s.playing,
                     KeyCode::KeyC => s.renderer.show_collision = !s.renderer.show_collision,
+                    KeyCode::KeyL => {
+                        if let Some(sc) = self.scripts.as_mut() {
+                            let pos = self
+                                .play
+                                .as_ref()
+                                .map(|p| p.player.pos.to_array())
+                                .unwrap_or_else(|| s.camera.pos.to_array());
+                            sc.fire_nearest_warp(pos);
+                        }
+                    }
                     // The window title follows on the next redraw.
                     KeyCode::KeyM => {
                         if let Some(m) = &self.music {
@@ -810,6 +892,44 @@ impl ApplicationHandler for App {
                         Some(s.camera.pos.to_array())
                     };
                     sc.step(dt, ppos, &mut self.cast);
+                    if let Some((target_level, warp_point)) = sc.pending_warp.take() {
+                        if let Some(next_dbl) =
+                            scripts::ScriptRuntime::resolve_level_dbl(&self.cli.file, &target_level)
+                        {
+                            println!(
+                                "level transition -> {} ({})",
+                                target_level,
+                                next_dbl.display()
+                            );
+                            self.cli.file = next_dbl;
+                            self.cli.at = warp_point;
+                            if let Ok((ns, np, nc, npk, nsc)) =
+                                load_level_bundle(&self.cli, self.scripts.as_ref())
+                            {
+                                let mut renderer = gpu::Renderer::new(
+                                    s.renderer.device.clone(),
+                                    s.renderer.queue.clone(),
+                                    s.renderer.format,
+                                    &ns,
+                                );
+                                renderer.look = level_look(&self.cli);
+                                renderer.show_collision = s.renderer.show_collision;
+                                upload_movers(&mut renderer, &nc, &npk);
+                                if let Some(p) = &np {
+                                    renderer.set_actor(p.actor());
+                                    renderer.update_actor_vertices(&p.posed_actor());
+                                }
+                                s.renderer = renderer;
+                                self.scene = ns;
+                                self.play = np;
+                                self.cast = nc;
+                                self.pickups = npk;
+                                self.scripts = nsc;
+                                self.music = start_music(&self.cli);
+                                self.collected.clear();
+                            }
+                        }
+                    }
                 }
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
