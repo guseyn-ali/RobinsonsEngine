@@ -508,14 +508,18 @@ impl ScriptRuntime {
                         name: name.clone(),
                         pos,
                     });
-                    self.log_once(format!("sfx:{name}"), format!("scripts: PlaySfx({name:?})"));
+                    if !name.trim().is_empty() {
+                        self.log_once(format!("sfx:{name}"), format!("scripts: PlaySfx({name:?})"));
+                    }
                 }
                 HostAction::StopSfx { name, .. } => {
                     self.pending_sfx.push(PendingSfx::Stop(name.clone()));
-                    self.log_once(
-                        format!("stopsfx:{name}"),
-                        format!("scripts: SfxStop({name:?})"),
-                    );
+                    if !name.trim().is_empty() {
+                        self.log_once(
+                            format!("stopsfx:{name}"),
+                            format!("scripts: SfxStop({name:?})"),
+                        );
+                    }
                 }
                 HostAction::SetSfxVolume { name, volume } => {
                     self.pending_sfx.push(PendingSfx::SetVolume(name, volume));
@@ -752,8 +756,17 @@ impl ScriptRuntime {
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(&who))
                 .map(|(_, _, f)| *f)
                 .unwrap_or(0.0);
+            let ap_model = self
+                .host
+                .actors
+                .values()
+                .find(|a| a.name.eq_ignore_ascii_case(&who))
+                .and_then(|a| a.params.get("model_name"))
+                .map(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let model_path = ap_model.as_deref().unwrap_or(&ph.model);
             if let Some(mut member) =
-                cast::load_prop_member(root, &ph.node, &ph.model, &mdb_path, ph.pos, facing)
+                cast::load_prop_member(root, &ph.node, model_path, &mdb_path, ph.pos, facing)
             {
                 if let Some((motion, t0)) = self.pending_motions.remove(&who.to_ascii_lowercase()) {
                     if member.set_motion(&motion) {
@@ -782,7 +795,7 @@ impl ScriptRuntime {
                 }
                 println!(
                     "scripts: loaded prop anim {} ({} -> {})",
-                    who, ph.model, mdb_path
+                    who, model_path, mdb_path
                 );
                 cast.push(member);
                 added = true;

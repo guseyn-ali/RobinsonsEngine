@@ -803,11 +803,12 @@ fn screenshot(
         }
         drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
-        if sfx.resolved_calls + sfx.unresolved_calls > 0 {
+        if sfx.resolved_calls + sfx.unresolved_calls + sfx.empty_calls > 0 {
             println!(
-                "sfx: {} resolved, {} unresolved ({} in banks)",
+                "sfx: {} resolved, {} unresolved, {} empty skipped ({} in banks)",
                 sfx.resolved_calls,
                 sfx.unresolved_calls,
+                sfx.empty_calls,
                 sfx.loaded_sound_count()
             );
         }
