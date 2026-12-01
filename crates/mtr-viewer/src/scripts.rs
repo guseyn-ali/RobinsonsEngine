@@ -1318,6 +1318,38 @@ impl ScriptRuntime {
         });
     }
 
+    /// Dispatches a cutscene kind-9 script message (`0x2B` msg, `0x0D` target).
+    pub fn send_cutscene_message(&mut self, msg: &str, target: &str) {
+        let me = self.host.avatar_handle;
+        if target.is_empty() {
+            self.host.pending_actions.push(HostAction::SendToAll {
+                sender: me,
+                msg: msg.to_owned(),
+                data: Value::Int(0),
+            });
+        } else if let Some(h) = self
+            .host
+            .actors
+            .iter()
+            .find(|(_, a)| a.name.eq_ignore_ascii_case(target))
+            .map(|(&h, _)| h)
+        {
+            self.host.pending_actions.push(HostAction::SendToActor {
+                target: h,
+                sender: me,
+                msg: msg.to_owned(),
+                data: Value::Int(0),
+            });
+        } else {
+            eprintln!("cutscene: message {msg:?} target {target:?} not found; broadcasting");
+            self.host.pending_actions.push(HostAction::SendToAll {
+                sender: me,
+                msg: msg.to_owned(),
+                data: Value::Int(0),
+            });
+        }
+    }
+
     /// Debug/interact key `I`: uses the nearest enabled interactable within 4 m of `pos`.
     pub fn interact_nearest(&mut self, pos: [f32; 3]) -> bool {
         let mut best: Option<(u32, f32)> = None;

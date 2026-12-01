@@ -186,7 +186,6 @@ impl ActorTrack {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum CutEventKind {
     Sound(String),
@@ -202,7 +201,6 @@ pub struct CutEvent {
     pub kind: CutEventKind,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct StepResult {
     pub events: Vec<CutEventKind>,

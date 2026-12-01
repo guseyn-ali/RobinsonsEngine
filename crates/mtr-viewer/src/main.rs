@@ -1438,6 +1438,29 @@ impl ApplicationHandler for App {
                     let step = cs.step(dt);
                     for ev in &step.events {
                         cs.apply_event(ev);
+                        match ev {
+                            cutscene::CutEventKind::Sound(wav) => {
+                                let ok = self.sfx.play_cutscene_sound(wav);
+                                println!(
+                                    "cutscene {}: sound {wav:?} ({})",
+                                    cs.name,
+                                    if ok { "playing" } else { "not found" }
+                                );
+                            }
+                            cutscene::CutEventKind::Message { msg, target } => {
+                                println!(
+                                    "cutscene {}: message {msg:?} -> {target:?}",
+                                    cs.name
+                                );
+                                if let Some(sc) = self.scripts.as_mut() {
+                                    sc.send_cutscene_message(msg, target);
+                                }
+                            }
+                            cutscene::CutEventKind::TextCue { id } => {
+                                println!("cutscene {}: text cue {id:?} at {:.2}s", cs.name, cs.time);
+                            }
+                            _ => {}
+                        }
                     }
                     if step.finished {
                         cut_ended = true;

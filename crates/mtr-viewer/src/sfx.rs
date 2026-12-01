@@ -194,6 +194,7 @@ pub struct SfxEngine {
     emitters: Vec<ActiveEmitter>,
     pub say: SayTable,
     pub occlusion: OcclusionTable,
+    stream_dir: Option<std::path::PathBuf>,
     pub muted: bool,
     pub resolved_calls: usize,
     pub unresolved_calls: usize,
@@ -258,6 +259,7 @@ impl SfxEngine {
             emitters: Vec::new(),
             say,
             occlusion,
+            stream_dir: root.map(|r| r.join("data_dx").join("stream")),
             muted: false,
             resolved_calls: 0,
             unresolved_calls: 0,
@@ -374,6 +376,64 @@ impl SfxEngine {
             return self.play(&phrase.phrase, pos, listener_pos, phrase.volume);
         }
         self.play(line, pos, listener_pos, 1.0)
+    }
+
+    /// Plays a `.cut` sound event (`0x1C`, e.g. `lzfly.wav` -> `LZFLY.OGG` in `common.hog`,
+    /// or `.dba` fallback).
+    pub fn play_cutscene_sound(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            self.empty_calls += 1;
+            return false;
+        }
+        let stem = trimmed
+            .strip_suffix(".wav")
+            .or_else(|| trimmed.strip_suffix(".WAV"))
+            .or_else(|| trimmed.strip_suffix(".ogg"))
+            .or_else(|| trimmed.strip_suffix(".OGG"))
+            .unwrap_or(trimmed);
+        if self.play(stem, None, [0.0; 3], 1.0) {
+            return true;
+        }
+        self.unresolved_calls = self.unresolved_calls.saturating_sub(1);
+        let ogg_name = format!("{stem}.ogg");
+        if let Some(dir) = &self.stream_dir {
+            for hog_name in ["common.hog", "english.hog"] {
+                let hog_path = dir.join(hog_name);
+                let Ok(file) = File::open(&hog_path) else {
+                    continue;
+                };
+                let Ok(mut hog) = Hog::open(BufReader::new(file)) else {
+                    continue;
+                };
+                let entry = hog
+                    .entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&ogg_name))
+                    .cloned();
+                let Some(entry) = entry else {
+                    continue;
+                };
+                let Ok(bytes) = hog.read(&entry) else {
+                    continue;
+                };
+                self.resolved_calls += 1;
+                if let Some(handle) = &self.handle {
+                    if !self.muted {
+                        if let (Ok(sink), Ok(dec)) = (
+                            Sink::try_new(handle),
+                            rodio::Decoder::new(std::io::Cursor::new(bytes)),
+                        ) {
+                            sink.append(dec);
+                            sink.detach();
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        self.unresolved_calls += 1;
+        false
     }
 
     pub fn stop(&mut self, name: &str) {
@@ -534,5 +594,37 @@ mod tests {
         assert!((distance_attenuation([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]) - 1.0).abs() < 1e-6);
         assert!((distance_attenuation([12.0, 0.0, 0.0], [0.0, 0.0, 0.0]) - 0.5).abs() < 1e-6);
         assert_eq!(distance_attenuation([70.0, 0.0, 0.0], [0.0, 0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn resolves_cutscene_sounds_from_stream_hogs() {
+        let base = std::env::var_os("MTR_GAME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var_os("HOME").unwrap_or_default();
+                std::path::PathBuf::from(home).join("Downloads/Meet the Robinson")
+            });
+        if !base.join("data_dx/stream/common.hog").is_file() {
+            return;
+        }
+        let mut sfx = SfxEngine::load(Some(&base), None, true);
+        let names = [
+            "AR_sphere.wav",
+            "BHG_001.wav",
+            "BHG_002.wav",
+            "BHG_003.wav",
+            "BHG_004.wav",
+            "GS_can.wav",
+            "OLD_01.wav",
+            "OLD_02.wav",
+            "OLD_03.wav",
+            "Sub_boss.wav",
+            "Sub_boss2.wav",
+            "convTest.wav",
+            "lab_explode",
+            "lzfly.wav",
+        ];
+        let hits = names.iter().filter(|n| sfx.play_cutscene_sound(n)).count();
+        assert_eq!(hits, 12);
     }
 }

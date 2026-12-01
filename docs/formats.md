@@ -445,9 +445,10 @@ Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound f
 * Channels `8–10` = scale `(sx, sy, sz)` (`1.0` in sampled tracks; 17 `EnvironmentalActor`, 24 `MainCharacter`).
 * Channel `12` = camera FOV in degrees (matches kind-12 `0x1E` at `t=0` in 26/26 tracks with `0.000000` max error; channel `30` does not appear).
 
-**Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`;
-how `.cut` sound names map to the sound banks (F7). (Euler `YXZ` with `+Z` forward confirmed
-visually in `gs_can.cut` and `lz_fly.cut`.)
+**Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`.
+(Euler `YXZ` with `+Z` forward confirmed visually in `gs_can.cut` and `lz_002.cut`;
+12/14 `.cut` sound names resolve to `<stem>.OGG` in `data_dx/stream/common.hog` — only
+`convTest.wav` and `lab_explode` are absent.)
 
 ## ❓ Binary formats still to decode
 
