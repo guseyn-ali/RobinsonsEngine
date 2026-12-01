@@ -1,12 +1,13 @@
 //! `.dba` ("DOMS") sound bank parser and WAV encoder.
 //!
-//! Each `.dba` file starts with a 96-byte `.dbl` wrapper (`0x00..0x60`) followed
-//! by a `DOMS` block (`doms = 0x60`). Self-relative pointers inside `DOMS`
+//! Each `.dba` file is a `.dbl` container holding one chunk of kind `0x0302`
+//! whose payload is a `DOMS` block. Self-relative pointers inside `DOMS`
 //! resolve as `(field_offset + 1) + signed_delta`.
 
+use crate::dbl::{Dbl, CHUNK_HEADER_SIZE};
 use thiserror::Error;
 
-const DOMS_OFFSET: usize = 0x60;
+const DBA_CHUNK_KIND: u16 = 0x0302;
 const DOMS_HEADER_LEN: usize = 40;
 const WAVE_TABLE_REL: usize = 0x48;
 const WAVE_ENTRY_LEN: usize = 16;
@@ -97,6 +98,13 @@ pub struct SoundEntry {
     pub flags2: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointerStats {
+    pub total: usize,
+    pub exact_string_starts: usize,
+    pub exact_table_entries: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct DbaBank {
     pub version: u32,
@@ -105,6 +113,7 @@ pub struct DbaBank {
     pub waves: Vec<WaveEntry>,
     pub cues: Vec<CueEntry>,
     pub sounds: Vec<SoundEntry>,
+    pub pointer_stats: PointerStats,
 }
 
 fn read_u16(data: &[u8], off: usize) -> Result<u16, SoundError> {
@@ -157,34 +166,42 @@ fn read_cstr(data: &[u8], off: usize) -> Result<String, SoundError> {
 
 impl DbaBank {
     pub fn parse(data: &[u8]) -> Result<Self, SoundError> {
-        if data.len() < DOMS_OFFSET + DOMS_HEADER_LEN {
+        let dbl = Dbl::parse(data).map_err(|_| SoundError::TooShort)?;
+        let chunk = dbl
+            .chunks
+            .iter()
+            .find(|c| c.kind == DBA_CHUNK_KIND)
+            .ok_or(SoundError::BadMagic)?;
+        let doms_offset = chunk.offset + CHUNK_HEADER_SIZE;
+        if chunk.data.len() < DOMS_HEADER_LEN {
             return Err(SoundError::TooShort);
         }
-        if &data[DOMS_OFFSET..DOMS_OFFSET + 4] != b"DOMS" {
+        if &data[doms_offset..doms_offset + 4] != b"DOMS" {
             return Err(SoundError::BadMagic);
         }
-        let version = read_u32(data, DOMS_OFFSET + 4)?;
-        let wave_count = read_u32(data, DOMS_OFFSET + 8)? as usize;
-        let cue_count = read_u32(data, DOMS_OFFSET + 12)? as usize;
-        let sound_count = read_u32(data, DOMS_OFFSET + 16)? as usize;
-        let wave_rel = read_u32(data, DOMS_OFFSET + 32)? as usize;
-        let wave_data_size = read_u32(data, DOMS_OFFSET + 36)? as usize;
+        let version = read_u32(data, doms_offset + 4)?;
+        let wave_count = read_u32(data, doms_offset + 8)? as usize;
+        let cue_count = read_u32(data, doms_offset + 12)? as usize;
+        let sound_count = read_u32(data, doms_offset + 16)? as usize;
+        let wave_rel = read_u32(data, doms_offset + 32)? as usize;
+        let wave_data_size = read_u32(data, doms_offset + 36)? as usize;
 
-        let wave_data_offset = DOMS_OFFSET + wave_rel;
+        let wave_data_offset = doms_offset + wave_rel;
         if wave_data_offset.saturating_add(wave_data_size) > data.len() {
             return Err(SoundError::OutOfBounds(
                 wave_data_offset.saturating_add(wave_data_size),
             ));
         }
 
-        let wave_tbl = DOMS_OFFSET + WAVE_TABLE_REL;
+        let wave_tbl = doms_offset + WAVE_TABLE_REL;
         let cue_tbl = wave_tbl
             .checked_add(wave_count * WAVE_ENTRY_LEN + 4)
             .ok_or(SoundError::OutOfBounds(wave_tbl))?;
         let sound_tbl = cue_tbl
             .checked_add(cue_count * CUE_ENTRY_LEN)
             .ok_or(SoundError::OutOfBounds(cue_tbl))?;
-        if sound_tbl + sound_count * SOUND_ENTRY_LEN > data.len() {
+        let cue_list_start = sound_tbl + sound_count * SOUND_ENTRY_LEN;
+        if cue_list_start > data.len() {
             return Err(SoundError::OutOfBounds(sound_tbl));
         }
 
@@ -224,12 +241,18 @@ impl DbaBank {
             });
         }
 
+        let mut pointer_stats = PointerStats::default();
         let mut cues = Vec::with_capacity(cue_count);
         for i in 0..cue_count {
             let ent = cue_tbl + i * CUE_ENTRY_LEN;
             let name_off = resolve_ptr(data, ent)?;
+            pointer_stats.total += 1;
+            if data.get(name_off.wrapping_sub(1)) == Some(&0) || name_off > cue_list_start {
+                pointer_stats.exact_string_starts += 1;
+            }
             let name = read_cstr(data, name_off)?;
             let wave_field_off = resolve_ptr(data, ent + 4)?;
+            pointer_stats.total += 1;
             // `wave_field_off` points to the `offset` field (+4) inside a 16-byte WaveEntry.
             let wave_base = wave_tbl + 4;
             if wave_field_off < wave_base
@@ -244,6 +267,7 @@ impl DbaBank {
             if wave_index >= wave_count {
                 return Err(SoundError::WaveIndexOutOfRange(wave_index));
             }
+            pointer_stats.exact_table_entries += 1;
             let flags = read_u32(data, ent + 8)?;
             let pitch_or_pan = read_u32(data, ent + 12)?;
             cues.push(CueEntry {
@@ -258,6 +282,10 @@ impl DbaBank {
         for i in 0..sound_count {
             let ent = sound_tbl + i * SOUND_ENTRY_LEN;
             let name_off = resolve_ptr(data, ent)?;
+            pointer_stats.total += 1;
+            if data.get(name_off.wrapping_sub(1)) == Some(&0) {
+                pointer_stats.exact_string_starts += 1;
+            }
             let name = read_cstr(data, name_off)?;
             let n_cues = read_u32(data, ent + 4)? as usize;
             let flags1 = read_u32(data, ent + 8)?;
@@ -265,8 +293,13 @@ impl DbaBank {
             let mut cue_indices = Vec::with_capacity(n_cues);
             if n_cues > 0 {
                 let list_off = resolve_ptr(data, ent + 16)?;
+                pointer_stats.total += 1;
+                if list_off >= cue_list_start && (list_off - cue_list_start).is_multiple_of(4) {
+                    pointer_stats.exact_table_entries += 1;
+                }
                 for k in 0..n_cues {
                     let cue_off = resolve_ptr(data, list_off + k * 4)?;
+                    pointer_stats.total += 1;
                     if cue_off < cue_tbl || !(cue_off - cue_tbl).is_multiple_of(CUE_ENTRY_LEN) {
                         return Err(SoundError::BadPointer {
                             offset: list_off + k * 4,
@@ -280,6 +313,7 @@ impl DbaBank {
                             target: cue_off as isize,
                         });
                     }
+                    pointer_stats.exact_table_entries += 1;
                     cue_indices.push(cue_idx);
                 }
             }
@@ -298,6 +332,7 @@ impl DbaBank {
             waves,
             cues,
             sounds,
+            pointer_stats,
         })
     }
 
@@ -486,7 +521,8 @@ mod tests {
     }
 
     fn build_synthetic_dba() -> Vec<u8> {
-        let wave_tbl = DOMS_OFFSET + WAVE_TABLE_REL; // 0xa8
+        let doms_offset = 0x60usize;
+        let wave_tbl = doms_offset + WAVE_TABLE_REL; // 0xa8
         let cue_tbl = wave_tbl + WAVE_ENTRY_LEN + 4; // 0xbc
         let sound_tbl = cue_tbl + CUE_ENTRY_LEN; // 0xd0
         let cue_list_off = sound_tbl + SOUND_ENTRY_LEN; // 0xe4
@@ -498,16 +534,30 @@ mod tests {
         let pcm = [100i16, -200, 300, -400];
         let wave_size = WAVE_FORMAT_HEADER_LEN + pcm.len() * 2;
         let total_len = wave_data_off + wave_size;
+        let chunk_data_size = (total_len - doms_offset) as u32;
 
         let mut buf = vec![0u8; total_len];
-        buf[DOMS_OFFSET..DOMS_OFFSET + 4].copy_from_slice(b"DOMS");
-        buf[DOMS_OFFSET + 4..DOMS_OFFSET + 8].copy_from_slice(&0x1005u32.to_le_bytes());
-        buf[DOMS_OFFSET + 8..DOMS_OFFSET + 12].copy_from_slice(&1u32.to_le_bytes());
-        buf[DOMS_OFFSET + 12..DOMS_OFFSET + 16].copy_from_slice(&1u32.to_le_bytes());
-        buf[DOMS_OFFSET + 16..DOMS_OFFSET + 20].copy_from_slice(&1u32.to_le_bytes());
-        let wave_rel = (wave_data_off - DOMS_OFFSET) as u32;
-        buf[DOMS_OFFSET + 32..DOMS_OFFSET + 36].copy_from_slice(&wave_rel.to_le_bytes());
-        buf[DOMS_OFFSET + 36..DOMS_OFFSET + 40].copy_from_slice(&(wave_size as u32).to_le_bytes());
+        // DBL file header (0x20 bytes)
+        buf[0..4].copy_from_slice(&0x30u32.to_le_bytes());
+        buf[8..10].copy_from_slice(b"DB");
+        buf[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[0x18..0x1c].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x1c..0x20].copy_from_slice(&chunk_data_size.to_le_bytes());
+        // DBL chunk header (0x40 bytes at 0x20..0x60)
+        buf[0x20..0x22].copy_from_slice(&DBA_CHUNK_KIND.to_le_bytes());
+        buf[0x22..0x24].copy_from_slice(&10u16.to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&chunk_data_size.to_le_bytes());
+        buf[0x28..0x2a].copy_from_slice(&2u16.to_le_bytes());
+        buf[0x2a..0x2e].copy_from_slice(b"DOMS");
+
+        buf[doms_offset..doms_offset + 4].copy_from_slice(b"DOMS");
+        buf[doms_offset + 4..doms_offset + 8].copy_from_slice(&0x1005u32.to_le_bytes());
+        buf[doms_offset + 8..doms_offset + 12].copy_from_slice(&1u32.to_le_bytes());
+        buf[doms_offset + 12..doms_offset + 16].copy_from_slice(&1u32.to_le_bytes());
+        buf[doms_offset + 16..doms_offset + 20].copy_from_slice(&1u32.to_le_bytes());
+        let wave_rel = (wave_data_off - doms_offset) as u32;
+        buf[doms_offset + 32..doms_offset + 36].copy_from_slice(&wave_rel.to_le_bytes());
+        buf[doms_offset + 36..doms_offset + 40].copy_from_slice(&(wave_size as u32).to_le_bytes());
 
         // Wave entry 0
         buf[wave_tbl + 4..wave_tbl + 8].copy_from_slice(&0u32.to_le_bytes());
@@ -565,8 +615,8 @@ mod tests {
             DbaBank::parse(&[0u8; 10]),
             Err(SoundError::TooShort)
         ));
-        let bad = vec![0u8; DOMS_OFFSET + DOMS_HEADER_LEN];
-        assert!(matches!(DbaBank::parse(&bad), Err(SoundError::BadMagic)));
+        let bad = vec![0u8; 0x60 + DOMS_HEADER_LEN];
+        assert!(matches!(DbaBank::parse(&bad), Err(SoundError::TooShort)));
     }
 
     #[test]

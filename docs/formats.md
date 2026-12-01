@@ -726,20 +726,81 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 
 ---
 
-## Sound (`.dba`, `0x600`, `0x601`)
+## ✅ Sound — `.dba` banks (`0x0302`), `0x600` emitters, `0x601` zones
 
-- **`.dba` sound banks (`crates/mtr-formats/src/sound.rs`, 29/29 files in `data_dx/sound/*.dba`):**
-  96-byte `.dbl` header (`0x00..0x60`) followed by a `DOMS` block (`doms = 0x60`, version `0x1005`):
-  - Header (`<4s9I` at `0x60`): `magic="DOMS"`, `version`, `wave_count`, `cue_count`, `sound_count`, `unk5`, `cue_rel`, `sound_rel`, `wave_data_rel`, `wave_data_size`.
-  - Self-relative pointers inside `DOMS` resolve as `(field_offset + 1) + signed_delta`.
-  - Wave table (`wave_count` × 16-byte entries at `doms + 0x48`): `offset`, `size`, `looping` (`u32 != 0`). Each wave at `doms + wave_data_rel + offset` has a 20-byte `WAVEFORMATEX` header (all 4,132 waves across 29 banks are uncompressed 16-bit mono PCM at 8000 / 11025 / 22050 / 44100 / 48000 Hz) followed by PCM samples.
-  - Cue table (`cue_count` × 20-byte entries) and Sound table (`sound_count` × 20-byte entries, each pointing to `n_cues` cue pointers). Scripts pass either sound names or cue names to `SfxPlay`.
-- **Ambient emitters (`0x600`, 24 chunks / 1,113 emitters) & sound zones (`0x601`, 21 chunks / 263 zones):**
-  8-byte header (`u16 count`, `u16 version`, `u32 rec_size`), followed by `count` records (`128` bytes for `0x600`: sound name, position, radius, volume, min_distance; `192` bytes for `0x601`: half-extents, position, 3×3 rotation, zone name).
+Reader: `crates/mtr-formats/src/sound.rs`. `mtr sound scan` parses all **29 / 29** `.dba` banks
+in `data_dx/sound/` (**4,132** waves, **12,377** cues, **2,790** sounds, **0** problems) and
+decodes every wave to 16-bit PCM. The owner listened to three exported WAVs (`metal_explode`,
+`ant_glass_land`, `dahit`): the decoding and name lookup are correct.
+`mtr sound emitters` parses all **24 / 24** `0x600` chunks (**1,113** emitters) and **21 / 21**
+`0x601` chunks (**263** zones) across the 27 levels with **0** problems.
 
-## Camera paths (`0x203`, `0x210`)
+### `.dba` container and `DOMS` header
 
-- **Polylines (`0x203`, 24 chunks / 317 paths) & splines (`0x210`, 24 chunks / 317 splines) (`crates/mtr-formats/src/campath.rs`):**
-  Both chunks start with `u16 count`, `u16 version`, and `count` `u32` record offsets.
-  - `0x203`: NUL-terminated name (`+0x00`), `u32 point_count` (`+0x40`), `point_count` × `[f32; 3]` waypoints (`+0x48..`).
-  - `0x210`: `u32 degree` (`+0x00`), `u32 ctrl_count` (`+0x04`), `ctrl_count` × `[f32; 3]` control points (`+0x20..`), transform/scale (24 bytes), NUL-terminated name.
+Each `.dba` file is a `.dbl` bundle (`platform = "DB"`) holding one chunk of kind `0x0302`
+(`version = 10`). Its payload begins with a `DOMS` header:
+
+```text
+DOMS header (0x28 bytes at chunk payload + 0x00)
+0x00  char[4]  magic           "DOMS"
+0x04  u32      version         0x1005 in all 29 banks
+0x08  u32      wave_count
+0x0C  u32      cue_count
+0x10  u32      sound_count
+0x14  u32      unk5            0x37 in menu.dba
+0x18  u32      cue_rel         relative offset to cue section
+0x1C  u32      sound_rel       relative offset to sound section
+0x20  u32      wave_data_rel   offset from DOMS start to wave audio block
+0x24  u32      wave_data_size  byte size of wave audio block
+```
+
+- **Self-relative pointers:** every pointer inside `DOMS` resolves as `(field_offset + 1) + delta`
+  (`delta` is signed `i32`). Low-bit flagging was ruled out because pointer deltas have both even
+  and odd values matching string lengths; **35,959 / 35,959** (100%) pointers across all 29 banks
+  land exactly on a NUL-terminated string start (**15,167**) or a table entry (**20,792**).
+- **Tables:**
+  - Wave table at `DOMS + 0x48`: `wave_count × 16` bytes (`0x00 u32 unk`, `0x04 u32 offset`,
+    `0x08 u32 size`, `0x0C u32 looping != 0`). Each wave at `DOMS + wave_data_rel + offset` starts
+    with a 20-byte `WAVEFORMATEX` header (all 4,132 waves are uncompressed 16-bit mono PCM at
+    8000 / 11025 / 22050 / 44100 / 48000 Hz) followed by `size - 20` PCM bytes.
+  - Cue table (`cue_count × 20` bytes): `0x00 i32 name_ptr`, `0x04 i32 wave_field_ptr` (points to
+    `wave_entry + 0x04`), `0x08 u32 flags`, `0x0C u32 pitch_or_pan`, `0x10 u32 unk`.
+  - Sound table (`sound_count × 20` bytes): `0x00 i32 name_ptr`, `0x04 u32 cue_count`,
+    `0x08 u32 flags1`, `0x0C u32 flags2`, `0x10 i32 cue_list_ptr`. Scripts pass either sound names
+    or cue names to `SfxPlay`.
+
+### Ambient emitters (`0x600`) and sound zones (`0x601`)
+
+Both chunks start with an 8-byte header (`0x00 u16 count`, `0x02 u16 version`, `0x04 u32 rec_size`):
+
+```text
+0x600 Emitter (0x80 bytes)                 0x601 Sound zone (0xC0 bytes)
+0x00  u32      0                           0x00  u32      0
+0x04  char[32] sound_name (NUL-term)       0x0C  f32[3]   half_extents
+0x2C  f32[3]   position                    0x18  f32[3]   position
+0x38  f32      radius                      0x24  f32[9]   rotation (3x3 row-major)
+0x44  f32      volume                      0x48  char[32] zone_name (NUL-term)
+0x48  f32      min_distance
+```
+
+---
+
+## 🔍 Camera paths — `.dbl` chunks `0x203` and `0x210`
+
+Reader: `crates/mtr-formats/src/campath.rs`. `mtr campath scan` parses all **24 / 24** `0x203`
+chunks (**317** polylines) and **24 / 24** `0x210` chunks (**317** splines) across the 27 levels with
+**0** problems.
+
+Both chunks start with `0x00 u16 count`, `0x02 u16 version`, `0x04 u32[count] offsets`:
+
+```text
+0x203 Polyline (variable)                  0x210 Spline (variable)
+0x00  char[64] name (NUL-term)             0x00  u32      degree
+0x40  u32      point_count                 0x04  u32      ctrl_count
+0x44  u32      0                           0x08  u32[6]   unk (0x18 bytes)
+0x48  f32[3*N] points                      0x20  f32[3*N] control_points
+                                           +12B  f32[3]   translation?, f32[3] scale?
+                                           tail  char[]   name (NUL-term)
+```
+
+❓ Open: curve basis (`0x210`) and the 24-byte header/tail blocks are not yet verified against `0x203` (see E19 K4).
