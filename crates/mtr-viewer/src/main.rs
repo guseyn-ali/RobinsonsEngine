@@ -875,6 +875,16 @@ impl ApplicationHandler for App {
                             sc.fire_nearest_warp(pos);
                         }
                     }
+                    KeyCode::KeyG => {
+                        if let Some(sc) = self.scripts.as_ref() {
+                            let pos = self
+                                .play
+                                .as_ref()
+                                .map(|p| p.player.pos.to_array())
+                                .unwrap_or_else(|| s.camera.pos.to_array());
+                            sc.dump_debug_state(pos);
+                        }
+                    }
                     // The window title follows on the next redraw.
                     KeyCode::KeyM => {
                         if let Some(m) = &self.music {

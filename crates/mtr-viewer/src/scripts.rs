@@ -18,6 +18,7 @@ pub struct TriggerVolume {
     pub max: [f32; 3],
     pub inside: bool,
     pub is_warp: bool,
+    pub initially_off: bool,
 }
 
 impl TriggerVolume {
@@ -176,6 +177,9 @@ impl ScriptRuntime {
                                 max[i] = pos[i] + 1.5;
                             }
                         }
+                        let initially_off = sec
+                            .get("ai/initialState")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("off"));
                         trigger_boxes.push(TriggerVolume {
                             handle: h,
                             name: sec.name.clone(),
@@ -185,6 +189,7 @@ impl ScriptRuntime {
                             inside: false,
                             is_warp: script_name.eq_ignore_ascii_case("warptrigger.sx")
                                 || script_name.eq_ignore_ascii_case("switchlevel.sx"),
+                            initially_off,
                         });
                     }
                 }
@@ -582,11 +587,21 @@ impl ScriptRuntime {
         }
     }
 
-    /// Fires the nearest `warptrigger.sx` or `switchlevel.sx` to `pos` (debug key `L`).
+    pub fn is_trigger_enabled(&self, t: &TriggerVolume) -> bool {
+        let hidden = self.host.actors.get(&t.handle).is_some_and(|a| a.hidden);
+        !hidden && !t.initially_off
+    }
+
+    /// Fires the nearest enabled `warptrigger.sx` or `switchlevel.sx` to `pos` (debug key `L`).
     pub fn fire_nearest_warp(&mut self, pos: [f32; 3]) -> bool {
         let mut best: Option<(usize, f32)> = None;
+        let mut skipped = 0usize;
         for (i, t) in self.trigger_boxes.iter().enumerate() {
             if !t.is_warp {
+                continue;
+            }
+            if !self.is_trigger_enabled(t) {
+                skipped += 1;
                 continue;
             }
             let cx = 0.5 * (t.min[0] + t.max[0]);
@@ -598,6 +613,7 @@ impl ScriptRuntime {
             }
         }
         let Some((idx, _)) = best else {
+            println!("scripts: no enabled warp trigger available ({skipped} disabled/hidden)");
             return false;
         };
         let t = &self.trigger_boxes[idx];
@@ -610,6 +626,34 @@ impl ScriptRuntime {
             Value::Handle(avatar),
         );
         true
+    }
+
+    /// Prints persistent globals and nearby triggers (debug key `G`).
+    pub fn dump_debug_state(&self, pos: [f32; 3]) {
+        println!(
+            "=== VM Debug ({} globals, HP {:.0}/{:.0}) ===",
+            self.host.globals.len(),
+            self.player_health,
+            self.player_max_health
+        );
+        for (k, v) in &self.host.globals {
+            println!("  global {k} = {v}");
+        }
+        println!("Nearby triggers (<= 15 m):");
+        for t in &self.trigger_boxes {
+            let cx = 0.5 * (t.min[0] + t.max[0]);
+            let cy = 0.5 * (t.min[1] + t.max[1]);
+            let cz = 0.5 * (t.min[2] + t.max[2]);
+            let dist =
+                ((cx - pos[0]).powi(2) + (cy - pos[1]).powi(2) + (cz - pos[2]).powi(2)).sqrt();
+            if dist <= 15.0 {
+                let en = self.is_trigger_enabled(t);
+                println!(
+                    "  {:28} {:20} {:5.1}m enabled={en} inside={}",
+                    t.name, t.script, dist, t.inside
+                );
+            }
+        }
     }
 
     pub fn summary(&self) -> String {
@@ -641,6 +685,7 @@ mod tests {
             max: [2.0, 4.0, 2.0],
             inside: false,
             is_warp: false,
+            initially_off: false,
         };
         assert!(t.contains([0.0, 1.0, 0.0]));
         assert!(t.contains([-2.0, 0.0, 2.0]));
