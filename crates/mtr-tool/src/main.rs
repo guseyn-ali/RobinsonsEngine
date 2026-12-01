@@ -9,6 +9,7 @@ mod mesh;
 mod props;
 mod render;
 mod skel;
+mod sound;
 mod sx;
 mod tex;
 mod vm;
@@ -82,6 +83,11 @@ enum Cmd {
     Sx {
         #[command(subcommand)]
         cmd: sx::SxCmd,
+    },
+    /// Work with .dba sound banks (DOMS)
+    Sound {
+        #[command(subcommand)]
+        cmd: sound::SoundCmd,
     },
     /// Run .sx scripts in the headless VM
     Vm {
@@ -240,6 +246,7 @@ fn main() -> Result<()> {
         Cmd::Light { cmd } => light::run(cmd),
         Cmd::Props { cmd } => props::run(cmd),
         Cmd::Sx { cmd } => sx::run(cmd),
+        Cmd::Sound { cmd } => sound::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
     }
 }

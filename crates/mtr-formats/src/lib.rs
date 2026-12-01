@@ -14,6 +14,7 @@ pub mod mesh;
 pub mod node;
 pub mod props;
 pub mod skeleton;
+pub mod sound;
 pub mod sx;
 pub mod sx_ops;
 pub mod texture;
