@@ -713,7 +713,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 * **Doors / moving platforms:** `StartMotion` (574), `StopMotion` (212), `MoveToPoint` (38), `MoveToWithSpeed` (6), `MoveTo` (5), `PathFollower_Go` (4), `PathFollower_PlaceActor` (4).
 * **Triggers / volumes / messaging:** `SendMessageToAll` (537), `SendMessageToActor` (382), `RouteMessageToFunction` (231), `TriggerBox_GetActor` (9), `ReleaseTrigger` (9), `TriggerBox_ActorCount` (7), `PullTrigger` (6).
 * **Level transitions / warping:** `GetWorldName` (57), `LevelId_GetCurrent` (16), `TeleporterMenu_AddItem` (8), `Players_SetLevelWarpPoint` (1, `warptrigger.sx`: `SendMessageToAll("SwitchLevel", level)`), `Teleporter_TeleportActor` (1).
-* **Cutscenes:** `IsCutScenePlaying` (20), `PlayCutScene` (9, e.g. `a1_robinson.sx`: `PlayCutScene("cutscene\\lz_002.cut", 1)`).
+* **Cutscenes:** `IsCutScenePlaying` (20 calls / 16 scripts, polled in `wait(0); yield;` loops or checked before starting), `PlayCutScene` (9 calls / 7 scripts, signature `(path, flag)` where `flag` is `1` in 7 sites and `0` in `a2_magma`/`a2_magma_interior`). No `Movie`/`Bink`/`Letterbox`/`Subtitle` natives exist. 10/12 script-referenced `.cut` paths exist in `data/cutscene/`; `guardian.sx` references two absent files (`guardian_bighit.cut`, `guardian_defeated.cut`).
 * **Sounds:** `SfxPlay` (414), `AieSfxPlay` (192), `SfxStop` (111), `SfxInit` (51), `SfxPlayOnActor` (26), `SfxChangeVolume` (19).
 * **Mission / objective state:** `SetPersistentGlobalData` (535), `GetPersistentGlobalData` (304), `MissionTaskComplete` (93), `StartMission` (19), `RestoreMissionStates` (11), `GetMissionState` (1).
 
