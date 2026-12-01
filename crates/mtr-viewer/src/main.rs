@@ -17,6 +17,7 @@ mod gamecam;
 mod gpu;
 mod look;
 mod music;
+mod particles;
 mod pickups;
 mod play;
 mod player;
