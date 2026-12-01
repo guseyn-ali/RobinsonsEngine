@@ -426,7 +426,6 @@ impl Renderer {
             .collect()
     }
 
-    #[allow(dead_code)]
     pub fn set_node_hidden(&mut self, node_idx: usize, hidden: bool) {
         if let Some(slot) = self.hidden_nodes.get_mut(node_idx) {
             *slot = hidden;

@@ -637,7 +637,8 @@ fn screenshot(
         r.update_actor_vertices(&p.posed_actor());
         cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
     }
-    if let Some(s) = scripts.as_ref() {
+    if let Some(s) = scripts.as_mut() {
+        s.sync_scene(&mut r, scene, play.as_mut());
         println!("{}", s.summary());
     }
     let mover_time = if cli.scripts {
@@ -899,6 +900,7 @@ impl ApplicationHandler for App {
                         Some(s.camera.pos.to_array())
                     };
                     sc.step(dt, ppos, &mut self.cast);
+                    sc.sync_scene(&mut s.renderer, &self.scene, self.play.as_mut());
                     if let Some((target_level, warp_point)) = sc.pending_warp.take() {
                         if let Some(next_dbl) =
                             scripts::ScriptRuntime::resolve_level_dbl(&self.cli.file, &target_level)

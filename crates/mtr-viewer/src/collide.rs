@@ -144,7 +144,6 @@ impl CollisionWorld {
 
     /// Level collision plus per-node prop triangles, skipping hidden nodes and applying
     /// `(node_idx, base_pos, current_pos, rot_y)` transforms for moved nodes.
-    #[allow(dead_code)]
     pub fn with_node_props(
         objects: &[CollisionObject],
         node_props: &[(usize, Vec<[[f32; 3]; 3]>)],

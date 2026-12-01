@@ -36,6 +36,10 @@ pub struct ScriptRuntime {
     pub host: WorldHost,
     pub trigger_boxes: Vec<TriggerVolume>,
     pub hidden_actors: HashSet<String>,
+    pub node_index_by_name: HashMap<String, usize>,
+    pub node_hidden: Vec<bool>,
+    pub dirty_hidden_nodes: Vec<usize>,
+    pub dirty_collision: bool,
     pub actions_logged: usize,
     pub on_screen_events: Vec<String>,
     pub pending_warp: Option<(String, Option<String>)>,
@@ -73,8 +77,11 @@ impl ScriptRuntime {
         let mut sx_cache: HashMap<PathBuf, SxScript> = HashMap::new();
 
         let mut node_pos: HashMap<String, [f32; 3]> = HashMap::new();
-        for (name, pos, _) in &scene.node_positions {
-            node_pos.insert(name.to_ascii_lowercase(), *pos);
+        let mut node_index_by_name: HashMap<String, usize> = HashMap::new();
+        for (ni, (name, pos, _)) in scene.node_positions.iter().enumerate() {
+            let lower = name.to_ascii_lowercase();
+            node_pos.insert(lower.clone(), *pos);
+            node_index_by_name.entry(lower).or_insert(ni);
         }
         for c in cast {
             node_pos.entry(c.node.to_ascii_lowercase()).or_insert(c.pos);
@@ -209,6 +216,10 @@ impl ScriptRuntime {
             host,
             trigger_boxes,
             hidden_actors: HashSet::new(),
+            node_index_by_name,
+            node_hidden: vec![false; scene.node_positions.len()],
+            dirty_hidden_nodes: Vec::new(),
+            dirty_collision: false,
             actions_logged: 0,
             on_screen_events: Vec::new(),
             pending_warp: None,
@@ -269,6 +280,16 @@ impl ScriptRuntime {
                             self.hidden_actors.insert(a.name.clone());
                         } else {
                             self.hidden_actors.remove(&a.name);
+                        }
+                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
+                        {
+                            if let Some(slot) = self.node_hidden.get_mut(ni) {
+                                if *slot != hidden {
+                                    *slot = hidden;
+                                    self.dirty_hidden_nodes.push(ni);
+                                    self.dirty_collision = true;
+                                }
+                            }
                         }
                         if let Some(m) = cast
                             .iter_mut()
@@ -370,6 +391,29 @@ impl ScriptRuntime {
             }
             self.on_screen_events.push(msg.clone());
             println!("{msg}");
+        }
+    }
+
+    pub fn sync_scene(
+        &mut self,
+        renderer: &mut crate::gpu::Renderer,
+        scene: &scene::Scene,
+        play: Option<&mut crate::play::Play>,
+    ) {
+        for ni in self.dirty_hidden_nodes.drain(..) {
+            let hidden = self.node_hidden.get(ni).copied().unwrap_or(false);
+            renderer.set_node_hidden(ni, hidden);
+        }
+        if self.dirty_collision {
+            self.dirty_collision = false;
+            if let Some(p) = play {
+                p.world = crate::collide::CollisionWorld::with_node_props(
+                    &scene.collision_objects,
+                    &scene.prop_node_tris,
+                    &self.node_hidden,
+                    &[],
+                );
+            }
         }
     }
 

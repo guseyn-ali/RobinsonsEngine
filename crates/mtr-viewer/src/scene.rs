@@ -97,7 +97,6 @@ pub struct Scene {
     /// collides with their meshes at run time.
     pub prop_triangles: Vec<[[f32; 3]; 3]>,
     /// Prop triangles grouped by `0x60` scene node index (`node_positions` index).
-    #[allow(dead_code)]
     pub prop_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
     /// Level nodes that stand in for an object loaded from its own file.
     pub placeholders: Vec<Placeholder>,
