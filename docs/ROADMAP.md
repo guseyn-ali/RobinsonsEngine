@@ -295,4 +295,4 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** in progress (Antigravity, branch ai/E20-cutscene-player) · **Size:** XL · **Depends:** E19, F11
 - **Touches:** `crates/mtr-viewer/src/{cutscene(new),main,scripts,gamecam,cast,sfx}.rs`, `crates/mtr-formats/src/cut.rs`, `crates/mtr-tool/src/cut.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/*`
 - **Goal:** `PlayCutScene("cutscene\\xxx.cut")` plays `.cut` cutscenes in `mtr-viewer` (camera curves, character `0x0100` animations at tracked positions, sounds and script messages at their times, restoring the game when done), plus fix the `a2_prometheus` General arena camera.
-- **Progress:** K1–K10 done (K10: `a2_prometheus` `General` camera mechanism found — `SetGeneralCamPositionAndTarget` called directly without `SetMainCameraByName`, and `gm_intropath` `path_cam` should override `General` during the intro pan).
+- **Progress:** K1–K11 done (K11: `SetGeneralCamPositionAndTarget` activates `General` and `path_cam` takes priority over `scripted`; verified `a2_prometheus` intro + arena shots & `A1_robinson` baseline md5 unchanged).

@@ -154,7 +154,24 @@ impl CastMember {
 
 /// Rotates model-space vertices (facing +Z) to `facing` around Y and moves them to `pos`.
 pub fn place(batches: Vec<Vec<GpuVertex>>, pos: [f32; 3], facing: f32) -> Vec<Vec<GpuVertex>> {
-    place_transform(batches, pos, glam::Quat::from_rotation_y(facing), [1.0, 1.0, 1.0])
+    let (s, c) = facing.sin_cos();
+    let turn = |v: [f32; 3]| [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+    batches
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|v| {
+                    let p = turn(v.position);
+                    GpuVertex {
+                        position: [p[0] + pos[0], p[1] + pos[1], p[2] + pos[2]],
+                        normal: turn(v.normal),
+                        ..v
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Applies `scale`, `rot`, and translation `pos` to model-space vertices.
