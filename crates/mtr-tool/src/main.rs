@@ -9,6 +9,7 @@ mod render;
 mod skel;
 mod sx;
 mod tex;
+mod vm;
 mod world;
 
 use std::path::PathBuf;
@@ -74,6 +75,11 @@ enum Cmd {
     Sx {
         #[command(subcommand)]
         cmd: sx::SxCmd,
+    },
+    /// Run .sx scripts in the headless VM
+    Vm {
+        #[command(subcommand)]
+        cmd: vm::VmCmd,
     },
 }
 
@@ -224,5 +230,6 @@ fn main() -> Result<()> {
         Cmd::World { cmd } => world::run(cmd),
         Cmd::Light { cmd } => light::run(cmd),
         Cmd::Sx { cmd } => sx::run(cmd),
+        Cmd::Vm { cmd } => vm::run(cmd),
     }
 }
