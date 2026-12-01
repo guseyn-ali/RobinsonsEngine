@@ -1,4 +1,5 @@
 mod anim;
+mod campath;
 mod commands;
 mod common;
 mod dbl;
@@ -88,6 +89,11 @@ enum Cmd {
     Sound {
         #[command(subcommand)]
         cmd: sound::SoundCmd,
+    },
+    /// Work with camera and actor paths (0x203 polylines, 0x210 splines)
+    Campath {
+        #[command(subcommand)]
+        cmd: campath::CampathCmd,
     },
     /// Run .sx scripts in the headless VM
     Vm {
@@ -247,6 +253,7 @@ fn main() -> Result<()> {
         Cmd::Props { cmd } => props::run(cmd),
         Cmd::Sx { cmd } => sx::run(cmd),
         Cmd::Sound { cmd } => sound::run(cmd),
+        Cmd::Campath { cmd } => campath::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
     }
 }

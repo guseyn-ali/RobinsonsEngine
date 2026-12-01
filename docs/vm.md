@@ -60,11 +60,16 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
   - **Trigger volume overlay (G7):** `C` collision view draws translucent `0x60` trigger AABBs colour-coded by type (cyan = warp, red = damage/death, green = checkpoint, yellow = camera, magenta = other).
   - Without `--scripts`, `mtr-viewer` renders byte-identically to `main`.
 
+## E18 additions (level-file commands, prop `.mdb`s, game sound, camera paths)
+
+- **`.AP` command blocks (K1–K6):** `mtr vm commands <dir>` inventories all 6,663 blocks across 27 `.AP` files. Added `constVel`, `constRot`, `moveRel`, `rotRel`, `slaveTo`, `collisionOn`/`Off`, `visibilityInstance`, `actorActivate`/`Deactivate`, `overrideOBB`, `setSurfaceType`, `eventN` (`messageEvent` + `proximity`), `deathcmd` + `expcmd`, `spawnPickups`, `changeMusic`, teleporter natives, and `CallNamedFunction`.
+- **Prop `.mdb` animations (K7–K8):** Animated placeholder `.dbl`s (`LeftyDoor.DBL`, `Lever.DBL`, etc.) load their matching `.mdb` (`data/characters/*.mdb` / `data/objects/*.mdb`) into `CastMember` on `ActorLoadMotion`/`StartMotion` (`CallNamedFunction`) and toggle `collision_node_tris` on `open`/`close`/`slam`.
+- **Game sound & emitters (K9–K11):** `SfxEngine` (`crates/mtr-viewer/src/sfx.rs`) loads `<level>.dba`, `Characters.dba`, `menu.dba`, `data/say.hog`, `data/soundocc.txt`, and `0x600` ambient emitters; plays `SfxPlay`/`AieSfxPlay`/`SfxPlayOnActor`/`Speak`, handles `SfxStop`/`SfxChangeVolume`, and draws `0x600` + `0x203` markers in `C` collision view.
+
 ## Still open
 
-- **More `.AP` command types:** `spawnPickups` (1,015 blocks), `constVel`/`constRot`/`moveRel` (movement), `collisionOn`/`collisionOff`, `slaveTo`, `visibilityInstance`, `actorDeactivate`, and the `eventN`, `deathcmd`, `expcmd` and `commandN` blocks are not run yet. `mtr-viewer --fire-warp` prints how often each type ran or was skipped.
+- **Remaining `.AP` command types:** `eopcmd`, `trigcmd`, `activateCmd`, `allReceivedCmd`, and `commandN` edge cases.
 - **Which warps the real game allows** is only approximated: L follows the message chain, but whether a trigger box is physically reachable isn't checked.
-- **Skinned prop animations (`ActorLoadMotion`):** `ActorLoadMotion` is logged and prop `.mdb` clips exist (`transmogrifier.mdb`, `lever.mdb`, etc.), but static `0x60` node props do not yet swap to skinned `.mdb` playback.
 - **`.var` parameter preloading:** `ParmGet*` keys not in `.AP` (e.g. `WalkToRun`) still fall back to defaults (`~36.7%` of `ParmGet*` calls).
-- **Sound banks & cutscenes:** `SfxPlay` and `PlayCutScene` are logged only (sound banks need F7; cutscenes need F11).
+- **Cutscenes:** `PlayCutScene` is logged only (needs F11).
 - **Remaining `unknown` natives (`7.2%`):** mostly AI navigation (`Ains*`, `UseNavMesh_*`) and minigame-specific helpers (`CBHud*`, `DigDug*`).

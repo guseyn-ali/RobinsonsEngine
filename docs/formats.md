@@ -664,3 +664,23 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
   3 return values); confirm each native's signature before implementing it in the VM (E13).
 * Exact semantics of the 14/5,934 functions where linear stack-depth analysis hit a mismatch, and rare opcodes `0x07`, `0x2A`, `0x2B..0x2D`.
 * Meaning of `0x50` (`table_50`) and `0x58`/`0x60` tables.
+
+---
+
+## Sound (`.dba`, `0x600`, `0x601`)
+
+- **`.dba` sound banks (`crates/mtr-formats/src/sound.rs`, 29/29 files in `data_dx/sound/*.dba`):**
+  96-byte `.dbl` header (`0x00..0x60`) followed by a `DOMS` block (`doms = 0x60`, version `0x1005`):
+  - Header (`<4s9I` at `0x60`): `magic="DOMS"`, `version`, `wave_count`, `cue_count`, `sound_count`, `unk5`, `cue_rel`, `sound_rel`, `wave_data_rel`, `wave_data_size`.
+  - Self-relative pointers inside `DOMS` resolve as `(field_offset + 1) + signed_delta`.
+  - Wave table (`wave_count` × 16-byte entries at `doms + 0x48`): `offset`, `size`, `looping` (`u32 != 0`). Each wave at `doms + wave_data_rel + offset` has a 20-byte `WAVEFORMATEX` header (all 4,132 waves across 29 banks are uncompressed 16-bit mono PCM at 8000 / 11025 / 22050 / 44100 / 48000 Hz) followed by PCM samples.
+  - Cue table (`cue_count` × 20-byte entries) and Sound table (`sound_count` × 20-byte entries, each pointing to `n_cues` cue pointers). Scripts pass either sound names or cue names to `SfxPlay`.
+- **Ambient emitters (`0x600`, 24 chunks / 1,113 emitters) & sound zones (`0x601`, 21 chunks / 263 zones):**
+  8-byte header (`u16 count`, `u16 version`, `u32 rec_size`), followed by `count` records (`128` bytes for `0x600`: sound name, position, radius, volume, min_distance; `192` bytes for `0x601`: half-extents, position, 3×3 rotation, zone name).
+
+## Camera paths (`0x203`, `0x210`)
+
+- **Polylines (`0x203`, 24 chunks / 317 paths) & splines (`0x210`, 24 chunks / 317 splines) (`crates/mtr-formats/src/campath.rs`):**
+  Both chunks start with `u16 count`, `u16 version`, and `count` `u32` record offsets.
+  - `0x203`: NUL-terminated name (`+0x00`), `u32 point_count` (`+0x40`), `point_count` × `[f32; 3]` waypoints (`+0x48..`).
+  - `0x210`: `u32 degree` (`+0x00`), `u32 ctrl_count` (`+0x04`), `ctrl_count` × `[f32; 3]` control points (`+0x20..`), transform/scale (24 bytes), NUL-terminated name.

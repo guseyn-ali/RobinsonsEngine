@@ -5,6 +5,7 @@
 
 pub mod anim;
 pub mod ap;
+pub mod campath;
 pub mod collision;
 pub mod dbl;
 pub mod hog;

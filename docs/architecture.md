@@ -35,13 +35,15 @@ mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
 | `sx_ops` | `.sx` bytecode opcode table and disassembler | Scripts (`.sx`): bytecode |
 | `var` | `scene.var`, `tonemapping.var`, `LightBloom.var` | Level look |
 | `worlddb` | `data/WorldDatabase.txt` | Level music |
+| `sound` | `.dba` (`DOMS`) sound banks, `0x600` emitters, `0x601` sound zones | Sound (`.dba`, `0x600`, `0x601`) |
+| `campath` | chunks `0x203` polylines, `0x210` splines | Camera paths (`0x203`, `0x210`) |
 
 Rules: parsers take byte slices and return `Result`; they never panic on bad input, never
 touch the file system, and carry their byte layout in the module's `//!` docs.
 
 ## `crates/mtr-tool`: the `mtr` inspector
 
-Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `props`, `sx`, `vm`. Each has `list`
+Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `props`, `sound`, `campath`, `sx`, `vm`. Each has `list`
 (one file) and `scan` (the whole install, with a problem count); some can export (PNG, OBJ).
 `render.rs` is a small orthographic software rasteriser, used by `mtr mesh png` to check
 geometry, textures and poses without a GPU.
@@ -60,7 +62,8 @@ geometry, textures and poses without a GPU.
 | `collide.rs` | `CollisionWorld`: a grid of collision triangles (level + props); floor, ray and push-out queries |
 | `cast.rs` | Characters standing in levels: a node name → model + idle animation table |
 | `pickups.rs` | Pickup models at their nodes: spinning, bobbing, collected on touch |
-| `music.rs` | Level music: `WorldDatabase.txt` → `music.hog` → looped with rodio |
+| `music.rs` | Level music: `WorldDatabase.txt` → `music.hog` → looped with rodio (supports `changeMusic` fade/switch) |
+| `sfx.rs` | Game SFX & ambient emitters: `.dba` banks, `say.hog`, `soundocc.txt`, `0x600` positional loops |
 | `scripts.rs` | Optional `--scripts` cooperative `.sx` VM runtime (`mtr-vm` `ScriptWorld` + `WorldHost`) |
 
 Frame loop (play mode): input → `Play::step` (controller against `CollisionWorld`, animation
