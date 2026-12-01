@@ -295,4 +295,4 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** in progress (Antigravity, branch ai/E20-cutscene-player) · **Size:** XL · **Depends:** E19, F11
 - **Touches:** `crates/mtr-viewer/src/{cutscene(new),main,scripts,gamecam,cast,sfx}.rs`, `crates/mtr-formats/src/cut.rs`, `crates/mtr-tool/src/cut.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/*`
 - **Goal:** `PlayCutScene("cutscene\\xxx.cut")` plays `.cut` cutscenes in `mtr-viewer` (camera curves, character `0x0100` animations at tracked positions, sounds and script messages at their times, restoring the game when done), plus fix the `a2_prometheus` General arena camera.
-- **Progress:** K1–K3 done (natives/call sites, curve channels/rotations/FOV, character models/world coords/bone matches & open keys proven across all 47 .cut files).
+- **Progress:** K1–K4 done (K4: `CutscenePlayer` core + unit tests matching `lz_fly`/`gs_can`/`gg_001`).

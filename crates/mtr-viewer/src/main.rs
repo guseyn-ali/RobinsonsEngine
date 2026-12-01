@@ -12,6 +12,8 @@
 
 mod cast;
 mod collide;
+#[allow(dead_code)]
+mod cutscene;
 mod gamecam;
 mod gpu;
 mod look;
