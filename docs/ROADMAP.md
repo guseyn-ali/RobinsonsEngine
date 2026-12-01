@@ -128,7 +128,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** done (Antigravity, branch ai/E18-living-world) · **Size:** M–L
 - **Touches:** `formats/src/sound.rs`, `tool/src/sound.rs`, `viewer/src/sfx.rs`
 - **Inputs:** `data_dx/sound/*.dba` (29). Emitters (`0x600`, 1,113) and zones (`0x601`, 263). `.say` files in `data/say.hog`, `data/soundocc.txt`.
-- **Done:** 29/29 `.dba` banks scan & decode 16-bit PCM (WAV export verified); 24/24 `0x600` & 21/21 `0x601` chunks scan with 0 problems.
+- **Done:** 29/29 `.dba` banks scan & decode 16-bit PCM (checked by ear by the owner: exported `metal_explode` (A1_SubBasement), `ant_glass_land` and `dahit` (Characters) play the sounds their names describe, at the right speed); 24/24 `0x600` & 21/21 `0x601` chunks scan with 0 problems.
 
 ### F8: Collision extras
 - **Status:** open · **Size:** M
