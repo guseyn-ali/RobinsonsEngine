@@ -78,6 +78,9 @@ pub struct ScriptRuntime {
     pub pending_cam: Vec<crate::gamecam::CameraEvent>,
     pub pending_cast: Vec<(String, String)>,
     pending_motions: HashMap<String, (String, f32)>,
+    /// What each `pathfollowercam.sx` camera's Init set up (target actor or point, time),
+    /// used when it is activated.
+    path_cam_setup: HashMap<u32, PathCamSetup>,
     last_warp_point: Option<String>,
     /// Debug key `L`: count Wilbur as standing inside this trigger for the given seconds, so
     /// trigger scripts that poll `TriggerBox_ActorCount` see him there.
@@ -363,6 +366,7 @@ impl ScriptRuntime {
             pending_cam: Vec::new(),
             pending_cast: Vec::new(),
             pending_motions: HashMap::new(),
+            path_cam_setup: HashMap::new(),
             last_warp_point: None,
             forced_inside: None,
             logged_once: HashSet::new(),
@@ -761,41 +765,32 @@ impl ScriptRuntime {
                 }
                 HostAction::SetPathCam {
                     caller,
-                    path_name,
                     target_actor,
                     target_point,
                     time_active,
+                    ..
                 } => {
-                    let chosen = path_name
-                        .as_deref()
-                        .and_then(|pn| {
-                            self.host
-                                .paths
-                                .iter()
-                                .find(|p| p.name.eq_ignore_ascii_case(pn))
-                                .cloned()
-                        })
-                        .or_else(|| self.host.paths.first().cloned());
-                    let target_pt = target_point.or_else(|| {
-                        target_actor
-                            .filter(|&h| h != self.host.avatar_handle)
-                            .and_then(|h| self.host.actors.get(&h).map(|a| a.position))
-                    });
-                    if let Some(sp) = chosen {
-                        let cname = self
-                            .host
-                            .actors
-                            .get(&caller)
-                            .map(|a| a.name.as_str())
-                            .unwrap_or("cam");
-                        println!("pathcam: {cname} -> {} (time={time_active:?})", sp.name);
-                        self.pending_cam
-                            .push(crate::gamecam::CameraEvent::PathCamStart {
-                                spline: sp,
-                                target_point: target_pt,
-                                time_active,
-                            });
+                    let setup = self.path_cam_setup.entry(caller).or_default();
+                    if let Some(t) = target_actor {
+                        setup.target_actor = Some(t);
+                        setup.target_point = None;
                     }
+                    if target_point.is_some() {
+                        setup.target_point = target_point;
+                        setup.target_actor = None;
+                    }
+                    if time_active.is_some() {
+                        setup.time_active = time_active;
+                    }
+                }
+                HostAction::ActivatePathCam { actor } => {
+                    self.activate_path_cam(actor);
+                }
+                HostAction::DeactivatePathCam { actor } => {
+                    let name = self.host.actors.get(&actor).map(|a| a.name.clone());
+                    println!("pathcam: {} off", name.as_deref().unwrap_or("?"));
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::PathCamClear);
                 }
                 HostAction::SetMainCamera { name } => {
                     println!("cam: SetMainCameraByName({name:?})");
@@ -849,6 +844,60 @@ impl ScriptRuntime {
                 _ => {}
             }
         }
+    }
+
+    /// Build the camera for an activated `pathfollowercam.sx` actor from its `.AP` keys and
+    /// what its Init set up.
+    fn activate_path_cam(&mut self, actor: u32) {
+        let Some(a) = self.host.actors.get(&actor) else {
+            return;
+        };
+        let name = a.name.clone();
+        let text = |k: &str| a.params.get(k).map(|v| v.as_str()).unwrap_or_default();
+        let num = |k: &str| text(k).trim().parse::<f32>().ok();
+        let setup = self.path_cam_setup.get(&actor).cloned().unwrap_or_default();
+        let target_point = setup.target_point.or_else(|| {
+            setup
+                .target_actor
+                .filter(|&h| h != 0 && h != self.host.avatar_handle)
+                .and_then(|h| self.host.actors.get(&h).map(|t| t.position))
+        });
+        let rig = if text("cam_radio_id").trim() == "1" {
+            let path_name = text("path_name");
+            let Some(spline) = self
+                .host
+                .paths
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&path_name))
+                .cloned()
+            else {
+                println!("pathcam: {name} names path {path_name:?}, which this level lacks");
+                return;
+            };
+            let speed = num("path_speed").unwrap_or(0.0);
+            let end_delay = num("path_end_delay").unwrap_or(0.0);
+            println!(
+                "pathcam: {name} on -> rides {} at {speed} m/s, end delay {end_delay} s, target {target_point:.2?}",
+                spline.name
+            );
+            crate::gamecam::CamRig::Path {
+                spline,
+                speed,
+                end_delay,
+            }
+        } else {
+            println!(
+                "pathcam: {name} on -> stationary at {:.2?} for {:?} s, target {target_point:.2?}",
+                a.position, setup.time_active
+            );
+            crate::gamecam::CamRig::Fixed(a.position)
+        };
+        self.pending_cam
+            .push(crate::gamecam::CameraEvent::PathCamStart {
+                rig,
+                target_point,
+                time_active: setup.time_active,
+            });
     }
 
     fn log_once(&mut self, key: String, msg: String) {
@@ -1355,4 +1404,12 @@ mod tests {
         assert!(!t.contains([2.5, 1.0, 0.0]));
         assert!(!t.contains([0.0, -0.5, 0.0]));
     }
+}
+
+/// What a `pathfollowercam.sx` camera's Init set up with the `SetPathCam*` natives.
+#[derive(Debug, Clone, Default)]
+struct PathCamSetup {
+    target_actor: Option<u32>,
+    target_point: Option<[f32; 3]>,
+    time_active: Option<f32>,
 }

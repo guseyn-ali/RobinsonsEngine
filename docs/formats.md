@@ -789,27 +789,57 @@ Both chunks start with an 8-byte header (`0x00 u16 count`, `0x02 u16 version`, `
 
 Reader: `crates/mtr-formats/src/campath.rs`. `mtr campath scan` parses all **24 / 24** `0x203`
 chunks (**317** polylines) and **24 / 24** `0x210` chunks (**317** splines) across the 27 levels with
-**0** problems.
+**0** problems. Every `0x210` spline has a `0x203` polyline of the same name (**317 / 317**).
 
-Both chunks start with `0x00 u16 count`, `0x02 u16 version`, `0x04 u32[count] offsets`:
+Both chunks start with `u16 count`, `u16 version`, then `u32 offset[count]` (record offsets from the
+chunk start).
 
-```text
-0x203 Polyline (variable)                  0x210 Spline (variable)
-0x00  char[64] name (NUL-term)             0x00  u32      degree
-0x40  u32      point_count                 0x04  u32      ctrl_count
-0x44  u32      0                           0x08  u32      knot_count
-0x48  f32[3*N] points                      0x0C  u32[5]   zero (0x14 bytes)
-                                           0x20  f32[3*N] control_points
-                                           tail  f32[K]   knots
-                                           end   char[]   name (NUL-term)
-```
+`0x203` record (one per path):
 
-- **Curve basis (proven across 317 / 317 pairs):** evaluating `0x210` with Cox-de Boor non-uniform
-  B-splines over its stored knot vector fits the matching `0x203` polyline far better than
-  Catmull-Rom or single-span Bézier (`bspline`: mean **0.4470 m**, median **0.0886 m**, max
-  14.4508 m; `catmull-rom`: mean **0.6264 m**, median **0.1895 m**, max 14.4547 m; `bezier`: mean
-  **1.2008 m**, median **0.3117 m**, max 72.8273 m). Top-down `--collision` screenshots in
-  `a1_robinson` and `a1_subbasement2` confirm the evaluated spline lines follow the corridors.
+| Offset | Type | Field |
+|---|---|---|
+| `0x00` | `char[64]` | name, NUL-terminated |
+| `0x40` | `u32` | point count `N` |
+| `0x44` | `u32` | 0 |
+| `0x48` | `f32[3]` × `N` | points |
+
+`0x210` record (one per path):
+
+| Offset | Type | Field |
+|---|---|---|
+| `0x00` | `u32` | low 5 bits: degree. Bit `0x20`: periodic (closed) curve |
+| `0x04` | `u32` | control-point count `n` |
+| `0x08` | `u32` | knot count `K` |
+| `0x0C` | 20 bytes | zero in all 317 records |
+| `0x20` | `f32[3]` × `n` | control points |
+| then | `f32` × `K` | knots |
+| then | `char[]` | name, NUL-terminated |
+
+- **First word.** Seen values: 3 (272 records), `0x23` (43), 1 (1), 2 (1). The 43 `0x23` records
+  are all degree 3 with the `0x20` bit set. That bit marks **periodic** curves: in every one of
+  them the last 3 control points repeat the first 3, the knots are uniform and unclamped (e.g. `-0.25,
+  -0.125, …, 1.25`), and the matching `0x203` polyline is closed (**43 / 43**). Examples:
+  `PATH_CamBot_*` (security-camera patrols), `gm_intropath` (the Prometheus intro camera),
+  `GP_ANTPATROLPATH*`. Reading the whole word as the degree (35) was a bug.
+- **Knots.** `K = n + degree − 1` in all 317 records: the usual B-spline knot vector (`n + degree +
+  1`) without its first and last knot, which never affect the curve inside its domain
+  `[knot[degree], knot[n]]`. `PathSpline::eval` uses de Boor's algorithm over that domain.
+- **`0x203` is the same curve as cubic Bézier segments.** For the 315 cubic pairs, the polyline has
+  `3 × spans + 1` points (`+ 3` for periodic curves: one extra span that returns to the start).
+  Every third point is a span end, and **3,361 / 3,361** of them lie on the `0x210` B-spline at the
+  matching knot (largest gap 0.1 mm). So both chunks describe one curve, and the
+  B-spline evaluator is exact at every span boundary. The scan checks this. Verified by eye: the
+  `a1_subbasement2` top-down `--collision` view (`--at NPC_CamBotSecret`) draws `0x210` in magenta and
+  `0x203`-as-Bézier in cyan; they trace the same closed loops inside the CamBot room.
+- 🔍 **The handles between span ends** don't come from the B-spline. In **5,440 / 6,178** cases
+  (245 / 315 curves exact), each handle is a third of the chord between the span ends, pointing
+  along the difference of the neighbouring span ends (clamped at the curve ends). That looks like an
+  exporter's Catmull-Rom-style smoothing. The misses are the periodic curves' first handle and a few
+  curves with unclamped knots but no periodic bit (e.g. `GM_patrolpath3a`, knots `-2 … 10`), off by
+  a few cm to 2.6 m. Which of the two shapes the game's runtime follows is ❓. The viewer and the
+  `Path_*` natives use the B-spline.
+- ❓ The two non-cubic paths, `R5_Camera1_path` (degree 2) and `curve2` (degree 1), have polylines
+  that don't follow this layout. They are not compared.
 
 ### ✅ Camera data (`.AP` volumes, actors, and `.sx` natives)
 
@@ -818,5 +848,17 @@ Surveyed across all 27 levels via `mtr camera survey`:
 - **Camera volumes (`cameravolume.sx`):** **63** instances across **9** levels (`a1_sciencefair`: 21, `a2_oldtown2`: 14, `a2_magma_interior`: 7, `a1_egypt`: 6, `a2_altfuture`: 6, `a1_robinsonhouse_ext`: 5, `a2_altfuture_warehouse2`: 2, `a1_subbasement`: 1, `a2_prometheus`: 1).
   - `.AP` keys: `ai/distance` (59×, `1.00..12.00` — metres behind Wilbur, guess), `ai/distance_enable` (59× true), `ai/pitch` (54×, `-3.00..60.00` — degrees, guess), `ai/pitch_enable` (54× true), `ai/speed_threshhold` (19×, `0.50`), `ai/speed_threshhold_enable` (19× true), `ai/sticky` (63×: 13 true, 50 false), `player_included` (63× true), `ai/strMsgEnter` (63×), `ai/strMsgExit` (63×).
 - **Named camera actors (non-volume):** **258** instances across the 27 levels, **258 / 258** have a `0x60` scene node giving position and orientation (`pathfollowercam.sx`: 200, `walkintrigger.sx`: 21, `Spawner.sx`: 13, `class:compactor`: 11, `camerabot2.sx`: 9, others: 4). Examples: `MR_Camera3`, `CAM_transmog`, `cannon_introcam`, `TRIG_KitchenCam`.
+- **Path follower cameras (`pathfollowercam.sx`, 200 instances):** the `.AP` key `cam_radio`
+  splits them exactly. **60 / 60** `cam_radio_path` cameras have a `path_name` and the keys
+  `path_speed` (1–15), `path_accel`, `path_decel`, `path_end_delay`. **140 / 140**
+  `cam_radio_stationary` cameras have no `path_name` and a `path_time` instead (1.5–10 s, and
+  10000). The script's Init only configures the camera (`SetPathCamTimeActive`, `SetPathCamTarget`
+  or `SetPathCamTargetPoint` per `target_behavior_id` 1 actor / 2 player / 3 named point). The
+  camera takes over only when its `ai/activateMsg` arrives (`HandleD_Go` →
+  `ActorActivatePathFollowerCam(self)`), and it gives the view back through
+  `ActorDeactivatePathFollowerCam` (message `EndPathFollowerCam`). The viewer follows that: a
+  stationary camera sits at its own node for `path_time` seconds; a path camera travels its
+  curve from the start at `path_speed` m/s and finishes `path_end_delay` s after the end.
+  ❓ How `path_accel` / `path_decel` shape the speed (ignored for now).
 - **Path references:** **243 / 317** `0x203`/`0x210` paths are referenced by name in `.AP` parameters (e.g. `ai/path_name`, `st1/path_name`, `st1/orien_path`).
 - **Camera & path natives:** **63+** distinct `Camera*`/`Cam*`/`Path*` natives in `.sx` scripts, including `SetMainCameraByName` (6 calls, `delta=-2`), `SetGeneralCamPositionAndTarget` (4 calls, `delta=-8`), `CameraSetBossCamTarget` / `CameraSetBossCamSourceDistance` (2 calls each, `delta=-2`), `CameraGetPosition` / `CameraGetFacingVector` (`delta=+3`), `CameraShake` (`delta=-6`), `CameraShakeSimple` (`delta=-3`), `SetPathCamTarget` / `SetPathCamProperties`, `Path_GetPathByName`, `Path_Length`, `Path_PointFromT`, `Path_PointFromDistance`, `Path_NearestDistance`, `Path_TangentFromT`, and `PathFollower_*`.

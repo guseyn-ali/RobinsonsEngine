@@ -107,8 +107,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 ### F4: Camera paths `0x203` / `0x210`
 - **Status:** done (Antigravity, branch ai/E19-game-camera) · **Size:** M
 - **Touches:** `formats/src/campath.rs`, `tool/src/campath.rs`, `viewer/src/{gpu,main}.rs`
-- **Inputs:** names like `MR_campath`. `0x203` polylines (317 paths) and `0x210` B-splines with knot vectors (317 splines; mean `0.4470m` / med `0.0886m` vs `0x203`).
-- **Done:** all 27 levels scan with 0 problems; `0x210` splines drawn as `LineList` lines in top-down `C` collision view follow level corridors.
+- **Inputs:** names like `MR_campath`. `0x210` is a B-spline (degree in the low 5 bits of word 0; bit `0x20` = periodic, 43 closed loops); `0x203` is the same curve as cubic Bézier segments: 3,361 / 3,361 span ends lie on the B-spline (max 0.1 mm), 43 / 43 periodic polylines closed. The handles between span ends follow a chord/3 rule in 5,440 / 6,178 cases (🔍).
+- **Done:** all 27 levels scan with 0 problems; in the `C` collision view `0x210` (magenta) and `0x203` drawn as Bézier curves (cyan) trace the same curves, e.g. the closed CamBot loops in `a1_subbasement2`.
 
 ### F5: Per-model properties `0x209`
 - **Status:** done · **Size:** S
@@ -289,3 +289,4 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** `crates/mtr-viewer/src/{gamecam(new),main,scripts,gpu}.rs`, `crates/mtr-vm/src/world_host.rs`, `crates/mtr-formats/src/{campath,sound}.rs`, `crates/mtr-tool/src/{camera(new),campath,sound}.rs`, `docs/*`
 - **Goal:** Replace the viewer's simple chase camera with the game's camera driven by camera volumes, camera paths (`0x203`/`0x210`), named camera actors, and camera/path natives; fix E18 review loose ends (`.dba` via `Dbl::parse`, magnifier model & empty sound name checks, house-style docs).
 - **Progress:** K1–K12 done (all 4 phases complete: E18 loose ends fixed, `mtr camera survey`, `0x210` B-spline basis verified, `Path_*`/`PathFollower_*` natives, `GameCamera` follow/volumes/path/scripted/queries/shake/controls/`--cam`, docs & final verification)
+- **K13 (Claude, review fixes):** `0x210` periodic flag decoded (43 closed paths had been evaluated with "degree 35"); exact `0x203`↔`0x210` check replaces the basis-comparison table; `PathFollower` loops on closed paths; `pathfollowercam.sx` cameras now start only on `ActorActivatePathFollowerCam`, stationary ones at their own node and path ones on their `path_name` curve (before, every `SetPathCam*` call put the camera on the level's first path); camera shake now applies on every camera mode, not just follow; screenshot mode applies camera events without `--walk`.

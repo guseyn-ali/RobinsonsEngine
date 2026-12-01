@@ -31,60 +31,89 @@ impl PathPolyline {
     }
 }
 
+/// Bit in the first `0x210` word: the curve is periodic (a closed loop). Its last `degree`
+/// control points repeat the first ones and its knots are uniform and unclamped.
+pub const SPLINE_PERIODIC: u32 = 0x20;
+
 #[derive(Debug, Clone)]
 pub struct PathSpline {
     pub name: String,
+    /// Low 5 bits of the record's first word.
     pub degree: u32,
+    /// The rest of the first word: only [`SPLINE_PERIODIC`] occurs.
+    pub flags: u32,
     pub control_points: Vec<[f32; 3]>,
+    /// The stored knots: `control_points + degree - 1` of them (the full vector minus its first and
+    /// last knot, which never affect the curve inside its domain).
     pub knots: Vec<f32>,
 }
 
 impl PathSpline {
-    /// Evaluate the B-spline at normalized parameter `t` in `0.0..=1.0` using
-    /// Cox-de Boor with the stored knot vector.
-    pub fn eval(&self, t: f32) -> [f32; 3] {
+    pub fn is_periodic(&self) -> bool {
+        self.flags & SPLINE_PERIODIC != 0
+    }
+
+    /// The full knot vector (`n + degree + 1` knots), or `None` if the record can't be evaluated
+    /// as a B-spline. The two missing outer knots are repeated (clamped) or extrapolated
+    /// (periodic); they only matter outside the domain.
+    fn full_knots(&self) -> Option<Vec<f32>> {
         let n = self.control_points.len();
-        if n == 0 {
-            return [0.0; 3];
+        let deg = self.degree as usize;
+        if deg == 0 || n <= deg || self.knots.len() != n + deg - 1 {
+            return None;
         }
-        if n == 1 {
-            return self.control_points[0];
-        }
-        let deg = (self.degree as usize).min(n - 1);
-        if deg == 0 || self.knots.len() < n + deg - 1 {
-            return eval_polyline(&self.control_points, t);
-        }
-
-        let mut k_full = Vec::with_capacity(self.knots.len() + 2);
-        k_full.push(self.knots[0]);
-        k_full.extend_from_slice(&self.knots);
-        k_full.push(*self.knots.last().unwrap_or(&1.0));
-
-        let u0 = k_full[deg];
-        let u1 = k_full[n];
-        if u1 <= u0 {
-            return self.control_points[0];
-        }
-        let tc = t.clamp(0.0, 1.0);
-        let u = if tc >= 1.0 {
-            u1 - 1e-6 * (u1 - u0)
+        let k = &self.knots;
+        let (first, last) = if self.is_periodic() && k.len() >= 2 {
+            (2.0 * k[0] - k[1], 2.0 * k[k.len() - 1] - k[k.len() - 2])
         } else {
-            u0 + tc * (u1 - u0)
+            (k[0], k[k.len() - 1])
         };
+        let mut f = Vec::with_capacity(k.len() + 2);
+        f.push(first);
+        f.extend_from_slice(k);
+        f.push(last);
+        Some(f)
+    }
 
+    /// The parameter domain `[knot[degree], knot[n]]` of the full knot vector.
+    pub fn domain(&self) -> Option<(f32, f32)> {
+        let f = self.full_knots()?;
+        let (u0, u1) = (f[self.degree as usize], f[self.control_points.len()]);
+        (u1 > u0).then_some((u0, u1))
+    }
+
+    /// The distinct knot values inside the domain, in order: the span boundaries.
+    pub fn span_knots(&self) -> Vec<f32> {
+        let (Some(f), Some((u0, u1))) = (self.full_knots(), self.domain()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<f32> = Vec::new();
+        for &k in &f {
+            if k >= u0 && k <= u1 && out.last().is_none_or(|&l| k > l) {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    /// The polar form (blossom) of the span that contains `span_u`, at the `degree` arguments in
+    /// `args`. With all arguments equal to `u` it is the curve point at `u`; with `a`s and `b`s
+    /// (the span's ends) it gives the span's Bézier control points.
+    fn blossom(&self, f: &[f32], span_u: f32, args: &[f32]) -> [f32; 3] {
+        let n = self.control_points.len();
+        let deg = self.degree as usize;
         let mut k = n - 1;
         for idx in deg..n {
-            if k_full[idx] <= u && u < k_full[idx + 1] {
+            if f[idx] <= span_u && span_u < f[idx + 1] {
                 k = idx;
                 break;
             }
         }
-
         let mut p: Vec<[f32; 3]> = (k - deg..=k).map(|j| self.control_points[j]).collect();
-        for r in 1..=deg {
+        for (r, &u) in (1..=deg).zip(args) {
             for j in (r..=deg).rev() {
-                let left = k_full[j + k - deg];
-                let right = k_full[j + 1 + k - r];
+                let left = f[j + k - deg];
+                let right = f[j + 1 + k - r];
                 let denom = right - left;
                 let alpha = if denom.abs() > 1e-12 {
                     (u - left) / denom
@@ -97,6 +126,27 @@ impl PathSpline {
             }
         }
         p[deg]
+    }
+
+    /// Evaluate at knot-space parameter `u` (clamped to the domain), by de Boor's algorithm.
+    pub fn eval_u(&self, u: f32) -> [f32; 3] {
+        let (Some(f), Some((u0, u1))) = (self.full_knots(), self.domain()) else {
+            return eval_polyline(&self.control_points, 0.0);
+        };
+        let u = u.clamp(u0, u1);
+        let args = vec![u; self.degree as usize];
+        // At the very end, evaluate in the last span (whose right end is u1).
+        let span_u = if u >= u1 { u1 - 1e-6 * (u1 - u0) } else { u };
+        self.blossom(&f, span_u, &args)
+    }
+
+    /// Evaluate at normalized parameter `t` in `0.0..=1.0`, mapped linearly onto the knot domain.
+    /// A record that isn't a valid B-spline falls back to its control polygon.
+    pub fn eval(&self, t: f32) -> [f32; 3] {
+        match self.domain() {
+            Some((u0, u1)) => self.eval_u(u0 + t.clamp(0.0, 1.0) * (u1 - u0)),
+            None => eval_polyline(&self.control_points, t),
+        }
     }
 
     /// Evaluate the tangent vector at normalized parameter `t` in `0.0..=1.0`.
@@ -115,9 +165,14 @@ impl PathSpline {
         }
     }
 
-    /// Approximate arc length over 64 uniform parameter samples.
+    /// Sample count for the arc-length helpers: 16 per span, at least 64.
+    fn steps(&self) -> usize {
+        (self.span_knots().len().saturating_sub(1) * 16).max(64)
+    }
+
+    /// Approximate arc length over uniform parameter samples.
     pub fn length(&self) -> f32 {
-        let steps = 64;
+        let steps = self.steps();
         let mut total = 0.0f32;
         let mut prev = self.eval(0.0);
         for i in 1..=steps {
@@ -130,7 +185,7 @@ impl PathSpline {
 
     /// Approximate normalized parameter `t` in `0.0..=1.0` for an arc-length distance.
     pub fn t_from_distance(&self, distance: f32) -> f32 {
-        let steps = 64;
+        let steps = self.steps();
         if distance <= 0.0 {
             return 0.0;
         }
@@ -153,7 +208,7 @@ impl PathSpline {
 
     /// Nearest arc-length distance on the spline to `point`.
     pub fn nearest_distance(&self, point: [f32; 3]) -> f32 {
-        let steps = 64;
+        let steps = self.steps();
         let mut best_d2 = f32::MAX;
         let mut best_dist = 0.0f32;
         let mut accum = 0.0f32;
@@ -185,52 +240,6 @@ impl PathSpline {
         }
         best_dist
     }
-
-    /// Evaluate as a single de Casteljau Bézier curve (used for basis comparison).
-    pub fn eval_bezier(&self, t: f32) -> [f32; 3] {
-        if self.control_points.is_empty() {
-            return [0.0; 3];
-        }
-        let tc = t.clamp(0.0, 1.0);
-        let mut cur = self.control_points.clone();
-        while cur.len() > 1 {
-            cur = cur
-                .windows(2)
-                .map(|w| {
-                    [
-                        (1.0 - tc) * w[0][0] + tc * w[1][0],
-                        (1.0 - tc) * w[0][1] + tc * w[1][1],
-                        (1.0 - tc) * w[0][2] + tc * w[1][2],
-                    ]
-                })
-                .collect();
-        }
-        cur[0]
-    }
-
-    /// Evaluate as a uniform Catmull-Rom spline (used for basis comparison).
-    pub fn eval_catmull_rom(&self, t: f32) -> [f32; 3] {
-        let pts = &self.control_points;
-        if pts.len() < 4 {
-            return self.eval_bezier(t);
-        }
-        let spans = pts.len() - 3;
-        let u = t.clamp(0.0, 1.0) * spans as f32;
-        let seg = (u as usize).min(spans - 1);
-        let s = u - seg as f32;
-        let s2 = s * s;
-        let s3 = s2 * s;
-        let (p0, p1, p2, p3) = (pts[seg], pts[seg + 1], pts[seg + 2], pts[seg + 3]);
-        let mut out = [0.0; 3];
-        for c in 0..3 {
-            out[c] = 0.5
-                * (2.0 * p1[c]
-                    + (-p0[c] + p2[c]) * s
-                    + (2.0 * p0[c] - 5.0 * p1[c] + 4.0 * p2[c] - p3[c]) * s2
-                    + (-p0[c] + 3.0 * p1[c] - 3.0 * p2[c] + p3[c]) * s3);
-        }
-        out
-    }
 }
 
 pub fn eval_polyline(pts: &[[f32; 3]], t: f32) -> [f32; 3] {
@@ -252,40 +261,6 @@ pub fn eval_polyline(pts: &[[f32; 3]], t: f32) -> [f32; 3] {
 
 pub fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
-pub fn max_dist_to_polyline(samples: &[[f32; 3]], poly: &[[f32; 3]]) -> f32 {
-    if poly.is_empty() {
-        return 0.0;
-    }
-    if poly.len() == 1 {
-        return samples
-            .iter()
-            .map(|&s| dist(s, poly[0]))
-            .fold(0.0, f32::max);
-    }
-    let mut max_d = 0.0f32;
-    for &s in samples {
-        let mut best = f32::MAX;
-        for w in poly.windows(2) {
-            let ab = [w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]];
-            let ap = [s[0] - w[0][0], s[1] - w[0][1], s[2] - w[0][2]];
-            let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-            let t = if ab2 > 1e-12 {
-                ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let q = [
-                w[0][0] + ab[0] * t,
-                w[0][1] + ab[1] * t,
-                w[0][2] + ab[2] * t,
-            ];
-            best = best.min(dist(s, q));
-        }
-        max_d = max_d.max(best);
-    }
-    max_d
 }
 
 fn read_u16(data: &[u8], off: usize) -> Result<u16, CampathError> {
@@ -378,7 +353,7 @@ pub fn parse_polylines_chunk(payload: &[u8]) -> Result<Vec<PathPolyline>, Campat
     Ok(out)
 }
 
-/// Parse a `.dbl` chunk `0x210` (B-spline control-point paths with knot vector).
+/// Parse a `.dbl` chunk `0x210` (B-spline paths: degree and flags, control points, knots).
 pub fn parse_splines_chunk(payload: &[u8]) -> Result<Vec<PathSpline>, CampathError> {
     let ranges = parse_offset_table(payload)?;
     let mut out = Vec::with_capacity(ranges.len());
@@ -387,7 +362,7 @@ pub fn parse_splines_chunk(payload: &[u8]) -> Result<Vec<PathSpline>, CampathErr
         if rec.len() < 0x20 {
             return Err(CampathError::TooShort);
         }
-        let degree = read_u32(rec, 0)?;
+        let word = read_u32(rec, 0)?;
         let npts = read_u32(rec, 4)? as usize;
         let nknots = read_u32(rec, 8)? as usize;
         let name_off = 0x20 + npts * 12 + nknots * 4;
@@ -414,7 +389,8 @@ pub fn parse_splines_chunk(payload: &[u8]) -> Result<Vec<PathSpline>, CampathErr
         let name = read_cstr(rec, name_off)?;
         out.push(PathSpline {
             name,
-            degree,
+            degree: word & 0x1F,
+            flags: word & !0x1F,
             control_points,
             knots,
         });
@@ -476,6 +452,60 @@ mod tests {
         assert!((mid[0] - 1.5).abs() < 1e-3);
         assert!((end[0] - 3.0).abs() < 1e-3);
         assert!((s[0].length() - 3.0).abs() < 1e-2);
+    }
+
+    fn spline(word: u32, cvs: &[[f32; 3]], knots: &[f32]) -> PathSpline {
+        let name = b"loop\0";
+        let rec_len = 0x20 + cvs.len() * 12 + knots.len() * 4 + name.len();
+        let mut b = vec![0u8; 8 + rec_len];
+        b[0..2].copy_from_slice(&1u16.to_le_bytes());
+        b[4..8].copy_from_slice(&8u32.to_le_bytes());
+        b[8..12].copy_from_slice(&word.to_le_bytes());
+        b[12..16].copy_from_slice(&(cvs.len() as u32).to_le_bytes());
+        b[16..20].copy_from_slice(&(knots.len() as u32).to_le_bytes());
+        let mut off = 8 + 0x20;
+        for v in cvs.iter().flatten().chain(knots) {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        b[off..off + name.len()].copy_from_slice(name);
+        parse_splines_chunk(&b).expect("parse 0x210").remove(0)
+    }
+
+    #[test]
+    fn periodic_flag_and_closed_curve() {
+        // A square of 4 points as a periodic cubic: the last 3 CVs repeat the first 3, and the
+        // n + 2 knots are uniform and unclamped, like the game's 0x23 records.
+        let sq = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 0.0, 4.0],
+            [0.0, 0.0, 4.0],
+        ];
+        let cvs: Vec<[f32; 3]> = (0..7).map(|i| sq[i % 4]).collect();
+        let knots: Vec<f32> = (0..9).map(|i| (i as f32 - 2.0) * 0.25).collect();
+        let s = spline(0x23, &cvs, &knots);
+        assert_eq!(s.degree, 3);
+        assert!(s.is_periodic());
+        assert_eq!(s.domain(), Some((0.0, 1.0)));
+        assert_eq!(s.span_knots().len(), 5);
+        let (a, b) = (s.eval(0.0), s.eval(1.0));
+        assert!(dist(a, b) < 1e-4, "closed loop: {a:?} vs {b:?}");
+        // A uniform cubic B-spline point is (P0 + 4 P1 + P2) / 6.
+        assert!(dist(a, [20.0 / 6.0, 0.0, 4.0 / 6.0]) < 1e-4, "{a:?}");
+        // Symmetric square: the curve stays inside it and never reaches a corner.
+        for i in 0..=40 {
+            let p = s.eval(i as f32 / 40.0);
+            assert!(
+                p[0] > 0.1 && p[0] < 3.9 && p[2] > 0.1 && p[2] < 3.9,
+                "{p:?}"
+            );
+        }
+        // Without the flag the same word would have been read as degree 35.
+        assert_eq!(
+            spline(3, &cvs[..4], &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).flags,
+            0
+        );
     }
 
     #[test]

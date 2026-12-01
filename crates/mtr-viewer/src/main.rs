@@ -301,11 +301,38 @@ fn campath_debug_lines(dbl_path: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
     };
     let mut segs = Vec::new();
     let color = [1.0, 0.1, 0.9, 1.0];
+    // The 0x203 polylines, drawn as the cubic Bézier curves they describe, in cyan.
+    let poly_color = [0.1, 0.9, 1.0, 1.0];
     for ch in &dbl.chunks {
+        if ch.kind == 0x0203 {
+            if let Ok(polys) = mtr_formats::campath::parse_polylines_chunk(ch.trimmed()) {
+                for p in polys {
+                    if p.points.len() < 4 || (p.points.len() - 1) % 3 != 0 {
+                        for w in p.points.windows(2) {
+                            segs.push((w[0], w[1], poly_color));
+                        }
+                        continue;
+                    }
+                    for b in p.points.windows(4).step_by(3) {
+                        let at = |t: f32| {
+                            let u = 1.0 - t;
+                            let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                            [0, 1, 2].map(|c| (0..4).map(|i| w[i] * b[i][c]).sum::<f32>())
+                        };
+                        let mut prev = b[0];
+                        for i in 1..=8 {
+                            let cur = at(i as f32 / 8.0);
+                            segs.push((prev, cur, poly_color));
+                            prev = cur;
+                        }
+                    }
+                }
+            }
+        }
         if ch.kind == 0x0210 {
             if let Ok(splines) = mtr_formats::campath::parse_splines_chunk(ch.trimmed()) {
                 for sp in splines {
-                    let steps = 32;
+                    let steps = (sp.span_knots().len() * 16).max(32);
                     let mut prev = sp.eval(0.0);
                     for i in 1..=steps {
                         let cur = sp.eval(i as f32 / steps as f32);
@@ -780,6 +807,14 @@ fn screenshot(
             g.yaw = cam.yaw;
             g.pitch = cam.pitch;
             g.step(0.0, p, r.look.fov);
+            // Camera events the scripts sent before the shot (warm-up, --send-msg); without
+            // this a shot taken with no --walk would ignore them.
+            if let Some(s) = scripts.as_mut() {
+                for ev in s.pending_cam.drain(..) {
+                    g.handle_event(ev);
+                }
+                g.step(0.0, p, r.look.fov);
+            }
         }
         let start = p.player.pos;
         let keys: HashSet<KeyCode> = if cli.run {
@@ -907,6 +942,11 @@ fn screenshot(
     let use_gamecam = !cam_fly && play.is_some() && (cli.scripts || cam_path);
     let (eye, view_proj) = if use_gamecam {
         let v = gc.as_ref().unwrap().view();
+        let gap = Vec3::from(v.eye).distance(Vec3::from(v.target));
+        println!(
+            "gamecam: eye {:.2?} target {:.2?} ({gap:.2} m apart)",
+            v.eye, v.target
+        );
         let near = (cam.speed * 0.01).clamp(0.003, 0.1);
         (v.eye, v.view_proj(w as f32 / h as f32, near, cam.far))
     } else {

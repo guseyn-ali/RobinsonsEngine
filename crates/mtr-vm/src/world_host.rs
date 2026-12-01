@@ -191,6 +191,14 @@ pub enum HostAction {
         target_point: Option<[f32; 3]>,
         time_active: Option<f32>,
     },
+    /// `ActorActivatePathFollowerCam(actor)`: a `pathfollowercam.sx` camera takes over.
+    ActivatePathCam {
+        actor: u32,
+    },
+    /// `ActorDeactivatePathFollowerCam(actor)`: it hands the view back.
+    DeactivatePathCam {
+        actor: u32,
+    },
     SetMainCamera {
         name: String,
     },
@@ -922,7 +930,14 @@ impl WorldHost {
                 pf.target_speed
             };
             if speed.abs() > 1e-4 && len > 1e-4 {
-                pf.distance = (pf.distance + speed * dt).clamp(0.0, len);
+                pf.distance += speed * dt;
+                // A periodic (closed) path loops; an open one stops at its ends. Looping is our
+                // reading of the closed flag, not something the data states.
+                pf.distance = if sp.is_periodic() {
+                    pf.distance.rem_euclid(len)
+                } else {
+                    pf.distance.clamp(0.0, len)
+                };
                 let t = sp.t_from_distance(pf.distance);
                 let pos = sp.eval(t);
                 if let Some(a) = self.actors.get_mut(&handle) {
@@ -1642,6 +1657,17 @@ impl Host for WorldHost {
             | "SetPathCamTargetingBehavior"
             | "SetPathTextMessage" => {
                 self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
+            "ActorActivatePathFollowerCam" | "ActorDeactivatePathFollowerCam" => {
+                self.record_call(name, ImplKind::Real);
+                let actor = args.first().map(Value::as_handle).unwrap_or(caller);
+                self.pending_actions
+                    .push(if name == "ActorActivatePathFollowerCam" {
+                        HostAction::ActivatePathCam { actor }
+                    } else {
+                        HostAction::DeactivatePathCam { actor }
+                    });
                 Vec::new()
             }
             "SetMainCameraByName" => {
@@ -3086,6 +3112,7 @@ mod tests {
         host.load_paths(vec![mtr_formats::campath::PathSpline {
             name: "patrol".into(),
             degree: 3,
+            flags: 0,
             control_points: vec![
                 [0.0, 0.0, 0.0],
                 [3.0, 0.0, 0.0],
@@ -3175,6 +3202,62 @@ mod tests {
             .as_f32();
         assert!((d - 3.0).abs() < 0.05);
         assert!((host.actors[&1].position[0] - 3.0).abs() < 0.15);
+    }
+
+    #[test]
+    fn path_follower_loops_on_a_closed_path() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "ant", [0.0, 0.0, 0.0]);
+        // A periodic cubic around a 4 m square (flag 0x20): last 3 CVs repeat the first 3.
+        let sq = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 0.0, 4.0],
+            [0.0, 0.0, 4.0],
+        ];
+        let spline = mtr_formats::campath::PathSpline {
+            name: "loop".into(),
+            degree: 3,
+            flags: mtr_formats::campath::SPLINE_PERIODIC,
+            control_points: (0..7).map(|i| sq[i % 4]).collect(),
+            knots: (0..9).map(|i| (i as f32 - 2.0) * 0.25).collect(),
+        };
+        let len = spline.length();
+        let start = spline.eval(0.0);
+        host.load_paths(vec![spline]);
+        let call = |host: &mut WorldHost, name: &str, args: &[Value], arity: i32| {
+            host.call_native(1, name, args, &signature(name, arity))
+                .unwrap()
+        };
+        call(
+            &mut host,
+            "PathFollower_SetPath",
+            &[Value::Handle(1), Value::Handle(1)],
+            -2,
+        );
+        call(
+            &mut host,
+            "PathFollower_SetCurrentSpeed",
+            &[Value::Handle(1), Value::Float(len)],
+            -2,
+        );
+        call(&mut host, "PathFollower_Go", &[Value::Handle(1)], -1);
+        // One and a quarter laps: past the end of the curve, so it must wrap round.
+        host.advance(1.25);
+        let d = call(
+            &mut host,
+            "PathFollower_GetDistance",
+            &[Value::Handle(1)],
+            0,
+        )[0]
+        .as_f32();
+        assert!((d - 0.25 * len).abs() < 0.05 * len, "d={d} len={len}");
+        let pos = host.actors[&1].position;
+        let gap = ((pos[0] - start[0]).powi(2) + (pos[2] - start[2]).powi(2)).sqrt();
+        assert!(
+            gap > 1.0,
+            "should have moved on from the start, not stopped there: {pos:?}"
+        );
     }
 
     #[test]

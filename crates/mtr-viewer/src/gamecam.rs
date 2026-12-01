@@ -72,12 +72,14 @@ pub enum CameraEvent {
     VolumeExit {
         name: String,
     },
+    /// A `pathfollowercam.sx` camera was activated (`ActorActivatePathFollowerCam`).
     PathCamStart {
-        spline: PathSpline,
+        rig: CamRig,
+        /// Where to look; `None` means at Wilbur.
         target_point: Option<[f32; 3]>,
+        /// Stationary cameras: `path_time` seconds, then back to the previous camera.
         time_active: Option<f32>,
     },
-    #[allow(dead_code)]
     PathCamClear,
     SetMainCamera {
         name: String,
@@ -114,11 +116,28 @@ enum ScriptedMode {
     Boss,
 }
 
+/// Where a `pathfollowercam.sx` camera's eye is. The `.AP` key `cam_radio` decides it:
+/// `cam_radio_path` cameras (all 60 have a `path_name`) ride that curve, and
+/// `cam_radio_stationary` ones (all 140 have none) sit at their own node.
+#[derive(Debug, Clone)]
+pub enum CamRig {
+    Fixed([f32; 3]),
+    /// Travel the curve from its start at `speed` m/s; hold the end for `end_delay` s, then
+    /// finish. With no speed, sit at the point of the curve nearest the target.
+    Path {
+        spline: PathSpline,
+        speed: f32,
+        end_delay: f32,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct PathCamState {
-    spline: PathSpline,
+    rig: CamRig,
     target_point: Option<[f32; 3]>,
     time_left: Option<f32>,
+    distance: f32,
+    end_timer: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -218,15 +237,16 @@ impl GameCamera {
                     .retain(|v| !v.name.eq_ignore_ascii_case(&name));
             }
             CameraEvent::PathCamStart {
-                spline,
+                rig,
                 target_point,
                 time_active,
             } => {
-                let prev_time = self.path_cam.as_ref().and_then(|p| p.time_left);
                 self.path_cam = Some(PathCamState {
-                    spline,
+                    rig,
                     target_point,
-                    time_left: time_active.or(prev_time),
+                    time_left: time_active,
+                    distance: 0.0,
+                    end_timer: 0.0,
                 });
             }
             CameraEvent::PathCamClear => {
@@ -297,9 +317,15 @@ impl GameCamera {
     pub fn set_path_cam_by_name(&mut self, paths: &[PathSpline], name: &str) -> bool {
         if let Some(sp) = paths.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
             self.path_cam = Some(PathCamState {
-                spline: sp.clone(),
+                rig: CamRig::Path {
+                    spline: sp.clone(),
+                    speed: 0.0,
+                    end_delay: 0.0,
+                },
                 target_point: None,
                 time_left: None,
+                distance: 0.0,
+                end_timer: 0.0,
             });
             true
         } else {
@@ -323,8 +349,14 @@ impl GameCamera {
         self.manual_timer = 0.0;
     }
 
-    /// Advance the active camera (path, scripted, or follow) by `dt` seconds.
+    /// Advance the active camera (path, scripted, or follow) by `dt` seconds, then add any
+    /// running shake on top, whichever camera is active.
     pub fn step(&mut self, dt: f32, play: &Play, fov_deg: f32) {
+        self.step_base(dt, play, fov_deg);
+        self.apply_shake(dt);
+    }
+
+    fn step_base(&mut self, dt: f32, play: &Play, fov_deg: f32) {
         match self.scripted {
             ScriptedMode::General { eye, target } | ScriptedMode::Named { eye, target } => {
                 self.view = CamView {
@@ -359,9 +391,28 @@ impl GameCamera {
                 .target_point
                 .map(Vec3::from)
                 .unwrap_or_else(|| play.focus());
-            let d = pc.spline.nearest_distance(target.to_array());
-            let t = pc.spline.t_from_distance(d);
-            let eye = pc.spline.eval(t);
+            let mut finished = false;
+            let eye = match &pc.rig {
+                CamRig::Fixed(eye) => *eye,
+                CamRig::Path {
+                    spline,
+                    speed,
+                    end_delay,
+                } => {
+                    if *speed > 0.0 {
+                        let len = spline.length();
+                        pc.distance = (pc.distance + speed * dt).min(len);
+                        if pc.distance >= len {
+                            pc.end_timer += dt;
+                            finished = pc.end_timer > *end_delay;
+                        }
+                        spline.eval(spline.t_from_distance(pc.distance))
+                    } else {
+                        let d = spline.nearest_distance(target.to_array());
+                        spline.eval(spline.t_from_distance(d))
+                    }
+                }
+            };
             self.view = CamView {
                 eye,
                 target: target.to_array(),
@@ -369,9 +420,10 @@ impl GameCamera {
             };
             if let Some(left) = &mut pc.time_left {
                 *left -= dt;
-                if *left <= 0.0 {
-                    self.path_cam = None;
-                }
+                finished |= *left <= 0.0;
+            }
+            if finished {
+                self.path_cam = None;
             }
             return;
         }
@@ -426,6 +478,9 @@ impl GameCamera {
             target: target.to_array(),
             fov_deg,
         };
+    }
+
+    fn apply_shake(&mut self, dt: f32) {
         if let Some(sh) = &mut self.shake {
             sh.elapsed += dt.max(0.016);
             if sh.elapsed >= sh.duration {
