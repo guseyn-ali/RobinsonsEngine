@@ -275,7 +275,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** `crates/mtr-vm/src/{commands,lib,world_host}.rs`, `crates/mtr-formats/src/sx_ops.rs`, `crates/mtr-viewer/src/{scripts,main}.rs`, `crates/mtr-tool/src/vm.rs`
 - **Done:** `ProcessCommand` + `.AP` command blocks (`sendMsg`, visibility, `kill`, delays), interactables, `initialcmd`; message-driven warp gating for `L` (Shift+L forces, I interacts); script state switching by returned function name; opcode fixes `0x0D`/`0x0E` (swapped), `0x1C` (not a negation), `0x0A` (`swap`); `DamageRadius`/`SetupCheckpoint` argument order. See docs/vm.md.
 
-### E18: Remaining `.AP` command types (proposed)
-- **Status:** open · **Size:** M · **Depends:** E17
-- **Touches:** `crates/mtr-vm/src/{commands,world_host}.rs`, `crates/mtr-viewer/src/scripts.rs`
-- **Goal:** run `constVel`/`constRot`/`moveRel` (moving props), `collisionOn`/`collisionOff`, `spawnPickups`, `slaveTo`, `visibilityInstance`, and the `eventN`/`deathcmd` blocks. Prove each with a whole-install count and a screenshot.
+### E18: Living world: level-file commands, object animations, game sound, camera paths
+- **Status:** in progress (Antigravity, branch ai/E18-living-world) · **Size:** XL · **Depends:** E17
+- **Touches:** `crates/mtr-vm/src/{commands,world_host}.rs`, `crates/mtr-formats/src/{sound,campath}.rs`, `crates/mtr-tool/src/*`, `crates/mtr-viewer/src/{scripts,scene,gpu,collide,pickups,music,main}.rs`
+- **Goal:** Phase A: `.AP` command blocks (`constVel`/`constRot`/`moveRel`/`slaveTo`, `collisionOn`/`Off`, `visibilityInstance`, `actorActivate`/`Deactivate`, `overrideOBB`, `setSurfaceType`, `eventN`/`commandN`/`deathcmd`/`expcmd`/`eopcmd`/`trigcmd`/`activateCmd`/`allReceivedCmd`, `spawnPickups`, music triggers & teleporters); Phase B: prop `.mdb` playback & animated doors/levers with collision updates; Phase C: `.dba` sound banks, `SfxPlay`/`.say`/`soundocc.txt`, `0x600`/`0x601` ambient emitters; Phase D: camera paths `0x203`/`0x210` & docs/verification.
+- **Progress:** (starting)
