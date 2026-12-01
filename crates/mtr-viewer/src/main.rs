@@ -127,6 +127,9 @@ struct Cli {
     /// Play a .cut cutscene immediately on load (path or name under data/cutscene/)
     #[arg(long)]
     cut: Option<String>,
+    /// Disable particle emitters and rendering (byte-identical to baseline)
+    #[arg(long)]
+    no_particles: bool,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -573,6 +576,7 @@ fn main() -> Result<()> {
         music,
         music_name,
         sfx,
+        particles: particles::ParticleSystem::new(1000),
         play,
         fly,
         gamecam,
@@ -1157,6 +1161,24 @@ fn screenshot(
         (cam.pos.to_array(), cam.view_proj(w as f32 / h as f32))
     };
     r.eye = eye;
+    if !cli.no_particles {
+        let mut psys = particles::ParticleSystem::new(1000);
+        psys.load_level(&cli.file, scene, &mut r);
+        let sim_t = if cli.time > 0.0 {
+            cli.time
+        } else if cli.walk > 0.0 {
+            cli.walk
+        } else {
+            1.0
+        };
+        let p_steps = ((sim_t * 60.0).round() as usize).max(1);
+        for step_i in 0..p_steps {
+            let (pb, pi) = psys.step(1.0 / 60.0, eye);
+            if step_i + 1 == p_steps {
+                r.set_particles(&pb, &pi);
+            }
+        }
+    }
     if cli.bench_frames > 0 {
         let avg_ms = r.bench_draw(w, h, view_proj, cli.bench_frames);
         println!("bench ({} frames): {avg_ms:.3} ms/frame", cli.bench_frames);
@@ -1196,6 +1218,7 @@ struct App {
     music: Option<music::Music>,
     music_name: Option<String>,
     sfx: sfx::SfxEngine,
+    particles: particles::ParticleSystem,
     /// Play mode (levels): Wilbur and the collision world.
     play: Option<play::Play>,
     /// Free camera instead of following Wilbur.
@@ -1317,6 +1340,10 @@ impl ApplicationHandler for App {
         renderer.show_collision = self.cli.collision;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
+        if !self.cli.no_particles {
+            self.particles
+                .load_level(&self.cli.file, &self.scene, &mut renderer);
+        }
         upload_movers(&mut renderer, &self.cast, &self.pickups);
         renderer.update_cast_vertices(&posed_movers(
             &self.cast,
@@ -1584,6 +1611,13 @@ impl ApplicationHandler for App {
                                     .add_debug_volumes(&self.sfx.emitter_debug_boxes());
                                 s.renderer
                                     .add_debug_lines(&campath_debug_lines(&self.cli.file));
+                                if !self.cli.no_particles {
+                                    self.particles.load_level(
+                                        &self.cli.file,
+                                        &self.scene,
+                                        &mut s.renderer,
+                                    );
+                                }
                                 self.collected.clear();
                             }
                         }
@@ -1704,6 +1738,10 @@ impl ApplicationHandler for App {
                     &self.gamecam,
                     &s.camera,
                 );
+                if !self.cli.no_particles {
+                    let (pb, pi) = self.particles.step(dt, view_cam.eye);
+                    s.renderer.set_particles(&pb, &pi);
+                }
                 match s.surface.get_current_texture() {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());

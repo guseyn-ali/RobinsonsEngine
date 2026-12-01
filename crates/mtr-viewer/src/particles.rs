@@ -6,12 +6,16 @@ use std::fs;
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
+use mtr_formats::ap::ApFile;
 use mtr_formats::dbl::Dbl;
+use mtr_formats::light::{parse_locators, LOCATOR_CHUNK};
 use mtr_formats::particle::{parse_bundle, Curve4, EmitterRecord, ParticleBundle};
 use mtr_formats::texture::TextureSet;
+use mtr_formats::worlddb::WorldDatabase;
 
 use crate::gpu::Renderer;
-use crate::scene::Image;
+use crate::music;
+use crate::scene::{Image, Scene};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -188,6 +192,99 @@ impl ParticleSystem {
         self.load_dbl(&pdir.join("universal.dbl"), renderer);
     }
 
+    /// Load particle banks and spawn `.AP` level emitters at their `0x60`/`0x201` positions.
+    pub fn load_level(&mut self, dbl_path: &Path, scene: &Scene, renderer: &mut Renderer) {
+        self.files.clear();
+        self.systems_by_name.clear();
+        self.effects_by_name.clear();
+        self.active_emitters.clear();
+        self.particles.clear();
+
+        let Some(root) = music::game_root(dbl_path) else {
+            return;
+        };
+        let Some(level) = music::level_name(dbl_path) else {
+            return;
+        };
+
+        let mut extra_files = Vec::new();
+        let mut max_p = 1000usize;
+        let wdb_path = root.join("data/WorldDatabase.txt");
+        if let Ok(text) = fs::read_to_string(&wdb_path) {
+            let db = WorldDatabase::parse(&text);
+            if let Some(m) = db
+                .get(&level, "maxparticles")
+                .and_then(|v| v.trim().parse().ok())
+            {
+                max_p = m;
+            }
+            for idx in 1..=8 {
+                if let Some(val) = db.get(&level, &format!("particles{idx}")) {
+                    extra_files.push(val.trim().to_string());
+                }
+            }
+        }
+        self.set_max_particles(max_p);
+        self.load_for_level(&root, &level, &extra_files, renderer);
+
+        let ap_path = dbl_path.with_extension("AP");
+        let Ok(ap_text) = fs::read_to_string(&ap_path) else {
+            return;
+        };
+        let Ok(ap) = ApFile::parse(&ap_text) else {
+            return;
+        };
+
+        let mut positions: HashMap<String, [f32; 3]> = HashMap::new();
+        for (name, pos, _) in &scene.node_positions {
+            positions.entry(name.to_ascii_lowercase()).or_insert(*pos);
+        }
+        if let Ok(bytes) = fs::read(dbl_path) {
+            if let Ok(dbl) = Dbl::parse(&bytes) {
+                for c in &dbl.chunks {
+                    if c.kind == LOCATOR_CHUNK {
+                        if let Ok(locs) = parse_locators(c.data) {
+                            for l in locs {
+                                positions
+                                    .entry(l.name.to_ascii_lowercase())
+                                    .or_insert(l.position);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut spawned = 0usize;
+        for sec in &ap.sections {
+            let Some(em_name) = sec.get("emitter_name") else {
+                continue;
+            };
+            let em_trim = em_name.trim();
+            if em_trim.is_empty() || em_trim.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            let Some(&pos) = positions.get(&sec.name.to_ascii_lowercase()) else {
+                continue;
+            };
+            let lod_override = sec
+                .get("LOD2RadiusOverride")
+                .and_then(|v| v.trim().parse::<f32>().ok());
+            let active = !sec
+                .get("active")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+            if self.add_emitter(&sec.name, em_trim, pos, lod_override, active) {
+                spawned += 1;
+            }
+        }
+        if spawned > 0 {
+            println!(
+                "particles: {spawned} level emitters loaded (max {max_p}, {} textures)",
+                self.files.iter().map(|f| f.tex_count).sum::<usize>()
+            );
+        }
+    }
+
     fn resolve_effect_emitters(&self, name: &str) -> Option<(Vec<ResolvedEmitter>, f32, f32, f32)> {
         let key = name.trim().to_ascii_lowercase();
         if let Some(&(fi, si)) = self.systems_by_name.get(&key) {
@@ -263,7 +360,7 @@ impl ParticleSystem {
             emit_interval,
             fade_dist,
             cull_dist,
-            timer: 0.0,
+            timer: emit_interval,
             elapsed: 0.0,
             active,
             one_shot: false,
