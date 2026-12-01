@@ -8,7 +8,7 @@ use mtr_formats::dbl::Dbl;
 use mtr_formats::light::{parse_lights, parse_locators, LIGHT_CHUNK, LOCATOR_CHUNK};
 use mtr_formats::node::parse_nodes;
 use mtr_formats::sx::SxScript;
-use mtr_formats::sx_ops::{analyze_stack, disassemble, Operand};
+use mtr_formats::sx_ops::{analyze_stack, disassemble, pretty_function, Operand};
 
 use crate::common::{collect_dbls, collect_ext, read_file};
 
@@ -25,6 +25,9 @@ pub enum SxCmd {
         /// Only show functions whose name contains this text
         #[arg(long)]
         function: Option<String>,
+        /// Fold stack expressions into readable statements
+        #[arg(long)]
+        pretty: bool,
     },
     /// List every native engine function called across .sx scripts
     Natives { dir: PathBuf },
@@ -75,9 +78,18 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 );
             }
         }
-        SxCmd::Disasm { file, function } => {
+        SxCmd::Disasm {
+            file,
+            function,
+            pretty,
+        } => {
             let bytes = read_file(&file)?;
             let sx = SxScript::parse(&bytes)?;
+            let st = if pretty {
+                Some(analyze_stack(&sx))
+            } else {
+                None
+            };
             let func_at: BTreeMap<u16, &str> = sx
                 .functions
                 .iter()
@@ -96,6 +108,13 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                     fd.end_word,
                     (fd.end_word - fd.start_word) * 2
                 );
+                if let Some(st) = &st {
+                    let (lines, _) = pretty_function(&sx, &fd, &st.fn_deltas);
+                    for l in lines {
+                        println!("{l}");
+                    }
+                    continue;
+                }
                 match fd.result {
                     Ok(instrs) => {
                         for ins in instrs {
@@ -252,6 +271,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             let (mut exts_total, mut exts_ok) = (0usize, 0usize);
             let (mut vars_total, mut vars_ok, mut vars_neg) = (0usize, 0usize, 0usize);
             let (mut stack_ok, mut stack_total) = (0usize, 0usize);
+            let (mut pretty_ok, mut pretty_total) = (0usize, 0usize);
             let mut native_deltas: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
             let (mut words_total, mut words_once) = (0usize, 0usize);
             let mut op_hist: BTreeMap<u16, (&'static str, usize)> = BTreeMap::new();
@@ -280,6 +300,16 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                         words_total += total_w;
                         let mut word_hits = vec![0u32; total_w];
                         let dis = disassemble(&sx);
+                        let st = analyze_stack(&sx);
+                        stack_ok += st.consistent;
+                        stack_total += st.total;
+                        for fd in &dis {
+                            pretty_total += 1;
+                            let (_, clean) = pretty_function(&sx, fd, &st.fn_deltas);
+                            if clean {
+                                pretty_ok += 1;
+                            }
+                        }
                         let mut all_starts = BTreeSet::new();
                         let mut per_fn = Vec::new();
                         for fd in dis {
@@ -383,9 +413,6 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                 }
                             }
                         }
-                        let st = analyze_stack(&sx);
-                        stack_ok += st.consistent;
-                        stack_total += st.total;
                         words_once += word_hits.iter().filter(|&&c| c == 1).count();
                     }
                     Err(e) => problems.push(format!("{rel}: {e}")),
@@ -452,7 +479,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             );
             let same_arity = native_deltas.values().filter(|s| s.len() == 1).count();
             println!(
-                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({same_arity}/{} natives consistent arity), vars: {vars_ok}/{vars_total} valid ({vars_neg} negative slots), stack: {stack_ok}/{stack_total} consistent, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
+                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({same_arity}/{} natives consistent arity), vars: {vars_ok}/{vars_total} valid ({vars_neg} negative slots), stack: {stack_ok}/{stack_total} consistent, pretty: {pretty_ok}/{pretty_total} clean, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
                 native_deltas.len()
             );
             println!(
