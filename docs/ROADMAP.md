@@ -111,7 +111,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done when:** all levels scan; paths drawn over a top view line up with corridors.
 
 ### F5: Per-model properties `0x209`
-- **Status:** open · **Size:** S
+- **Status:** in progress (Antigravity, branch ai/E14-scripts-in-world) · **Size:** S
 - **Touches:** new `formats/src/props.rs`, `tool`
 - **Inputs:** key/value strings per model: `instance_index`, `texture_transform_uvel`
   (scrolling textures), …
@@ -251,13 +251,13 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   and `mtr-viewer --scripts` steps level + cast scripts alongside rendering.
 
 ### E14: Live VM effects in the viewer
-- **Status:** open · **Size:** M · **Depends:** E13
+- **Status:** in progress (Antigravity, branch ai/E14-scripts-in-world) · **Size:** M · **Depends:** E13
 - **Touches:** `crates/mtr-viewer/src/scripts.rs`, `cast.rs`, `music.rs`, `main.rs`
 - **Goal:** connect `WorldHost` `HostAction`s (`StartMotion`, `ActorHidden`, `PlaySfx`, `Speak`,
   `ActorSetPosition`) to `CastMember` animations, node visibility, and `rodio` SFX playback.
 
 ### E15: `.var` script parameters & remaining native coverage
-- **Status:** open · **Size:** M · **Depends:** E13
+- **Status:** in progress (Antigravity, branch ai/E14-scripts-in-world) · **Size:** M · **Depends:** E13
 - **Touches:** `crates/mtr-vm/src/world_host.rs`, `crates/mtr-vm/src/natives.rs`
 - **Goal:** preload `WorldHost::params` from `.var` / `0x209` actor properties for `ParmGet*`
   and implement the remaining high-frequency AI/navigation natives (`Ains*`, `UseNavMesh_*`).
