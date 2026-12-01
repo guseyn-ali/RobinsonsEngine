@@ -19,6 +19,15 @@ pub struct SlaveLink {
     pub lock_orient: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PathFollowerState {
+    pub path_handle: u32,
+    pub distance: f32,
+    pub current_speed: f32,
+    pub target_speed: f32,
+    pub running: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActorState {
     pub name: String,
@@ -212,6 +221,8 @@ pub struct WorldHost {
     teleporter_actor: Option<u32>,
     teleporter_selected: i32,
     teleporter_items: Vec<(i32, bool)>,
+    pub paths: Vec<mtr_formats::campath::PathSpline>,
+    pub path_followers: BTreeMap<u32, PathFollowerState>,
 }
 
 impl Default for WorldHost {
@@ -249,7 +260,13 @@ impl WorldHost {
             teleporter_actor: None,
             teleporter_selected: 0,
             teleporter_items: Vec::new(),
+            paths: Vec::new(),
+            path_followers: BTreeMap::new(),
         }
+    }
+
+    pub fn load_paths(&mut self, paths: Vec<mtr_formats::campath::PathSpline>) {
+        self.paths = paths;
     }
 
     pub fn register_actor(&mut self, handle: u32, name: impl Into<String>, position: [f32; 3]) {
@@ -845,6 +862,32 @@ impl WorldHost {
                 });
             }
         }
+        for (&handle, pf) in &mut self.path_followers {
+            if !pf.running || pf.path_handle == 0 {
+                continue;
+            }
+            let Some(sp) = self.paths.get(pf.path_handle as usize - 1) else {
+                continue;
+            };
+            let len = sp.length();
+            let speed = if pf.current_speed.abs() > 1e-4 {
+                pf.current_speed
+            } else {
+                pf.target_speed
+            };
+            if speed.abs() > 1e-4 && len > 1e-4 {
+                pf.distance = (pf.distance + speed * dt).clamp(0.0, len);
+                let t = sp.t_from_distance(pf.distance);
+                let pos = sp.eval(t);
+                if let Some(a) = self.actors.get_mut(&handle) {
+                    a.position = pos;
+                }
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: handle,
+                    position: pos,
+                });
+            }
+        }
         // Second pass: update `slaveTo` followers.
         let has_slaves = self.actors.values().any(|a| a.slave_to.is_some());
         if has_slaves {
@@ -1229,7 +1272,7 @@ impl Host for WorldHost {
                     Value::Float(pos[2]),
                 ]
             }
-            "ActorSetPosition" | "PathFollower_SetPosition" => {
+            "ActorSetPosition" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let pos = read_vec3(args, 1);
@@ -1241,6 +1284,259 @@ impl Host for WorldHost {
                     actor: h,
                     position: pos,
                 });
+                Vec::new()
+            }
+            "PathFollower_SetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let pos = read_vec3(args, 1);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.position = pos;
+                    a.move_target = None;
+                }
+                if let Some(pf) = self.path_followers.get_mut(&h) {
+                    if let Some(sp) = pf
+                        .path_handle
+                        .checked_sub(1)
+                        .and_then(|i| self.paths.get(i as usize))
+                    {
+                        pf.distance = sp.nearest_distance(pos);
+                    }
+                }
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: h,
+                    position: pos,
+                });
+                Vec::new()
+            }
+            "Path_GetPathByName" => {
+                self.record_call(name, ImplKind::Real);
+                let pname = args.first().map(Value::as_str).unwrap_or_default();
+                let h = self
+                    .paths
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(&pname))
+                    .map_or(0, |i| i as u32 + 1);
+                vec![Value::Handle(h)]
+            }
+            "Path_Length" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let len = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or(0.0, |p| p.length());
+                vec![Value::Float(len)]
+            }
+            "Path_PointFromT" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let t = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let pt = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0; 3], |p| p.eval(t));
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
+            }
+            "Path_PointFromDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let pt = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0; 3], |p| p.eval(p.t_from_distance(d)));
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
+            }
+            "Path_NearestDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let pt = read_vec3(args, 1);
+                let d = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or(0.0, |p| p.nearest_distance(pt));
+                vec![Value::Float(d)]
+            }
+            "Path_TangentFromT" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let t = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let tan = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0, 0.0, 1.0], |p| p.tangent(t));
+                vec![
+                    Value::Float(tan[0]),
+                    Value::Float(tan[1]),
+                    Value::Float(tan[2]),
+                ]
+            }
+            "Path_TangentFromDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let tan = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0, 0.0, 1.0], |p| p.tangent(p.t_from_distance(d)));
+                vec![
+                    Value::Float(tan[0]),
+                    Value::Float(tan[1]),
+                    Value::Float(tan[2]),
+                ]
+            }
+            "PathFollower_SetPath" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let ph = args.get(1).map(Value::as_handle).unwrap_or(0);
+                self.path_followers.entry(h).or_default().path_handle = ph;
+                Vec::new()
+            }
+            "PathFollower_GetPath" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let ph = self.path_followers.get(&h).map_or(0, |pf| pf.path_handle);
+                vec![Value::Handle(ph)]
+            }
+            "PathFollower_Go" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                self.path_followers.entry(h).or_default().running = true;
+                Vec::new()
+            }
+            "PathFollower_Stop" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                self.path_followers.entry(h).or_default().running = false;
+                Vec::new()
+            }
+            "PathFollower_SetDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                self.path_followers.entry(h).or_default().distance = d;
+                Vec::new()
+            }
+            "PathFollower_GetDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let d = self.path_followers.get(&h).map_or(0.0, |pf| pf.distance);
+                vec![Value::Float(d)]
+            }
+            "PathFollower_SetCurrentSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let s = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                self.path_followers.entry(h).or_default().current_speed = s;
+                Vec::new()
+            }
+            "PathFollower_GetCurrentSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let s = self
+                    .path_followers
+                    .get(&h)
+                    .map_or(0.0, |pf| pf.current_speed);
+                vec![Value::Float(s)]
+            }
+            "PathFollower_SetTargetSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let s = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                self.path_followers.entry(h).or_default().target_speed = s;
+                Vec::new()
+            }
+            "PathFollower_GetPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let pt = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| pf.path_handle.checked_sub(1))
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0; 3], |p| p.eval(p.t_from_distance(d)));
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
+            }
+            "PathFollower_GetT" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let t = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| {
+                        pf.path_handle
+                            .checked_sub(1)
+                            .and_then(|i| self.paths.get(i as usize))
+                            .map(|p| p.t_from_distance(pf.distance))
+                    })
+                    .unwrap_or(0.0);
+                vec![Value::Float(t)]
+            }
+            "PathFollower_GetTangent" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let tan = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| {
+                        pf.path_handle
+                            .checked_sub(1)
+                            .and_then(|i| self.paths.get(i as usize))
+                            .map(|p| p.tangent(p.t_from_distance(pf.distance)))
+                    })
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                vec![
+                    Value::Float(tan[0]),
+                    Value::Float(tan[1]),
+                    Value::Float(tan[2]),
+                ]
+            }
+            "PathFollower_IsAtEndPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let at_end = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| {
+                        pf.path_handle
+                            .checked_sub(1)
+                            .and_then(|i| self.paths.get(i as usize))
+                            .map(|p| pf.distance >= p.length() - 1e-3)
+                    })
+                    .unwrap_or(false);
+                vec![Value::Int(i32::from(at_end))]
+            }
+            "PathFollower_PlaceActor" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                if let Some(pos) = self.path_followers.get(&h).and_then(|pf| {
+                    pf.path_handle
+                        .checked_sub(1)
+                        .and_then(|i| self.paths.get(i as usize))
+                        .map(|p| p.eval(p.t_from_distance(pf.distance)))
+                }) {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.position = pos;
+                    }
+                    self.pending_actions.push(HostAction::ActorMoved {
+                        actor: h,
+                        position: pos,
+                    });
+                }
                 Vec::new()
             }
             "MoveToPoint" => {
@@ -2580,5 +2876,103 @@ mod tests {
             a,
             HostAction::TeleportAvatar { pos, .. } if *pos == [12.0, 3.0, -4.0]
         )));
+    }
+
+    #[test]
+    fn path_and_path_follower_natives_use_splines() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "bot", [0.0, 0.0, 0.0]);
+        host.load_paths(vec![mtr_formats::campath::PathSpline {
+            name: "patrol".into(),
+            degree: 3,
+            control_points: vec![
+                [0.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [6.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }]);
+
+        let ph = host
+            .call_native(
+                1,
+                "Path_GetPathByName",
+                &[Value::Str("PATROL".into())],
+                &signature("Path_GetPathByName", 0),
+            )
+            .unwrap();
+        assert_eq!(ph, vec![Value::Handle(1)]);
+
+        let len = host
+            .call_native(
+                1,
+                "Path_Length",
+                &[Value::Handle(1)],
+                &signature("Path_Length", 0),
+            )
+            .unwrap()[0]
+            .as_f32();
+        assert!((len - 10.0).abs() < 0.05);
+
+        let pt = host
+            .call_native(
+                1,
+                "Path_PointFromDistance",
+                &[Value::Handle(1), Value::Float(5.0)],
+                &signature("Path_PointFromDistance", 1),
+            )
+            .unwrap();
+        assert!((pt[0].as_f32() - 5.0).abs() < 0.1);
+
+        let nd = host
+            .call_native(
+                1,
+                "Path_NearestDistance",
+                &[
+                    Value::Handle(1),
+                    Value::Float(4.0),
+                    Value::Float(2.0),
+                    Value::Float(0.0),
+                ],
+                &signature("Path_NearestDistance", -3),
+            )
+            .unwrap()[0]
+            .as_f32();
+        assert!((nd - 4.0).abs() < 0.25);
+
+        host.call_native(
+            1,
+            "PathFollower_SetPath",
+            &[Value::Handle(1), Value::Handle(1)],
+            &signature("PathFollower_SetPath", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "PathFollower_SetCurrentSpeed",
+            &[Value::Handle(1), Value::Float(2.0)],
+            &signature("PathFollower_SetCurrentSpeed", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "PathFollower_Go",
+            &[Value::Handle(1)],
+            &signature("PathFollower_Go", -1),
+        )
+        .unwrap();
+        host.advance(1.5);
+        let d = host
+            .call_native(
+                1,
+                "PathFollower_GetDistance",
+                &[Value::Handle(1)],
+                &signature("PathFollower_GetDistance", 0),
+            )
+            .unwrap()[0]
+            .as_f32();
+        assert!((d - 3.0).abs() < 0.05);
+        assert!((host.actors[&1].position[0] - 3.0).abs() < 0.15);
     }
 }

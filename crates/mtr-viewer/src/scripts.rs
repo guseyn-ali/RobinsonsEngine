@@ -112,6 +112,18 @@ impl ScriptRuntime {
         let scripts_dir = root.join("data/scripts");
         let mut world = ScriptWorld::default();
         let mut host = WorldHost::new(&stem);
+        if let Ok(dbl_bytes) = std::fs::read(file) {
+            if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&dbl_bytes) {
+                let splines: Vec<_> = dbl
+                    .chunks
+                    .iter()
+                    .filter(|c| c.kind == 0x0210)
+                    .filter_map(|c| mtr_formats::campath::parse_splines_chunk(c.trimmed()).ok())
+                    .flatten()
+                    .collect();
+                host.load_paths(splines);
+            }
+        }
         let mut sx_cache: HashMap<PathBuf, SxScript> = HashMap::new();
 
         let mut node_pos: HashMap<String, [f32; 3]> = HashMap::new();
