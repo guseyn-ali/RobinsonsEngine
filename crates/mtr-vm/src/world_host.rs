@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::commands::{self, CmdTarget, Command, Interactable};
+use crate::commands::{self, CmdTarget, Command, EventBlock, Interactable};
 use crate::natives::{Confidence, Host, NativeSig, RetType};
 use crate::{ScriptWorld, Value};
 
@@ -25,6 +25,7 @@ pub struct ActorState {
     pub position: [f32; 3],
     pub facing: [f32; 3],
     pub hidden: bool,
+    pub dead: bool,
     pub collision_enabled: bool,
     pub active: bool,
     pub current_action: Option<String>,
@@ -49,6 +50,7 @@ impl ActorState {
             position,
             facing: [0.0, 0.0, 1.0],
             hidden: false,
+            dead: false,
             collision_enabled: true,
             active: true,
             current_action: None,
@@ -175,6 +177,7 @@ pub struct WorldHost {
     pub calls_by_name: BTreeMap<String, (ImplKind, usize)>,
     /// Interactable components from `.AP` (`AddComponent_Interactable=True`), by actor.
     pub interactables: BTreeMap<u32, Interactable>,
+    pub events: BTreeMap<u32, Vec<EventBlock>>,
     /// `.AP` commands waiting for their `commandDelay`: (seconds left, owner, triggering actor).
     pub delayed_commands: Vec<(f32, u32, u32, Command)>,
     /// How often each `.AP` command type ran (`sendMsg`, `kill`, ...) and how often a type had
@@ -212,6 +215,7 @@ impl WorldHost {
             parm_misses: 0,
             calls_by_name: BTreeMap::new(),
             interactables: BTreeMap::new(),
+            events: BTreeMap::new(),
             delayed_commands: Vec::new(),
             command_counts: BTreeMap::new(),
             seen_messages: BTreeMap::new(),
@@ -243,6 +247,10 @@ impl WorldHost {
         }
         if let Some(i) = Interactable::from_params(&a.params) {
             self.interactables.insert(handle, i);
+        }
+        let evs = commands::parse_event_blocks(&a.params);
+        if !evs.is_empty() {
+            self.events.insert(handle, evs);
         }
     }
 
@@ -547,6 +555,7 @@ impl WorldHost {
                 true
             }
             "kill" => {
+                let mut killed_others = Vec::new();
                 for t in targets {
                     if t == self.avatar_handle {
                         if let Some(a) = self.actors.get_mut(&t) {
@@ -560,12 +569,26 @@ impl WorldHost {
                         self.pending_actions
                             .push(HostAction::ActorDied { actor: t });
                     } else if let Some(a) = self.actors.get_mut(&t) {
-                        // Killed objects disappear (guess: no death effects yet).
+                        if !a.dead {
+                            a.dead = true;
+                            killed_others.push(t);
+                        }
                         a.hidden = true;
                         self.pending_actions.push(HostAction::ActorHidden {
                             actor: t,
                             hidden: true,
                         });
+                    }
+                }
+                for t in killed_others {
+                    self.run_command_block(t, "deathcmd", owner);
+                    let exp_on_death = self
+                        .actors
+                        .get(&t)
+                        .and_then(|a| a.params.get("exp/ondeathcommands"))
+                        .is_some_and(|v| v.as_str().trim().eq_ignore_ascii_case("true"));
+                    if exp_on_death {
+                        self.run_command_block(t, "expcmd", owner);
                     }
                 }
                 true
@@ -582,7 +605,7 @@ impl WorldHost {
         }
     }
 
-    /// Lets `.AP` components react to a message (interactables' enable/disable messages).
+    /// Lets `.AP` components react to a message (interactables + `eventN` `messageEvent`).
     fn component_message(&mut self, target: Option<u32>, msg: &str) {
         self.message_serial += 1;
         self.seen_messages
@@ -591,6 +614,24 @@ impl WorldHost {
             if target.is_none_or(|t| t == *h) {
                 i.on_message(msg);
             }
+        }
+        let mut to_run = Vec::new();
+        for (&h, evs) in &mut self.events {
+            if target.is_some_and(|t| t != h) {
+                continue;
+            }
+            for ev in evs.iter_mut() {
+                if ev.event_type == "messageevent"
+                    && ev.event_message.eq_ignore_ascii_case(msg)
+                    && !(ev.once && ev.fired)
+                {
+                    ev.fired = true;
+                    to_run.push((h, h, ev.cmd.clone()));
+                }
+            }
+        }
+        for (owner, trig, cmd) in to_run {
+            self.exec_command(owner, trig, cmd);
         }
     }
 
@@ -778,6 +819,46 @@ impl WorldHost {
                         }
                     }
                 }
+            }
+        }
+        // Third pass: check `eventN` proximity triggers.
+        if !self.events.is_empty() {
+            let mut prox_fire = Vec::new();
+            for (&h, evs) in &mut self.events {
+                let Some(owner_pos) = self.actors.get(&h).map(|a| a.position) else {
+                    continue;
+                };
+                for ev in evs.iter_mut() {
+                    if ev.event_type != "proximity" || (ev.once && ev.fired) {
+                        continue;
+                    }
+                    let target_handle = if ev.prox_actor.is_empty()
+                        || ev.prox_actor.eq_ignore_ascii_case("player")
+                    {
+                        Some(self.avatar_handle)
+                    } else {
+                        self.name_to_handle
+                            .get(&ev.prox_actor.to_ascii_lowercase())
+                            .copied()
+                    };
+                    let inside = target_handle
+                        .and_then(|th| self.actors.get(&th))
+                        .is_some_and(|ta| {
+                            let dx = ta.position[0] - owner_pos[0];
+                            let dy = ta.position[1] - owner_pos[1];
+                            let dz = ta.position[2] - owner_pos[2];
+                            dx * dx + dy * dy + dz * dz <= ev.prox_dist * ev.prox_dist
+                        });
+                    if inside && !ev.fired {
+                        ev.fired = true;
+                        prox_fire.push((h, target_handle.unwrap_or(h), ev.cmd.clone()));
+                    } else if !inside && !ev.once {
+                        ev.fired = false;
+                    }
+                }
+            }
+            for (owner, trig, cmd) in prox_fire {
+                self.exec_command(owner, trig, cmd);
             }
         }
     }
@@ -2164,5 +2245,50 @@ mod tests {
         assert!(!host.actors[&1].collision_enabled);
         assert!(!host.actors[&1].active);
         assert!(host.actors[&2].hidden);
+    }
+
+    #[test]
+    fn event_blocks_and_kill_runs_deathcmd() {
+        let mut host = WorldHost::new("a1_subbasement2");
+        host.register_actor(1, "player", [0.0, 0.0, 0.0]);
+        host.set_avatar(1);
+        host.register_actor(2, "crate_obj", [10.0, 0.0, 0.0]);
+        host.register_actor(3, "door", [20.0, 0.0, 0.0]);
+
+        let p2: Vec<(String, String)> = [
+            ("event1/enabled", "True"),
+            ("event1/eventType", "messageEvent"),
+            ("event1/eventMessage", "destroy_crate"),
+            ("event1/once", "True"),
+            ("event1/commandType", "kill"),
+            ("event1/commandTarget", "self"),
+            ("deathcmd/commandType", "sendMsg"),
+            ("deathcmd/commandTarget", "all"),
+            ("deathcmd/message", "open_door"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(2, &p2);
+
+        let p3: Vec<(String, String)> = [
+            ("event1/enabled", "True"),
+            ("event1/eventType", "messageEvent"),
+            ("event1/eventMessage", "open_door"),
+            ("event1/commandType", "visibilityOff"),
+            ("event1/commandTarget", "self"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(3, &p3);
+
+        host.component_message(None, "destroy_crate");
+        assert!(host.actors[&2].dead);
+        assert!(host.actors[&2].hidden);
+        // deathcmd queued SendToAll("open_door"); apply_to_world delivers it to component_message.
+        let mut world = ScriptWorld::default();
+        let _actions = host.apply_to_world(&mut world);
+        assert!(host.actors[&3].hidden);
     }
 }

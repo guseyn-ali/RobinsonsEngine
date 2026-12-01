@@ -238,6 +238,56 @@ impl Interactable {
     }
 }
 
+/// An `event<N>` block on a `.AP` actor (`messageEvent`, `proximity`, `health`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventBlock {
+    pub prefix: String,
+    pub event_type: String,
+    pub event_message: String,
+    pub prox_actor: String,
+    pub prox_dist: f32,
+    pub once: bool,
+    pub fired: bool,
+    pub cmd: Command,
+}
+
+/// Parses `event1`..`event16` blocks from an actor's `.AP` parameters.
+pub fn parse_event_blocks(params: &BTreeMap<String, Value>) -> Vec<EventBlock> {
+    let mut out = Vec::new();
+    for n in 1..=MAX_SUBS {
+        let prefix = format!("event{n}");
+        if !has_block(params, &prefix) {
+            continue;
+        }
+        if !get_bool(params, &format!("{prefix}/enabled")).unwrap_or(true) {
+            continue;
+        }
+        let Some(cmd) = parse_command(params, &prefix) else {
+            continue;
+        };
+        let event_type = get_str(params, &format!("{prefix}/eventType"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let event_message = get_str(params, &format!("{prefix}/eventMessage")).unwrap_or_default();
+        let prox_actor = get_str(params, &format!("{prefix}/proxInstanceName")).unwrap_or_default();
+        let prox_dist = get_str(params, &format!("{prefix}/proxDistance"))
+            .and_then(|s| s.trim_end_matches(['f', 'F']).parse::<f32>().ok())
+            .unwrap_or(5.0);
+        let once = get_bool(params, &format!("{prefix}/once")).unwrap_or(false);
+        out.push(EventBlock {
+            prefix,
+            event_type,
+            event_message,
+            prox_actor,
+            prox_dist,
+            once,
+            fired: false,
+            cmd,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
