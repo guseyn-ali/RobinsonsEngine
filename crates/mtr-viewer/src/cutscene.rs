@@ -26,16 +26,13 @@ pub fn resolve_cut_path(level_file: &Path, spec: &str) -> Option<PathBuf> {
     }
     let rel = spec.replace('\\', "/");
     let root = music::game_root(level_file)?;
-    for candidate in [
+    [
         root.join("data").join(&rel),
         root.join("data/cutscene").join(&rel),
         root.join(&rel),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|c| c.is_file())
 }
 
 #[derive(Debug, Clone)]
@@ -231,8 +228,8 @@ pub struct CutscenePlayer {
 
 impl CutscenePlayer {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("reading cutscene {}", path.display()))?;
+        let bytes =
+            std::fs::read(path).with_context(|| format!("reading cutscene {}", path.display()))?;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -287,18 +284,18 @@ impl CutscenePlayer {
                         e.get(0x19).map_or(0.0, CutValue::as_f32),
                     ]
                 });
-            let base_rot = tr
-                .elements
-                .iter()
-                .find(|e| e.kind == 8)
-                .map_or([0.0, 0.0, 0.0, 0.0], |e| {
-                    [
-                        e.get(0x17).map_or(0.0, CutValue::as_f32),
-                        e.get(0x18).map_or(0.0, CutValue::as_f32),
-                        e.get(0x19).map_or(0.0, CutValue::as_f32),
-                        e.get(0x1A).map_or(0.0, CutValue::as_f32),
-                    ]
-                });
+            let base_rot =
+                tr.elements
+                    .iter()
+                    .find(|e| e.kind == 8)
+                    .map_or([0.0, 0.0, 0.0, 0.0], |e| {
+                        [
+                            e.get(0x17).map_or(0.0, CutValue::as_f32),
+                            e.get(0x18).map_or(0.0, CutValue::as_f32),
+                            e.get(0x19).map_or(0.0, CutValue::as_f32),
+                            e.get(0x1A).map_or(0.0, CutValue::as_f32),
+                        ]
+                    });
 
             match tr.name.as_str() {
                 "Camera" => {
@@ -453,12 +450,6 @@ impl CutscenePlayer {
     pub fn attach_cast(&mut self, root: Option<&Path>, cast: &mut Vec<CastMember>) -> bool {
         self.bindings.clear();
         let mut spawned_any = false;
-        let anim_bones: HashSet<String> = self
-            .anim_set
-            .bones
-            .iter()
-            .map(|b| b.name.clone())
-            .collect();
 
         for (actor_idx, track) in self.actors.iter().enumerate() {
             let clean_inst = track
@@ -506,16 +497,29 @@ impl CutscenePlayer {
                 (idx, false, true)
             };
 
-            let skel_bones = cast[cast_idx].scene.skeleton_bones();
-            let pct = cast::bone_match(&skel_bones, &anim_bones) * 100.0;
+            // How many of this track's clip bones the model's skeleton has, matched the way
+            // `anim::pose` matches them.
+            let skel_keys: HashSet<String> = cast[cast_idx]
+                .scene
+                .skeleton_bones()
+                .iter()
+                .map(|b| mtr_formats::anim::bone_key(b))
+                .collect();
+            let clip_bones: HashSet<String> = track
+                .clips
+                .iter()
+                .filter_map(|c| self.anim_set.anims.iter().find(|a| a.name == c.name))
+                .flat_map(|a| a.tracks.iter())
+                .map(|t| mtr_formats::anim::bone_key(&self.anim_set.bones[t.bone].name))
+                .collect();
+            let hits = clip_bones.iter().filter(|b| skel_keys.contains(*b)).count();
             println!(
-                "cutscene {}: track {} ({}) -> {} ({:.0}% of {} skeleton bones)",
+                "cutscene {}: track {} ({}) -> {} ({hits}/{} clip bones in its skeleton)",
                 self.name,
                 track.instance,
                 track.track_type,
                 cast[cast_idx].model,
-                pct,
-                skel_bones.len()
+                clip_bones.len()
             );
 
             self.bindings.push(CutActorBinding {

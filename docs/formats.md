@@ -163,6 +163,12 @@ Structure:
     format record*.
   - **Render groups (32 bytes each):** flags, an unknown word, `100.0f`, and a material
     index into the file's `0x67` list. A draw's group field selects one.
+  - ✅ **Group flag `0x08` = single-sided (cull back faces).** Set on 32,144 of 50,487 level
+    draws (27 levels). Proven by eye on `lz_fly.cut`, whose camera sits behind a one-sided
+    wall of `a1_robinson`: drawn two-sided the whole shot is that wall; with back faces
+    culled it shows Lazlo flying past; culling front faces instead still shows the wall. 50
+    such draws sit on 34 mirroring nodes (negative determinant), whose triangles the viewer
+    reverses so the visible side survives. Other group flag bits (`0x02`, `0x04`) are ❓.
   - **Bone palettes (skinned parts):** count at `P+0x2C`, list at `P+0x30`. Each entry is
     `{u32 count, u32 offset}`, pointing at `{u8 bone, u8 slot}` pairs with slots 0, 1, 2… in order.
     A draw's palette field selects one. See "Skinning" below.
@@ -384,9 +390,14 @@ always `0x0403`, `0x0092`, `0x0100`, in that order.
 47. One animation per animated character (157 in all, 1–3 per file), named `<cut>_<character>`
 or after a motion (`AR_801_Stanley`, `_001_WilburAllB`, `lbur_motion_run`; names keep the last
 15 characters). All animations in a `.cut` share `set.bones`, while each `Animation` holds only
-that character's `tracks`. Matched against `data_dx/{characters,avatars,objects}/*.DBL` skeletons,
-character clips animate the core skeleton bones (typically 19–31% of a full rig's 125–212 bones,
-since helper/face/cloth bones are omitted).
+that character's `tracks`. Bone names match the model's skeleton by `anim::bone_key`: lower-case
+and the first 15 characters, because skeleton names (chunk `0x23`) are stored lower-case and cut
+to 15 characters while clip bone names keep their case and run to 16 (`lowereyelid1Righ`).
+With that rule **88.2 %** of a clip's animated bones are found in its model's skeleton (mean over
+90 resolved character tracks, range 31–100 %; 9 tracks at 100 %). Whole-name, case-sensitive
+matching found far fewer (e.g. `ar_001.cut` Wilbur: 64 of 193, vs 156 of 193 now). The rest are
+mostly face bones whose names differ between clip and rig (`BrowLeft1` vs `uppereyelidleft`) and
+props carried in the clip (`album`, `bag`, `camera`) ❓.
 
 **Character placement & open keys (proven across 47 `.cut` files):**
 * `MainCharacter` / `EnvironmentalActor` track positions sit directly in **level world coordinates**
@@ -437,23 +448,32 @@ Trigger 5, ParticleEmitter 1. Proven: track count = `0x02` (47/47), every track 
 `0x08` (208/208). Element times lie in `[0, duration]` and never decrease in 207/208 tracks.
 Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound files: 14.
 
-**Curve channels & rotation (proven across all 47 `.cut` files):**
+**Curve channels & rotation (47 `.cut` files; what is proven and what is not is marked):**
 * Channels `1–3` = position `(X, Y, Z)` (matches kind-6 `0x17..0x19` at `t=0` in 151/152 curved tracks; only `ar_sphere.cut:ParticleEmitter` differs).
-* Channels `4–6` (+ `7` when present) = rotation (matches kind-8 `0x17..0x1A` at `t=0` with `0.000000` max error across all 47 `Camera`, 63 `EnvironmentalActor`, and 41 `MainCharacter` tracks):
-  * Without channel `7` (44/47 `Camera` tracks, `0x1A = 0`): Euler angles `(rx, ry, rz)` in **radians**.
-  * With channel `7` (3/47 `Camera` tracks — `gg_001`, `st_107`, `wm_001` — and all 104 curved `MainCharacter`/`EnvironmentalActor` tracks): quaternion `(qx, qy, qz, qw) × 100` (normalize before use).
+* ✅ Channels `4–6` (+ `7` when present) hold the same rotation values as the kind-8 element
+  (`0x17..0x1A`) at `t = 0`, exactly, in all 47 `Camera`, 63 `EnvironmentalActor` and 41
+  `MainCharacter` tracks. This proves which channels are rotation; it says nothing about how to
+  interpret the numbers, which are the same values stored twice.
+  * 🔍 Without channel `7` (44/47 `Camera` tracks, `0x1A = 0`): Euler angles in radians, applied in
+    `YXZ` order with `+Z` forward. The order was chosen **by eye** (the six cutscene shots in this
+    section frame their subjects), not proven numerically.
+  * 🔍 With channel `7` (3/47 `Camera` tracks — `gg_001`, `st_107`, `wm_001` — and all 104 curved
+    character tracks): a quaternion `(x, y, z, w)` scaled by about 100. Of the 105 kind-8 values
+    on such tracks, 95 have length 100.0 (±1 %); 10 do not (98.0 to 280.2, e.g. `ar_801.cut`
+    280.2, `old_02.cut` 165.8, `sub_boss2.cut` 159.9). The viewer normalizes them; why those 10
+    differ is ❓.
 * Channels `8–10` = scale `(sx, sy, sz)` (`1.0` in sampled tracks; 17 `EnvironmentalActor`, 24 `MainCharacter`).
 * Channel `12` = camera FOV in degrees (matches kind-12 `0x1E` at `t=0` in 26/26 tracks with `0.000000` max error; channel `30` does not appear).
 
 **Bulk verification (`mtr cut check`, all 47 `.cut` files):**
 * **Cameras:** `47 / 47` finite across `t = 0, duration/2, duration`; FOV range `[20.0°, 70.0°]`.
 * **Explicit `model_name=`:** `16 / 17` distinct paths resolve in `data_dx/{characters,avatars,objects}/` (only `CutPreview.cut`'s `characters\carl_hi` is absent; `carl_low.DBL` exists).
-* **`0x0100` bone match:** `0%..50%` (mean `24.7%` across 90 resolved character tracks; core rig bones only).
+* **`0x0100` clip bones found in the model's skeleton:** 31–100 %, mean 88.2 % over 90 resolved character tracks (matched with `anim::bone_key`). `mtr cut check` takes `data/` or `data/cutscene/` and finds the game root by looking for `data_dx` above it.
 * **Sounds:** `12 / 14` resolve to `<stem>.OGG` in `data_dx/stream/common.hog` (`convTest.wav`, `lab_explode` absent).
 
 **Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`.
-(Euler `YXZ` with `+Z` forward confirmed visually in `gs_can.cut`, `lz_002.cut`, `fk_001.cut`,
-`ar_sphere.cut`, `st_101.cut`, and `or_001.cut`.)
+(Euler `YXZ` with `+Z` forward chosen by eye from `gs_can.cut`, `lz_002.cut`, `fk_001.cut`,
+`ar_sphere.cut`, `st_101.cut`, `or_001.cut`, and since back-face culling `lz_fly.cut`.)
 
 ## ❓ Binary formats still to decode
 

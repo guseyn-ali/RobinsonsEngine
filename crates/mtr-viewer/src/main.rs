@@ -947,14 +947,7 @@ fn screenshot(
         }
         Some(p)
     } else if let Some(spec) = scripts.as_mut().and_then(|s| s.pending_cutscene.take()) {
-        start_script_cutscene(
-            &cli.file,
-            &spec,
-            cast,
-            scripts.as_mut(),
-            &mut r,
-            &pickups,
-        )
+        start_script_cutscene(&cli.file, &spec, cast, scripts.as_mut(), &mut r, &pickups)
     } else {
         None
     };
@@ -1129,7 +1122,12 @@ fn screenshot(
     } else {
         cli.walk
     };
-    r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time, cut_player.as_ref()));
+    r.update_cast_vertices(&posed_movers(
+        cast,
+        &pickups,
+        mover_time,
+        cut_player.as_ref(),
+    ));
     cam.fov = r.look.fov;
     let cut_view = cut_player.as_ref().and_then(|p| p.view());
     let cam_fly = cli
@@ -1591,7 +1589,11 @@ impl ApplicationHandler for App {
                     }
                 }
                 if self.cutscene.is_none() {
-                    if let Some(spec) = self.scripts.as_mut().and_then(|sc| sc.pending_cutscene.take()) {
+                    if let Some(spec) = self
+                        .scripts
+                        .as_mut()
+                        .and_then(|sc| sc.pending_cutscene.take())
+                    {
                         self.cutscene = start_script_cutscene(
                             &self.cli.file,
                             &spec,

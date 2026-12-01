@@ -139,7 +139,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   and death surfaces in the viewer's collision view.
 
 ### F9: Material and render-group flags
-- **Status:** open · **Size:** M
+- **Status:** open (group flag `0x08` = single-sided, proven in E20 K14) · **Size:** M
 - **Touches:** `formats/src/material.rs`, `formats/src/mesh.rs`
 - **Goal:** the layer flag bytes, the colour word, environment-map layers, render-group flags,
   and the mesh `list1` records. Cross-check with the `.AuxImageAttr` text files (`TwoSidedFaces`,
@@ -298,3 +298,4 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** `crates/mtr-viewer/src/{cutscene(new),main,scripts,gamecam,cast,sfx,scene}.rs`, `crates/mtr-tool/src/cut.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/*`
 - **Goal:** `PlayCutScene("cutscene\\xxx.cut")` plays `.cut` cutscenes in `mtr-viewer` (camera curves, character `0x0100` animations at tracked positions, sounds and script messages at their times, restoring the game when done), plus fix the `a2_prometheus` General arena camera.
 - **Progress:** K1–K12 done (all 5 phases complete: cutscene survey, curve channels/rotations/FOV, `CutscenePlayer` + `--cut` + `0x0100` posing + `common.hog` sounds + VM `PlayCutScene`/`IsCutScenePlaying`, bulk check 47/47 + 6 renders, `a2_prometheus` `General` arena camera fix, docs).
+- **K14 (Claude, review fixes):** back-face culling on render-group flag `0x08` (the Lazlo cutscene showed only a wall without it; mirrored nodes get reversed triangles); bones matched by `anim::bone_key` (lower-case, first 15 characters: clip bones found in their skeleton 24.7 % → 88.2 % by the right measure); `mtr cut check` finds the game root itself and reports clip-bone coverage; K2 rotation order and quaternion scale, and K10's General-camera rule, now marked as guesses with their evidence; 2 new clippy warnings fixed.

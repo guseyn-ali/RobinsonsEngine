@@ -327,7 +327,13 @@ fn check(dir: &Path) -> Result<()> {
     let mut actor_rot_samples: Vec<(String, [f32; 4])> = Vec::new();
 
     // K3: index all .DBL models under data_dx/{characters,avatars,objects} by lowercase path/stem
-    let data_dx = dir.parent().unwrap_or(dir).join("data_dx");
+    // The game root is the nearest folder above `dir` that holds `data_dx` (so `data/` and
+    // `data/cutscene/` both work); without it model lookups would silently all miss.
+    let data_dx = dir
+        .ancestors()
+        .map(|a| a.join("data_dx"))
+        .find(|d| d.is_dir())
+        .ok_or_else(|| anyhow::anyhow!("no data_dx folder above {}", dir.display()))?;
     let mut dbl_index: BTreeMap<String, PathBuf> = BTreeMap::new();
     for sub in ["characters", "avatars", "objects"] {
         let mut sub_files = Vec::new();
@@ -337,7 +343,10 @@ fn check(dir: &Path) -> Result<()> {
                 dbl_index.insert(stem.to_ascii_lowercase(), p.clone());
             }
             if let Ok(rel) = p.strip_prefix(&data_dx) {
-                let rel_s = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                let rel_s = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
                 dbl_index.insert(rel_s.trim_end_matches(".dbl").to_owned(), p);
             }
         }
@@ -363,7 +372,10 @@ fn check(dir: &Path) -> Result<()> {
                         if c.kind == 0x23 {
                             if let Ok(Some(bones)) = mtr_formats::skeleton::parse_skeleton(c.data) {
                                 found = Some(
-                                    bones.into_iter().map(|bn| bn.name).collect::<BTreeSet<_>>(),
+                                    bones
+                                        .into_iter()
+                                        .map(|bn| mtr_formats::anim::bone_key(&bn.name))
+                                        .collect::<BTreeSet<_>>(),
                                 );
                                 break;
                             }
@@ -485,16 +497,27 @@ fn check(dir: &Path) -> Result<()> {
                         let anim_bones: BTreeSet<&str> = anim
                             .tracks
                             .iter()
-                            .filter_map(|t| anims.bones.get(t.bone as usize).map(|s| s.name.as_str()))
+                            .filter_map(|t| anims.bones.get(t.bone).map(|s| s.name.as_str()))
                             .collect();
-                        let hits = anim_bones.iter().filter(|b| sk.contains(**b)).count();
-                        let pct = if sk.is_empty() {
+                        // Matched the way the viewer poses them (`anim::bone_key`).
+                        let hits = anim_bones
+                            .iter()
+                            .filter(|b| sk.contains(&mtr_formats::anim::bone_key(b)))
+                            .count();
+                        // How many of the clip's animated bones the model's skeleton has: the
+                        // number that says whether the clip can drive this model. (Clips animate
+                        // only part of a rig, so hits / skeleton size is low by design.)
+                        let pct = if anim_bones.is_empty() {
                             0.0
                         } else {
-                            hits as f32 * 100.0 / sk.len() as f32
+                            hits as f32 * 100.0 / anim_bones.len() as f32
                         };
                         bone_pcts.push(pct);
-                        match_str = format!("{hits}/{} ({pct:.0}%)", sk.len());
+                        match_str = format!(
+                            "{hits}/{} clip bones ({pct:.0}%), skeleton has {}",
+                            anim_bones.len(),
+                            sk.len()
+                        );
                     }
                 }
                 actor_rows.push(format!(
@@ -667,7 +690,10 @@ fn check(dir: &Path) -> Result<()> {
     }
     println!("=== Sample ch 8..10 ===");
     for s in &ch8_10_samples {
-        println!("  {:<32} ch {}: start={:.3} mid={:.3} end={:.3}", s.0, s.1, s.2, s.3, s.4);
+        println!(
+            "  {:<32} ch {}: start={:.3} mid={:.3} end={:.3}",
+            s.0, s.1, s.2, s.3, s.4
+        );
     }
     println!("=== Kind-8 stats by track type ===");
     for (tt, (cnt, min_n, max_n, min_w, max_w, max_xyz)) in &rot8_stats {
@@ -690,7 +716,11 @@ fn check(dir: &Path) -> Result<()> {
     if actor_rows.len() > 30 {
         println!("  ... ({} more)", actor_rows.len() - 30);
     }
-    println!("=== Missing explicit model_name ({}): {:?} ===", missing_models.len(), missing_models);
+    println!(
+        "=== Missing explicit model_name ({}): {:?} ===",
+        missing_models.len(),
+        missing_models
+    );
     println!("=== Open keys ===");
     println!("  0x14 (track): {:?}", k14_vals);
     println!("  0x1D (kind 3): {:?}", k1d_vals);
@@ -705,7 +735,7 @@ fn check(dir: &Path) -> Result<()> {
         bone_pcts.iter().sum::<f32>() / bone_pcts.len() as f32
     };
     println!(
-        "=== Bulk summary: cameras {cam_ok}/{cam_total} finite (FOV [{min_fov:.1}, {max_fov:.1}]), bone match {min_b:.0}%..{max_b:.0}% (avg {avg_b:.1}%, n={}) ===",
+        "=== Bulk summary: cameras {cam_ok}/{cam_total} finite (FOV [{min_fov:.1}, {max_fov:.1}]), clip bones found in the model's skeleton {min_b:.0}%..{max_b:.0}% (avg {avg_b:.1}%, n={}) ===",
         bone_pcts.len()
     );
     Ok(())
