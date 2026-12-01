@@ -83,6 +83,7 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
   `CameraShakeSimple(0.6, 0.3, 200)` and `(0.1, 0.05·m, 20·m)`: the third argument is not on the
   same scale as `CameraShake`'s, so ❓.
 - **Camera natives (`GameCamera`, K7–K10):** `SetPathCamTimeActive(t)` / `SetPathCamTarget(actor)` / `SetPathCamTargetPoint(x, y, z)` / `SetPathCamProperties` (K8), `SetMainCameraByName(idx, name)` / `SetGeneralCamPositionAndTarget(idx, name, ex, ey, ez, tx, ty, tz)` / `CameraSetBossCamTarget(idx, actor)` / `CameraSetBossCamSourceDistance(idx, dist)` (K9), `CameraGetPosition()` / `CameraGetFacingVector()` / `CameraGetFocalPoint()` / `CameraShake(dur, amp, freq, x, y, z)` / `CameraShakeSimple(dur, amp, freq)` (K10; shake argument units/meanings inferred from `ExplodingTank.sx`, `Prometheus.sx`, `rock.sx`, `lizzythrone.sx`).
+- **Prometheus `General` arena camera (E20 K10):** `a2_prometheus.sx` calls `SetGeneralCamPositionAndTarget(0, "General", ...)` in `Init` and every frame in `Main` (`Async__SetCameraPos`) without ever calling `SetMainCameraByName("General")`, while `[trigger_volume]` (`entrycmd/message=gocamera`) starts `[camera]` (`pathfollowercam.sx`, `gm_intropath`, `6 m/s`, `end delay 0 s`). Because `GameCamera` gated `SetGeneralCam` on already being in `ScriptedMode::General` and checked `scripted` before `path_cam`, `a2_prometheus` fell back to the 3rd-person `follow` camera after `gm_intropath` finished instead of switching to `General`.
 
 ## Still open
 
