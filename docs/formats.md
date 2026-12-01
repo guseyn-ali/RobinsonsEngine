@@ -475,6 +475,35 @@ Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound f
 (Euler `YXZ` with `+Z` forward chosen by eye from `gs_can.cut`, `lz_002.cut`, `fk_001.cut`,
 `ar_sphere.cut`, `st_101.cut`, `or_001.cut`, and since back-face culling `lz_fly.cut`.)
 
+## Particle systems — `data_dx/particles/*.dbl` (K1 survey)
+
+39 `.dbl` files under `data_dx/particles/` (23 level-named, 16 effect/character-named).
+All particle-specific chunks have chunk version `0x0A` (10); every file also contains a `0x0082`
+texture set (version `0x0E`, 14). Every particle chunk begins with a `u16 count`, `u16 table_type`
+(`1` = `u32` offset table of `count` entries; `2` = `u32` fixed record stride).
+
+| Kind | Name table | Files | Records | Bytes | Table type / stride |
+|---|---|---:|---:|---:|---|
+| `0x0064` | `0x0084` | 38 | 693 | 34,208 | type 2, stride 48 bytes |
+| `0x0065` | `0x0088` | 39 | 4,173 | 2,137,888 | type 1, variable (observed ~508–536 B) |
+| `0x0066` | `0x0085` | 39 | 1,575 | 125,760 | type 1, variable (`12 + 20 * N` B) |
+| `0x006A` | `0x008A` | 11 | 165 | 39,776 | type 2, stride 240 bytes |
+| `0x006C` | `0x008B` | 3 | 167 | 9,376 | type 2, stride 56 bytes |
+| `0x006D` | `0x008C` | 2 | 4 | 1,280 | type 2, stride 312 bytes |
+| `0x0084` | — | 38 | 693 | 14,688 | type 1, NUL-terminated strings |
+| `0x0085` | — | 39 | 1,575 | 31,808 | type 1, NUL-terminated strings |
+| `0x0088` | — | 39 | 4,173 | 100,608 | type 1, NUL-terminated strings |
+| `0x008A` | — | 11 | 165 | 3,392 | type 1, NUL-terminated strings |
+| `0x008B` | — | 3 | 167 | 3,520 | type 1, NUL-terminated strings |
+| `0x008C` | — | 2 | 4 | 128 | type 1, NUL-terminated strings |
+
+Observed record cross-references (0 out-of-range indices across all 39 files):
+- `0x0064[i]` (`u16` at `+0x04`) → `0x0066[idx]` (693 / 693 valid).
+- `0x0066[i]` (`u32` sub-count at `+0x08`, then `u32` at `+0x00` of each 20-byte sub-entry from `+0x0C`) → `0x0065[idx]` (all sub-entries valid across 1,575 records).
+- `0x006C[i]` (`u32` at `+0x00`) → `0x006A[idx]` (`0..152` in `robot_sentry.dbl` where `0x006A` has 153 records; `0` in `a1_egypt.dbl` and `universal.dbl`).
+
+Reproduce with `mtr particle survey "$MTR_GAME/data_dx/particles"`.
+
 ## ❓ Binary formats still to decode
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
