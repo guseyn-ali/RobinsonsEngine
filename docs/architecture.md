@@ -43,7 +43,7 @@ touch the file system, and carry their byte layout in the module's `//!` docs.
 
 ## `crates/mtr-tool`: the `mtr` inspector
 
-Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `props`, `sound`, `campath`, `sx`, `vm`. Each has `list`
+Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `props`, `sound`, `campath`, `camera`, `sx`, `vm`. Each has `list`
 (one file) and `scan` (the whole install, with a problem count); some can export (PNG, OBJ).
 `render.rs` is a small orthographic software rasteriser, used by `mtr mesh png` to check
 geometry, textures and poses without a GPU.
@@ -52,7 +52,8 @@ geometry, textures and poses without a GPU.
 
 | Module | Role |
 |---|---|
-| `main.rs` | CLI flags, winit event loop, input, cameras, mode switching (play / free / model / collision view) |
+| `main.rs` | CLI flags, winit event loop, input, `active_view` camera routing, mode switching (play / free / model / collision view) |
+| `gamecam.rs` | `GameCamera` & `CamView`: third-person follow with wall pull-in, camera volumes, path cameras, scripted cameras, shake |
 | `scene.rs` | `Scene::load(dbl, mdb)`: turns a file into GPU-ready batches and images, places level geometry through nodes, CPU skinning (`posed_vertices`), spawn-point ranking |
 | `gpu.rs` | `Renderer`: wgpu pipeline (MSAA, mipmaps, alpha-to-coverage, blending modes, reversed depth), per-node transforms/visibility & trigger AABBs, uploads, `draw`, off-screen `screenshot` |
 | `post.rs` | Exposure adaptation, bright pass, blur, bloom composite, tone mapping (DirectX HDR sample formulas) |

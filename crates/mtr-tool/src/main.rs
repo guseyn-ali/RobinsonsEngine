@@ -1,4 +1,5 @@
 mod anim;
+mod camera;
 mod campath;
 mod commands;
 mod common;
@@ -100,6 +101,11 @@ enum Cmd {
     Campath {
         #[command(subcommand)]
         cmd: campath::CampathCmd,
+    },
+    /// Survey camera volumes, actors, paths, and natives
+    Camera {
+        #[command(subcommand)]
+        cmd: camera::CameraCmd,
     },
     /// Run .sx scripts in the headless VM
     Vm {
@@ -261,6 +267,7 @@ fn main() -> Result<()> {
         Cmd::Sx { cmd } => sx::run(cmd),
         Cmd::Sound { cmd } => sound::run(cmd),
         Cmd::Campath { cmd } => campath::run(cmd),
+        Cmd::Camera { cmd } => camera::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
     }
 }

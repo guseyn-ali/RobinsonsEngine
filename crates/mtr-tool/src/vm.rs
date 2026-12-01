@@ -412,6 +412,14 @@ fn run_level(
     let mut world = ScriptWorld::default();
     let mut host = TraceWorldHost::new(trace);
     host.inner.world_name = stem.clone();
+    let splines: Vec<_> = dbl
+        .chunks
+        .iter()
+        .filter(|c| c.kind == 0x0210)
+        .filter_map(|c| mtr_formats::campath::parse_splines_chunk(c.trimmed()).ok())
+        .flatten()
+        .collect();
+    host.inner.load_paths(splines);
     let scripts_dir = game_root.join("data/scripts");
 
     // 1. Level script (<stem>.sx)

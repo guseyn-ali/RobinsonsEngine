@@ -19,6 +19,15 @@ pub struct SlaveLink {
     pub lock_orient: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PathFollowerState {
+    pub path_handle: u32,
+    pub distance: f32,
+    pub current_speed: f32,
+    pub target_speed: f32,
+    pub running: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActorState {
     pub name: String,
@@ -175,6 +184,40 @@ pub enum HostAction {
         pos: [f32; 3],
         yaw: f32,
     },
+    SetPathCam {
+        caller: u32,
+        path_name: Option<String>,
+        target_actor: Option<u32>,
+        target_point: Option<[f32; 3]>,
+        time_active: Option<f32>,
+    },
+    /// `ActorActivatePathFollowerCam(actor)`: a `pathfollowercam.sx` camera takes over.
+    ActivatePathCam {
+        actor: u32,
+    },
+    /// `ActorDeactivatePathFollowerCam(actor)`: it hands the view back.
+    DeactivatePathCam {
+        actor: u32,
+    },
+    SetMainCamera {
+        name: String,
+    },
+    SetGeneralCam {
+        eye: [f32; 3],
+        target: [f32; 3],
+    },
+    SetBossCamTarget {
+        target: u32,
+    },
+    SetBossCamDistance {
+        distance: f32,
+    },
+    CameraShake {
+        duration: f32,
+        amplitude: f32,
+        frequency: f32,
+        axes: [f32; 3],
+    },
 }
 
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
@@ -212,6 +255,11 @@ pub struct WorldHost {
     teleporter_actor: Option<u32>,
     teleporter_selected: i32,
     teleporter_items: Vec<(i32, bool)>,
+    pub paths: Vec<mtr_formats::campath::PathSpline>,
+    pub path_followers: BTreeMap<u32, PathFollowerState>,
+    pub camera_eye: [f32; 3],
+    pub camera_target: [f32; 3],
+    pub camera_facing: [f32; 3],
 }
 
 impl Default for WorldHost {
@@ -249,7 +297,30 @@ impl WorldHost {
             teleporter_actor: None,
             teleporter_selected: 0,
             teleporter_items: Vec::new(),
+            paths: Vec::new(),
+            path_followers: BTreeMap::new(),
+            camera_eye: [0.0, 2.0, -3.5],
+            camera_target: [0.0, 1.0, 0.0],
+            camera_facing: [0.0, 0.0, 1.0],
         }
+    }
+
+    pub fn set_camera_pose(&mut self, eye: [f32; 3], target: [f32; 3]) {
+        self.camera_eye = eye;
+        self.camera_target = target;
+        let dx = target[0] - eye[0];
+        let dy = target[1] - eye[1];
+        let dz = target[2] - eye[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        self.camera_facing = if len > 1e-6 {
+            [dx / len, dy / len, dz / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+    }
+
+    pub fn load_paths(&mut self, paths: Vec<mtr_formats::campath::PathSpline>) {
+        self.paths = paths;
     }
 
     pub fn register_actor(&mut self, handle: u32, name: impl Into<String>, position: [f32; 3]) {
@@ -845,6 +916,39 @@ impl WorldHost {
                 });
             }
         }
+        for (&handle, pf) in &mut self.path_followers {
+            if !pf.running || pf.path_handle == 0 {
+                continue;
+            }
+            let Some(sp) = self.paths.get(pf.path_handle as usize - 1) else {
+                continue;
+            };
+            let len = sp.length();
+            let speed = if pf.current_speed.abs() > 1e-4 {
+                pf.current_speed
+            } else {
+                pf.target_speed
+            };
+            if speed.abs() > 1e-4 && len > 1e-4 {
+                pf.distance += speed * dt;
+                // A periodic (closed) path loops; an open one stops at its ends. Looping is our
+                // reading of the closed flag, not something the data states.
+                pf.distance = if sp.is_periodic() {
+                    pf.distance.rem_euclid(len)
+                } else {
+                    pf.distance.clamp(0.0, len)
+                };
+                let t = sp.t_from_distance(pf.distance);
+                let pos = sp.eval(t);
+                if let Some(a) = self.actors.get_mut(&handle) {
+                    a.position = pos;
+                }
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: handle,
+                    position: pos,
+                });
+            }
+        }
         // Second pass: update `slaveTo` followers.
         let has_slaves = self.actors.values().any(|a| a.slave_to.is_some());
         if has_slaves {
@@ -1229,7 +1333,7 @@ impl Host for WorldHost {
                     Value::Float(pos[2]),
                 ]
             }
-            "ActorSetPosition" | "PathFollower_SetPosition" => {
+            "ActorSetPosition" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let pos = read_vec3(args, 1);
@@ -1241,6 +1345,425 @@ impl Host for WorldHost {
                     actor: h,
                     position: pos,
                 });
+                Vec::new()
+            }
+            "PathFollower_SetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let pos = read_vec3(args, 1);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.position = pos;
+                    a.move_target = None;
+                }
+                if let Some(pf) = self.path_followers.get_mut(&h) {
+                    if let Some(sp) = pf
+                        .path_handle
+                        .checked_sub(1)
+                        .and_then(|i| self.paths.get(i as usize))
+                    {
+                        pf.distance = sp.nearest_distance(pos);
+                    }
+                }
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: h,
+                    position: pos,
+                });
+                Vec::new()
+            }
+            "Path_GetPathByName" => {
+                self.record_call(name, ImplKind::Real);
+                let pname = args.first().map(Value::as_str).unwrap_or_default();
+                let h = self
+                    .paths
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(&pname))
+                    .map_or(0, |i| i as u32 + 1);
+                vec![Value::Handle(h)]
+            }
+            "Path_Length" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let len = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or(0.0, |p| p.length());
+                vec![Value::Float(len)]
+            }
+            "Path_PointFromT" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let t = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let pt = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0; 3], |p| p.eval(t));
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
+            }
+            "Path_PointFromDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let pt = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0; 3], |p| p.eval(p.t_from_distance(d)));
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
+            }
+            "Path_NearestDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let pt = read_vec3(args, 1);
+                let d = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or(0.0, |p| p.nearest_distance(pt));
+                vec![Value::Float(d)]
+            }
+            "Path_TangentFromT" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let t = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let tan = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0, 0.0, 1.0], |p| p.tangent(t));
+                vec![
+                    Value::Float(tan[0]),
+                    Value::Float(tan[1]),
+                    Value::Float(tan[2]),
+                ]
+            }
+            "Path_TangentFromDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let ph = args.first().map(Value::as_handle).unwrap_or(0);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let tan = ph
+                    .checked_sub(1)
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0, 0.0, 1.0], |p| p.tangent(p.t_from_distance(d)));
+                vec![
+                    Value::Float(tan[0]),
+                    Value::Float(tan[1]),
+                    Value::Float(tan[2]),
+                ]
+            }
+            "PathFollower_SetPath" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let ph = args.get(1).map(Value::as_handle).unwrap_or(0);
+                self.path_followers.entry(h).or_default().path_handle = ph;
+                Vec::new()
+            }
+            "PathFollower_GetPath" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let ph = self.path_followers.get(&h).map_or(0, |pf| pf.path_handle);
+                vec![Value::Handle(ph)]
+            }
+            "PathFollower_Go" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                self.path_followers.entry(h).or_default().running = true;
+                Vec::new()
+            }
+            "PathFollower_Stop" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                self.path_followers.entry(h).or_default().running = false;
+                Vec::new()
+            }
+            "PathFollower_SetDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                self.path_followers.entry(h).or_default().distance = d;
+                Vec::new()
+            }
+            "PathFollower_GetDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let d = self.path_followers.get(&h).map_or(0.0, |pf| pf.distance);
+                vec![Value::Float(d)]
+            }
+            "PathFollower_SetCurrentSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let s = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                self.path_followers.entry(h).or_default().current_speed = s;
+                Vec::new()
+            }
+            "PathFollower_GetCurrentSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let s = self
+                    .path_followers
+                    .get(&h)
+                    .map_or(0.0, |pf| pf.current_speed);
+                vec![Value::Float(s)]
+            }
+            "PathFollower_SetTargetSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let s = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                self.path_followers.entry(h).or_default().target_speed = s;
+                Vec::new()
+            }
+            "PathFollower_GetPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let pt = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| pf.path_handle.checked_sub(1))
+                    .and_then(|i| self.paths.get(i as usize))
+                    .map_or([0.0; 3], |p| p.eval(p.t_from_distance(d)));
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
+            }
+            "PathFollower_GetT" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let t = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| {
+                        pf.path_handle
+                            .checked_sub(1)
+                            .and_then(|i| self.paths.get(i as usize))
+                            .map(|p| p.t_from_distance(pf.distance))
+                    })
+                    .unwrap_or(0.0);
+                vec![Value::Float(t)]
+            }
+            "PathFollower_GetTangent" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let tan = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| {
+                        pf.path_handle
+                            .checked_sub(1)
+                            .and_then(|i| self.paths.get(i as usize))
+                            .map(|p| p.tangent(p.t_from_distance(pf.distance)))
+                    })
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                vec![
+                    Value::Float(tan[0]),
+                    Value::Float(tan[1]),
+                    Value::Float(tan[2]),
+                ]
+            }
+            "PathFollower_IsAtEndPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let at_end = self
+                    .path_followers
+                    .get(&h)
+                    .and_then(|pf| {
+                        pf.path_handle
+                            .checked_sub(1)
+                            .and_then(|i| self.paths.get(i as usize))
+                            .map(|p| pf.distance >= p.length() - 1e-3)
+                    })
+                    .unwrap_or(false);
+                vec![Value::Int(i32::from(at_end))]
+            }
+            "PathFollower_PlaceActor" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                if let Some(pos) = self.path_followers.get(&h).and_then(|pf| {
+                    pf.path_handle
+                        .checked_sub(1)
+                        .and_then(|i| self.paths.get(i as usize))
+                        .map(|p| p.eval(p.t_from_distance(pf.distance)))
+                }) {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.position = pos;
+                    }
+                    self.pending_actions.push(HostAction::ActorMoved {
+                        actor: h,
+                        position: pos,
+                    });
+                }
+                Vec::new()
+            }
+            "SetPathCamProperties" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
+            "SetPathCamTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let target = args
+                    .first()
+                    .map(Value::as_handle)
+                    .unwrap_or(self.avatar_handle);
+                let path_name = self
+                    .actors
+                    .get(&caller)
+                    .and_then(|a| a.params.get("path_name"))
+                    .map(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                self.pending_actions.push(HostAction::SetPathCam {
+                    caller,
+                    path_name,
+                    target_actor: Some(target),
+                    target_point: None,
+                    time_active: None,
+                });
+                Vec::new()
+            }
+            "SetPathCamTargetPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let pt = read_vec3(args, 0);
+                self.pending_actions.push(HostAction::SetPathCam {
+                    caller,
+                    path_name: None,
+                    target_actor: None,
+                    target_point: Some(pt),
+                    time_active: None,
+                });
+                Vec::new()
+            }
+            "SetPathCamTimeActive" => {
+                self.record_call(name, ImplKind::Real);
+                let t = args.first().map(Value::as_f32).unwrap_or(0.0);
+                self.pending_actions.push(HostAction::SetPathCam {
+                    caller,
+                    path_name: None,
+                    target_actor: None,
+                    target_point: None,
+                    time_active: (t > 0.0).then_some(t),
+                });
+                Vec::new()
+            }
+            "SetPathCamSpeed"
+            | "SetPathCamTargetSpeed"
+            | "SetPathCamAccel"
+            | "SetPathCamDecel"
+            | "SetPathCamEndDelay"
+            | "SetPathCamTargetingBehavior"
+            | "SetPathTextMessage" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
+            "ActorActivatePathFollowerCam" | "ActorDeactivatePathFollowerCam" => {
+                self.record_call(name, ImplKind::Real);
+                let actor = args.first().map(Value::as_handle).unwrap_or(caller);
+                self.pending_actions
+                    .push(if name == "ActorActivatePathFollowerCam" {
+                        HostAction::ActivatePathCam { actor }
+                    } else {
+                        HostAction::DeactivatePathCam { actor }
+                    });
+                Vec::new()
+            }
+            "SetMainCameraByName" => {
+                self.record_call(name, ImplKind::Real);
+                let cam_name = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.pending_actions
+                    .push(HostAction::SetMainCamera { name: cam_name });
+                Vec::new()
+            }
+            "SetGeneralCamPositionAndTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let eye = read_vec3(args, 2);
+                let target = read_vec3(args, 5);
+                self.pending_actions
+                    .push(HostAction::SetGeneralCam { eye, target });
+                Vec::new()
+            }
+            "CameraSetBossCamTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let target = args.get(1).map(Value::as_handle).unwrap_or(0);
+                self.pending_actions
+                    .push(HostAction::SetBossCamTarget { target });
+                Vec::new()
+            }
+            "CameraGetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                vec![
+                    Value::Float(self.camera_eye[0]),
+                    Value::Float(self.camera_eye[1]),
+                    Value::Float(self.camera_eye[2]),
+                ]
+            }
+            "CameraGetFacingVector" => {
+                self.record_call(name, ImplKind::Real);
+                vec![
+                    Value::Float(self.camera_facing[0]),
+                    Value::Float(self.camera_facing[1]),
+                    Value::Float(self.camera_facing[2]),
+                ]
+            }
+            "CameraGetFocalPoint" => {
+                self.record_call(name, ImplKind::Real);
+                vec![
+                    Value::Float(self.camera_target[0]),
+                    Value::Float(self.camera_target[1]),
+                    Value::Float(self.camera_target[2]),
+                ]
+            }
+            "CameraShake" => {
+                self.record_call(name, ImplKind::Real);
+                let duration = args.first().map(Value::as_f32).unwrap_or(0.3).max(0.1);
+                let amplitude = args.get(1).map(Value::as_f32).unwrap_or(0.2);
+                let frequency = args.get(2).map(Value::as_f32).unwrap_or(15.0);
+                let axes = [
+                    if args.get(3).map(Value::as_f32).unwrap_or(1.0) != 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if args.get(4).map(Value::as_f32).unwrap_or(1.0) != 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if args.get(5).map(Value::as_f32).unwrap_or(1.0) != 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ];
+                self.pending_actions.push(HostAction::CameraShake {
+                    duration,
+                    amplitude,
+                    frequency,
+                    axes,
+                });
+                Vec::new()
+            }
+            "CameraShakeSimple" => {
+                self.record_call(name, ImplKind::Real);
+                let duration = args.first().map(Value::as_f32).unwrap_or(0.3).max(0.1);
+                let amplitude = args.get(1).map(Value::as_f32).unwrap_or(0.2);
+                let frequency = args.get(2).map(Value::as_f32).unwrap_or(20.0);
+                self.pending_actions.push(HostAction::CameraShake {
+                    duration,
+                    amplitude,
+                    frequency,
+                    axes: [1.0, 1.0, 1.0],
+                });
+                Vec::new()
+            }
+            "CameraSetBossCamSourceDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let distance = args.get(1).map(Value::as_f32).unwrap_or(3.5);
+                self.pending_actions
+                    .push(HostAction::SetBossCamDistance { distance });
                 Vec::new()
             }
             "MoveToPoint" => {
@@ -2580,5 +3103,278 @@ mod tests {
             a,
             HostAction::TeleportAvatar { pos, .. } if *pos == [12.0, 3.0, -4.0]
         )));
+    }
+
+    #[test]
+    fn path_and_path_follower_natives_use_splines() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "bot", [0.0, 0.0, 0.0]);
+        host.load_paths(vec![mtr_formats::campath::PathSpline {
+            name: "patrol".into(),
+            degree: 3,
+            flags: 0,
+            control_points: vec![
+                [0.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [6.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }]);
+
+        let ph = host
+            .call_native(
+                1,
+                "Path_GetPathByName",
+                &[Value::Str("PATROL".into())],
+                &signature("Path_GetPathByName", 0),
+            )
+            .unwrap();
+        assert_eq!(ph, vec![Value::Handle(1)]);
+
+        let len = host
+            .call_native(
+                1,
+                "Path_Length",
+                &[Value::Handle(1)],
+                &signature("Path_Length", 0),
+            )
+            .unwrap()[0]
+            .as_f32();
+        assert!((len - 10.0).abs() < 0.05);
+
+        let pt = host
+            .call_native(
+                1,
+                "Path_PointFromDistance",
+                &[Value::Handle(1), Value::Float(5.0)],
+                &signature("Path_PointFromDistance", 1),
+            )
+            .unwrap();
+        assert!((pt[0].as_f32() - 5.0).abs() < 0.1);
+
+        let nd = host
+            .call_native(
+                1,
+                "Path_NearestDistance",
+                &[
+                    Value::Handle(1),
+                    Value::Float(4.0),
+                    Value::Float(2.0),
+                    Value::Float(0.0),
+                ],
+                &signature("Path_NearestDistance", -3),
+            )
+            .unwrap()[0]
+            .as_f32();
+        assert!((nd - 4.0).abs() < 0.25);
+
+        host.call_native(
+            1,
+            "PathFollower_SetPath",
+            &[Value::Handle(1), Value::Handle(1)],
+            &signature("PathFollower_SetPath", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "PathFollower_SetCurrentSpeed",
+            &[Value::Handle(1), Value::Float(2.0)],
+            &signature("PathFollower_SetCurrentSpeed", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "PathFollower_Go",
+            &[Value::Handle(1)],
+            &signature("PathFollower_Go", -1),
+        )
+        .unwrap();
+        host.advance(1.5);
+        let d = host
+            .call_native(
+                1,
+                "PathFollower_GetDistance",
+                &[Value::Handle(1)],
+                &signature("PathFollower_GetDistance", 0),
+            )
+            .unwrap()[0]
+            .as_f32();
+        assert!((d - 3.0).abs() < 0.05);
+        assert!((host.actors[&1].position[0] - 3.0).abs() < 0.15);
+    }
+
+    #[test]
+    fn path_follower_loops_on_a_closed_path() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "ant", [0.0, 0.0, 0.0]);
+        // A periodic cubic around a 4 m square (flag 0x20): last 3 CVs repeat the first 3.
+        let sq = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 0.0, 4.0],
+            [0.0, 0.0, 4.0],
+        ];
+        let spline = mtr_formats::campath::PathSpline {
+            name: "loop".into(),
+            degree: 3,
+            flags: mtr_formats::campath::SPLINE_PERIODIC,
+            control_points: (0..7).map(|i| sq[i % 4]).collect(),
+            knots: (0..9).map(|i| (i as f32 - 2.0) * 0.25).collect(),
+        };
+        let len = spline.length();
+        let start = spline.eval(0.0);
+        host.load_paths(vec![spline]);
+        let call = |host: &mut WorldHost, name: &str, args: &[Value], arity: i32| {
+            host.call_native(1, name, args, &signature(name, arity))
+                .unwrap()
+        };
+        call(
+            &mut host,
+            "PathFollower_SetPath",
+            &[Value::Handle(1), Value::Handle(1)],
+            -2,
+        );
+        call(
+            &mut host,
+            "PathFollower_SetCurrentSpeed",
+            &[Value::Handle(1), Value::Float(len)],
+            -2,
+        );
+        call(&mut host, "PathFollower_Go", &[Value::Handle(1)], -1);
+        // One and a quarter laps: past the end of the curve, so it must wrap round.
+        host.advance(1.25);
+        let d = call(
+            &mut host,
+            "PathFollower_GetDistance",
+            &[Value::Handle(1)],
+            0,
+        )[0]
+        .as_f32();
+        assert!((d - 0.25 * len).abs() < 0.05 * len, "d={d} len={len}");
+        let pos = host.actors[&1].position;
+        let gap = ((pos[0] - start[0]).powi(2) + (pos[2] - start[2]).powi(2)).sqrt();
+        assert!(
+            gap > 1.0,
+            "should have moved on from the start, not stopped there: {pos:?}"
+        );
+    }
+
+    #[test]
+    fn scripted_camera_natives_emit_actions() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "boss", [10.0, 2.0, 3.0]);
+        host.call_native(
+            1,
+            "SetGeneralCamPositionAndTarget",
+            &[
+                Value::Int(0),
+                Value::Str("General".into()),
+                Value::Float(1.0),
+                Value::Float(2.0),
+                Value::Float(3.0),
+                Value::Float(4.0),
+                Value::Float(5.0),
+                Value::Float(6.0),
+            ],
+            &signature("SetGeneralCamPositionAndTarget", -8),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "CameraSetBossCamTarget",
+            &[Value::Int(0), Value::Handle(1)],
+            &signature("CameraSetBossCamTarget", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "CameraSetBossCamSourceDistance",
+            &[Value::Int(0), Value::Float(4.5)],
+            &signature("CameraSetBossCamSourceDistance", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "SetMainCameraByName",
+            &[Value::Int(0), Value::Str("General".into())],
+            &signature("SetMainCameraByName", -2),
+        )
+        .unwrap();
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::SetGeneralCam { eye, target } if *eye == [1.0, 2.0, 3.0] && *target == [4.0, 5.0, 6.0]
+        )));
+        assert!(host
+            .pending_actions
+            .iter()
+            .any(|a| matches!(a, HostAction::SetBossCamTarget { target: 1 })));
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::SetBossCamDistance { distance } if (*distance - 4.5).abs() < 1e-6
+        )));
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::SetMainCamera { name } if name == "General"
+        )));
+    }
+
+    #[test]
+    fn camera_queries_and_shake_work() {
+        let mut host = WorldHost::new("test");
+        host.set_camera_pose([1.0, 2.0, 3.0], [1.0, 2.0, 13.0]);
+        let pos = host
+            .call_native(
+                1,
+                "CameraGetPosition",
+                &[],
+                &signature("CameraGetPosition", 3),
+            )
+            .unwrap();
+        assert_eq!(
+            pos,
+            vec![Value::Float(1.0), Value::Float(2.0), Value::Float(3.0)]
+        );
+        let fwd = host
+            .call_native(
+                1,
+                "CameraGetFacingVector",
+                &[],
+                &signature("CameraGetFacingVector", 3),
+            )
+            .unwrap();
+        assert_eq!(
+            fwd,
+            vec![Value::Float(0.0), Value::Float(0.0), Value::Float(1.0)]
+        );
+
+        host.call_native(
+            1,
+            "CameraShake",
+            &[
+                Value::Float(0.3),
+                Value::Float(0.5),
+                Value::Float(12.0),
+                Value::Int(1),
+                Value::Int(0),
+                Value::Int(1),
+            ],
+            &signature("CameraShake", -6),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "CameraShakeSimple",
+            &[Value::Float(0.2), Value::Float(0.4), Value::Float(20.0)],
+            &signature("CameraShakeSimple", -3),
+        )
+        .unwrap();
+        assert_eq!(
+            host.pending_actions
+                .iter()
+                .filter(|a| matches!(a, HostAction::CameraShake { .. }))
+                .count(),
+            2
+        );
     }
 }

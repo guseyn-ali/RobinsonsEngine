@@ -75,8 +75,12 @@ pub struct ScriptRuntime {
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
     pub pending_sfx: Vec<PendingSfx>,
+    pub pending_cam: Vec<crate::gamecam::CameraEvent>,
     pub pending_cast: Vec<(String, String)>,
     pending_motions: HashMap<String, (String, f32)>,
+    /// What each `pathfollowercam.sx` camera's Init set up (target actor or point, time),
+    /// used when it is activated.
+    path_cam_setup: HashMap<u32, PathCamSetup>,
     last_warp_point: Option<String>,
     /// Debug key `L`: count Wilbur as standing inside this trigger for the given seconds, so
     /// trigger scripts that poll `TriggerBox_ActorCount` see him there.
@@ -112,6 +116,18 @@ impl ScriptRuntime {
         let scripts_dir = root.join("data/scripts");
         let mut world = ScriptWorld::default();
         let mut host = WorldHost::new(&stem);
+        if let Ok(dbl_bytes) = std::fs::read(file) {
+            if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&dbl_bytes) {
+                let splines: Vec<_> = dbl
+                    .chunks
+                    .iter()
+                    .filter(|c| c.kind == 0x0210)
+                    .filter_map(|c| mtr_formats::campath::parse_splines_chunk(c.trimmed()).ok())
+                    .flatten()
+                    .collect();
+                host.load_paths(splines);
+            }
+        }
         let mut sx_cache: HashMap<PathBuf, SxScript> = HashMap::new();
 
         let mut node_pos: HashMap<String, [f32; 3]> = HashMap::new();
@@ -347,8 +363,10 @@ impl ScriptRuntime {
             pending_pickups: Vec::new(),
             pending_music: None,
             pending_sfx: Vec::new(),
+            pending_cam: Vec::new(),
             pending_cast: Vec::new(),
             pending_motions: HashMap::new(),
+            path_cam_setup: HashMap::new(),
             last_warp_point: None,
             forced_inside: None,
             logged_once: HashSet::new(),
@@ -379,6 +397,43 @@ impl ScriptRuntime {
                 if now_inside && !t.inside {
                     t.inside = true;
                     println!("scripts: trigger ENTER {} ({})", t.name, t.script);
+                    if t.script.eq_ignore_ascii_case("cameravolume.sx") {
+                        let (dist, pitch, speed_t, sticky) = self
+                            .host
+                            .actors
+                            .get(&t.handle)
+                            .map(|a| {
+                                let p = &a.params;
+                                let flag = |k: &str| {
+                                    p.get(k).is_some_and(|v| {
+                                        v.as_str().eq_ignore_ascii_case("true") || v.as_i32() != 0
+                                    })
+                                };
+                                let num =
+                                    |k: &str| p.get(k).and_then(|v| v.as_str().parse::<f32>().ok());
+                                let d = flag("ai/distance_enable")
+                                    .then(|| num("ai/distance"))
+                                    .flatten();
+                                let pt = flag("ai/pitch_enable").then(|| num("ai/pitch")).flatten();
+                                let sp = flag("ai/speed_threshhold_enable")
+                                    .then(|| num("ai/speed_threshhold"))
+                                    .flatten();
+                                (d, pt, sp, flag("ai/sticky"))
+                            })
+                            .unwrap_or((None, None, None, false));
+                        println!(
+                            "camvol: enter {} (dist={dist:?}, pitch={pitch:?}deg, sticky={sticky})",
+                            t.name
+                        );
+                        self.pending_cam
+                            .push(crate::gamecam::CameraEvent::VolumeEnter {
+                                name: t.name.clone(),
+                                distance: dist,
+                                pitch_deg: pitch,
+                                speed_threshold: speed_t,
+                                sticky,
+                            });
+                    }
                     self.world.send_to_actor(
                         t.handle,
                         t.handle,
@@ -388,6 +443,13 @@ impl ScriptRuntime {
                 } else if !now_inside && t.inside {
                     t.inside = false;
                     println!("scripts: trigger EXIT {} ({})", t.name, t.script);
+                    if t.script.eq_ignore_ascii_case("cameravolume.sx") {
+                        println!("camvol: exit {}", t.name);
+                        self.pending_cam
+                            .push(crate::gamecam::CameraEvent::VolumeExit {
+                                name: t.name.clone(),
+                            });
+                    }
                     self.world.send_to_actor(
                         t.handle,
                         t.handle,
@@ -508,14 +570,18 @@ impl ScriptRuntime {
                         name: name.clone(),
                         pos,
                     });
-                    self.log_once(format!("sfx:{name}"), format!("scripts: PlaySfx({name:?})"));
+                    if !name.trim().is_empty() {
+                        self.log_once(format!("sfx:{name}"), format!("scripts: PlaySfx({name:?})"));
+                    }
                 }
                 HostAction::StopSfx { name, .. } => {
                     self.pending_sfx.push(PendingSfx::Stop(name.clone()));
-                    self.log_once(
-                        format!("stopsfx:{name}"),
-                        format!("scripts: SfxStop({name:?})"),
-                    );
+                    if !name.trim().is_empty() {
+                        self.log_once(
+                            format!("stopsfx:{name}"),
+                            format!("scripts: SfxStop({name:?})"),
+                        );
+                    }
                 }
                 HostAction::SetSfxVolume { name, volume } => {
                     self.pending_sfx.push(PendingSfx::SetVolume(name, volume));
@@ -697,9 +763,141 @@ impl ScriptRuntime {
                     self.pending_respawn = Some(pos);
                     self.pending_respawn_yaw = Some(yaw);
                 }
+                HostAction::SetPathCam {
+                    caller,
+                    target_actor,
+                    target_point,
+                    time_active,
+                    ..
+                } => {
+                    let setup = self.path_cam_setup.entry(caller).or_default();
+                    if let Some(t) = target_actor {
+                        setup.target_actor = Some(t);
+                        setup.target_point = None;
+                    }
+                    if target_point.is_some() {
+                        setup.target_point = target_point;
+                        setup.target_actor = None;
+                    }
+                    if time_active.is_some() {
+                        setup.time_active = time_active;
+                    }
+                }
+                HostAction::ActivatePathCam { actor } => {
+                    self.activate_path_cam(actor);
+                }
+                HostAction::DeactivatePathCam { actor } => {
+                    let name = self.host.actors.get(&actor).map(|a| a.name.clone());
+                    println!("pathcam: {} off", name.as_deref().unwrap_or("?"));
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::PathCamClear);
+                }
+                HostAction::SetMainCamera { name } => {
+                    println!("cam: SetMainCameraByName({name:?})");
+                    let node_pose = self
+                        .host
+                        .actors
+                        .values()
+                        .find(|a| a.name.eq_ignore_ascii_case(&name))
+                        .map(|a| {
+                            let eye = a.position;
+                            let fwd = a.facing;
+                            (eye, [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]])
+                        });
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetMainCamera { name, node_pose });
+                }
+                HostAction::SetGeneralCam { eye, target } => {
+                    println!(
+                        "cam: SetGeneralCamPositionAndTarget(eye={eye:.2?}, target={target:.2?})"
+                    );
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetGeneralCam { eye, target });
+                }
+                HostAction::SetBossCamTarget { target } => {
+                    let pos = self.host.actors.get(&target).map(|a| a.position);
+                    println!("cam: CameraSetBossCamTarget(handle={target}, pos={pos:.2?})");
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetBossCamTargetPos(pos));
+                }
+                HostAction::SetBossCamDistance { distance } => {
+                    println!("cam: CameraSetBossCamSourceDistance({distance:.2})");
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetBossCamDistance(distance));
+                }
+                HostAction::CameraShake {
+                    duration,
+                    amplitude,
+                    frequency,
+                    axes,
+                } => {
+                    println!(
+                        "cam: CameraShake(dur={duration:.2}s, amp={amplitude:.2}, freq={frequency:.1}, axes={axes:.0?})"
+                    );
+                    self.pending_cam.push(crate::gamecam::CameraEvent::Shake {
+                        duration,
+                        amplitude,
+                        frequency,
+                        axes,
+                    });
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Build the camera for an activated `pathfollowercam.sx` actor from its `.AP` keys and
+    /// what its Init set up.
+    fn activate_path_cam(&mut self, actor: u32) {
+        let Some(a) = self.host.actors.get(&actor) else {
+            return;
+        };
+        let name = a.name.clone();
+        let text = |k: &str| a.params.get(k).map(|v| v.as_str()).unwrap_or_default();
+        let num = |k: &str| text(k).trim().parse::<f32>().ok();
+        let setup = self.path_cam_setup.get(&actor).cloned().unwrap_or_default();
+        let target_point = setup.target_point.or_else(|| {
+            setup
+                .target_actor
+                .filter(|&h| h != 0 && h != self.host.avatar_handle)
+                .and_then(|h| self.host.actors.get(&h).map(|t| t.position))
+        });
+        let rig = if text("cam_radio_id").trim() == "1" {
+            let path_name = text("path_name");
+            let Some(spline) = self
+                .host
+                .paths
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&path_name))
+                .cloned()
+            else {
+                println!("pathcam: {name} names path {path_name:?}, which this level lacks");
+                return;
+            };
+            let speed = num("path_speed").unwrap_or(0.0);
+            let end_delay = num("path_end_delay").unwrap_or(0.0);
+            println!(
+                "pathcam: {name} on -> rides {} at {speed} m/s, end delay {end_delay} s, target {target_point:.2?}",
+                spline.name
+            );
+            crate::gamecam::CamRig::Path {
+                spline,
+                speed,
+                end_delay,
+            }
+        } else {
+            println!(
+                "pathcam: {name} on -> stationary at {:.2?} for {:?} s, target {target_point:.2?}",
+                a.position, setup.time_active
+            );
+            crate::gamecam::CamRig::Fixed(a.position)
+        };
+        self.pending_cam
+            .push(crate::gamecam::CameraEvent::PathCamStart {
+                rig,
+                target_point,
+                time_active: setup.time_active,
+            });
     }
 
     fn log_once(&mut self, key: String, msg: String) {
@@ -752,8 +950,17 @@ impl ScriptRuntime {
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(&who))
                 .map(|(_, _, f)| *f)
                 .unwrap_or(0.0);
+            let ap_model = self
+                .host
+                .actors
+                .values()
+                .find(|a| a.name.eq_ignore_ascii_case(&who))
+                .and_then(|a| a.params.get("model_name"))
+                .map(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let model_path = ap_model.as_deref().unwrap_or(&ph.model);
             if let Some(mut member) =
-                cast::load_prop_member(root, &ph.node, &ph.model, &mdb_path, ph.pos, facing)
+                cast::load_prop_member(root, &ph.node, model_path, &mdb_path, ph.pos, facing)
             {
                 if let Some((motion, t0)) = self.pending_motions.remove(&who.to_ascii_lowercase()) {
                     if member.set_motion(&motion) {
@@ -782,7 +989,7 @@ impl ScriptRuntime {
                 }
                 println!(
                     "scripts: loaded prop anim {} ({} -> {})",
-                    who, ph.model, mdb_path
+                    who, model_path, mdb_path
                 );
                 cast.push(member);
                 added = true;
@@ -1197,4 +1404,12 @@ mod tests {
         assert!(!t.contains([2.5, 1.0, 0.0]));
         assert!(!t.contains([0.0, -0.5, 0.0]));
     }
+}
+
+/// What a `pathfollowercam.sx` camera's Init set up with the `SetPathCam*` natives.
+#[derive(Debug, Clone, Default)]
+struct PathCamSetup {
+    target_actor: Option<u32>,
+    target_point: Option<[f32; 3]>,
+    time_active: Option<f32>,
 }

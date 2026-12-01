@@ -58,13 +58,31 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
   - **Warp gating, debug keys (E17):** `L` fires the nearest warp the game would currently allow. A warp without `ai/message` is a walk-in warp. A warp with `ai/message` M is fired through whatever sends M: an enabled interactable is used, an enabled trigger is entered (Wilbur counts as inside it for 3 s, because trigger scripts poll `TriggerBox_ActorCount`). If nothing can, `L` prints why, e.g. A2_robinson's subbasement warp needs the interactable `Switch_Level_Trigger3`, which stays disabled until message `garagedoor_go` (only `a1_robinson.sx` sends it). Trigger on/off state is estimated from `active`/`onMessage`/`offMessage` (`ai/activeMessage`/`ai/offMessage`) and the messages seen so far. **Shift+L** forces the nearest warp. **I** uses the nearest enabled interactable (4 m). `G` dumps globals and nearby triggers. Test flags: `--force-warp`, `--send-msg <msg>`, `--interact`.
   - **Science fair kids (E14 report, E16 G6):** E16 put the hiding down to the locker logic "on purpose, not a VM bug". It was the `0x1C` bug (see Core components). The kids are placeholder models that aren't drawn yet, so the fix shows in the `ActorHide` log, not in screenshots.
   - **Trigger volume overlay (G7):** `C` collision view draws translucent `0x60` trigger AABBs colour-coded by type (cyan = warp, red = damage/death, green = checkpoint, yellow = camera, magenta = other).
-  - Without `--scripts`, `mtr-viewer` renders byte-identically to `main`.
+  - Without `--scripts`, `mtr-viewer` rendered byte-identically to `main` until E19 K6. K6 changed the default play camera (the view moved slightly; checked by eye), and the shot has been identical since.
 
 ## E18 additions (level-file commands, prop `.mdb`s, game sound, camera paths)
 
 - **`.AP` command blocks (K1–K6):** `mtr vm commands <dir>` inventories all 6,663 blocks across 27 `.AP` files. Added `constVel`, `constRot`, `moveRel`, `rotRel`, `slaveTo`, `collisionOn`/`Off`, `visibilityInstance`, `actorActivate`/`Deactivate`, `overrideOBB`, `setSurfaceType`, `eventN` (`messageEvent` + `proximity`), `deathcmd` + `expcmd`, `spawnPickups`, `changeMusic`, teleporter natives, and `CallNamedFunction`.
 - **Prop `.mdb` animations (K7–K8):** Animated placeholder `.dbl`s (`LeftyDoor.DBL`, `Lever.DBL`, etc.) load their matching `.mdb` (`data/characters/*.mdb` / `data/objects/*.mdb`) into `CastMember` on `ActorLoadMotion`/`StartMotion` (`CallNamedFunction`) and toggle `collision_node_tris` on `open`/`close`/`slam`.
 - **Game sound & emitters (K9–K11):** `SfxEngine` (`crates/mtr-viewer/src/sfx.rs`) loads `<level>.dba`, `Characters.dba`, `menu.dba`, `data/say.hog`, `data/soundocc.txt`, and `0x600` ambient emitters; plays `SfxPlay`/`AieSfxPlay`/`SfxPlayOnActor`/`Speak`, handles `SfxStop`/`SfxChangeVolume`, and draws `0x600` + `0x203` markers in `C` collision view.
+
+## E19 additions (game camera & path natives)
+
+- **Path & `PathFollower` natives (`WorldHost`, K5):** backed by the level's `0x210` B-splines (`vm` scan, all of E19: `real 263,758 -> 265,563`, `unknown 21,406 -> 19,601`, 0 faults. `a1_subbasement3` unknown rose 174 -> 4,670 because its 5 CameraBots now patrol their paths and reach `CameraBotUpdateSpotlight` every frame): `Path_GetPathByName(name) -> handle`, `Path_Length(path) -> f32`, `Path_PointFromT(path, t) -> vec3`, `Path_PointFromDistance(path, d) -> vec3`, `Path_NearestDistance(path, x, y, z) -> f32`, `Path_TangentFromT(path, t) -> vec3`, `Path_TangentFromDistance(path, d) -> vec3`, `PathFollower_SetPath(actor, path)`, `PathFollower_GetPath(actor)`, `PathFollower_Go(actor)`, `PathFollower_Stop(actor)`, `PathFollower_SetPosition(actor, x, y, z)`, `PathFollower_SetDistance(actor, d)`, `PathFollower_GetDistance(actor)`, `PathFollower_SetCurrentSpeed(actor, s)`, `PathFollower_GetCurrentSpeed(actor)`, `PathFollower_SetTargetSpeed(actor, s)`, `PathFollower_GetPoint(actor, d) -> vec3`, `PathFollower_GetT(actor)`, `PathFollower_GetTangent(actor)`, `PathFollower_IsAtEndPoint(actor)`, `PathFollower_PlaceActor(actor)`.
+- **Path follower cameras (K13):** `ActorActivatePathFollowerCam(actor)` and
+  `ActorDeactivatePathFollowerCam(actor)` start and stop a `pathfollowercam.sx` camera. The
+  `SetPathCam*` calls before them only set it up (see "Camera data" in `formats.md`). Before K13,
+  every `SetPathCam*` call started a camera on the level's *first* path, so in most levels an
+  unrelated path took over the view at load. A `PathFollower` on a periodic path now loops (our
+  reading of the closed flag, not stated by the data).
+- **Argument orders checked at call sites:** `SetGeneralCamPositionAndTarget(0, "General", ex, ey,
+  ez, tx, ty, tz)` at all 4 call sites (`a2_prometheus.sx`, `a3_industries.sx` ×2,
+  `actionfigureviewer.sx`). `CameraShake(a, b, c, x, y, z)`: call sites pass `(0.3, 0.3, 4.5, 1, 0,
+  1)`, `(0.8, 0.7, 3.5, 1, 0, 1)`, `(2, 1, 3, 1, 1, 0)`, and `(0, amp, 3, 1, 1, 0)` every frame. The
+  reading `(duration s, amplitude m, frequency Hz, axis flags)` is a guess.
+  `CameraShakeSimple(0.6, 0.3, 200)` and `(0.1, 0.05·m, 20·m)`: the third argument is not on the
+  same scale as `CameraShake`'s, so ❓.
+- **Camera natives (`GameCamera`, K7–K10):** `SetPathCamTimeActive(t)` / `SetPathCamTarget(actor)` / `SetPathCamTargetPoint(x, y, z)` / `SetPathCamProperties` (K8), `SetMainCameraByName(idx, name)` / `SetGeneralCamPositionAndTarget(idx, name, ex, ey, ez, tx, ty, tz)` / `CameraSetBossCamTarget(idx, actor)` / `CameraSetBossCamSourceDistance(idx, dist)` (K9), `CameraGetPosition()` / `CameraGetFacingVector()` / `CameraGetFocalPoint()` / `CameraShake(dur, amp, freq, x, y, z)` / `CameraShakeSimple(dur, amp, freq)` (K10; shake argument units/meanings inferred from `ExplodingTank.sx`, `Prometheus.sx`, `rock.sx`, `lizzythrone.sx`).
 
 ## Still open
 

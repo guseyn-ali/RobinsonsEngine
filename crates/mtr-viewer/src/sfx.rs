@@ -197,6 +197,7 @@ pub struct SfxEngine {
     pub muted: bool,
     pub resolved_calls: usize,
     pub unresolved_calls: usize,
+    pub empty_calls: usize,
 }
 
 impl SfxEngine {
@@ -260,6 +261,7 @@ impl SfxEngine {
             muted: false,
             resolved_calls: 0,
             unresolved_calls: 0,
+            empty_calls: 0,
         }
     }
 
@@ -303,6 +305,7 @@ impl SfxEngine {
     ) -> bool {
         let key = name.trim().to_ascii_lowercase();
         if key.is_empty() {
+            self.empty_calls += 1;
             return false;
         }
         let Some(sfx) = self.resolve(&key) else {
@@ -375,6 +378,10 @@ impl SfxEngine {
 
     pub fn stop(&mut self, name: &str) {
         let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            self.empty_calls += 1;
+            return;
+        }
         if let Some(active) = self.active.remove(&key) {
             active.sink.stop();
         }

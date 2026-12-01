@@ -12,6 +12,7 @@
 
 mod cast;
 mod collide;
+mod gamecam;
 mod gpu;
 mod look;
 mod music;
@@ -117,6 +118,9 @@ struct Cli {
     /// Benchmark average frame time (ms) over N frames when --screenshot is set
     #[arg(long, default_value_t = 0)]
     bench_frames: usize,
+    /// Camera mode: follow, fly, or path:NAME (for --screenshot or startup)
+    #[arg(long)]
+    cam: Option<String>,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -288,40 +292,58 @@ fn find_clip(scene: &Scene, wanted: &str) -> Option<usize> {
 /// Key time units per second: 10 per frame at 30 frames per second.
 const TICKS_PER_SECOND: f32 = 300.0;
 
-fn campath_debug_boxes(dbl_path: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
+fn campath_debug_lines(dbl_path: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
     let Ok(bytes) = std::fs::read(dbl_path) else {
         return Vec::new();
     };
     let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) else {
         return Vec::new();
     };
-    let mut boxes = Vec::new();
-    let color = [1.0, 0.72, 0.1, 0.75];
+    let mut segs = Vec::new();
+    let color = [1.0, 0.1, 0.9, 1.0];
+    // The 0x203 polylines, drawn as the cubic Bézier curves they describe, in cyan.
+    let poly_color = [0.1, 0.9, 1.0, 1.0];
     for ch in &dbl.chunks {
         if ch.kind == 0x0203 {
-            if let Ok(paths) = mtr_formats::campath::parse_polylines_chunk(ch.trimmed()) {
-                for path in paths {
-                    for w in path.points.windows(2) {
-                        for step in 0..=4 {
-                            let t = step as f32 / 4.0;
-                            let p = [
-                                w[0][0] + (w[1][0] - w[0][0]) * t,
-                                w[0][1] + (w[1][1] - w[0][1]) * t,
-                                w[0][2] + (w[1][2] - w[0][2]) * t,
-                            ];
-                            let r = if step == 0 || step == 4 { 0.22 } else { 0.12 };
-                            boxes.push((
-                                [p[0] - r, p[1] - r, p[2] - r],
-                                [p[0] + r, p[1] + r, p[2] + r],
-                                color,
-                            ));
+            if let Ok(polys) = mtr_formats::campath::parse_polylines_chunk(ch.trimmed()) {
+                for p in polys {
+                    if p.points.len() < 4 || (p.points.len() - 1) % 3 != 0 {
+                        for w in p.points.windows(2) {
+                            segs.push((w[0], w[1], poly_color));
+                        }
+                        continue;
+                    }
+                    for b in p.points.windows(4).step_by(3) {
+                        let at = |t: f32| {
+                            let u = 1.0 - t;
+                            let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                            [0, 1, 2].map(|c| (0..4).map(|i| w[i] * b[i][c]).sum::<f32>())
+                        };
+                        let mut prev = b[0];
+                        for i in 1..=8 {
+                            let cur = at(i as f32 / 8.0);
+                            segs.push((prev, cur, poly_color));
+                            prev = cur;
                         }
                     }
                 }
             }
         }
+        if ch.kind == 0x0210 {
+            if let Ok(splines) = mtr_formats::campath::parse_splines_chunk(ch.trimmed()) {
+                for sp in splines {
+                    let steps = (sp.span_knots().len() * 16).max(32);
+                    let mut prev = sp.eval(0.0);
+                    for i in 1..=steps {
+                        let cur = sp.eval(i as f32 / steps as f32);
+                        segs.push((prev, cur, color));
+                        prev = cur;
+                    }
+                }
+            }
+        }
     }
-    boxes
+    segs
 }
 
 fn drain_sfx(sc: &mut scripts::ScriptRuntime, sfx: &mut sfx::SfxEngine, listener: [f32; 3]) {
@@ -491,7 +513,35 @@ fn main() -> Result<()> {
         .unwrap_or([0.0; 3]);
     sfx.load_emitters_from_dbl(&cli.file, init_listener);
     let event_loop = EventLoop::new()?;
-    let fly = play.is_none();
+    let fly = play.is_none()
+        || cli.fly
+        || cli
+            .cam
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("fly"));
+    let init_yaw = play.as_ref().map(|p| p.player.facing).unwrap_or(0.0);
+    let mut gamecam = gamecam::GameCamera::new(
+        init_yaw,
+        ORBIT_PITCH,
+        cli.zoom.unwrap_or(ORBIT_DISTANCE),
+        65.0,
+    );
+    if let Some(cam_arg) = cli.cam.as_deref() {
+        if let Some(pname) = cam_arg.strip_prefix("path:") {
+            if let Ok(bytes) = std::fs::read(&cli.file) {
+                if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
+                    let splines: Vec<_> = dbl
+                        .chunks
+                        .iter()
+                        .filter(|c| c.kind == 0x0210)
+                        .filter_map(|c| mtr_formats::campath::parse_splines_chunk(c.trimmed()).ok())
+                        .flatten()
+                        .collect();
+                    gamecam.set_path_cam_by_name(&splines, pname);
+                }
+            }
+        }
+    }
     let mut app = App {
         cli,
         scene,
@@ -502,6 +552,7 @@ fn main() -> Result<()> {
         sfx,
         play,
         fly,
+        gamecam,
         cast,
         cast_time: 0.0,
         pickups,
@@ -715,10 +766,56 @@ fn screenshot(
         }
     }
     let mut cam = Camera::frame(scene, cli);
+    let mut gc = play.as_ref().map(|p| {
+        let mut g = gamecam::GameCamera::new(
+            p.player.facing,
+            ORBIT_PITCH,
+            cli.zoom.unwrap_or(ORBIT_DISTANCE),
+            r.look.fov,
+        );
+        if let Some(cam_arg) = cli.cam.as_deref() {
+            if let Some(pname) = cam_arg.strip_prefix("path:") {
+                if let Ok(bytes) = std::fs::read(&cli.file) {
+                    if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
+                        let splines: Vec<_> = dbl
+                            .chunks
+                            .iter()
+                            .filter(|c| c.kind == 0x0210)
+                            .filter_map(|c| {
+                                mtr_formats::campath::parse_splines_chunk(c.trimmed()).ok()
+                            })
+                            .flatten()
+                            .collect();
+                        g.set_path_cam_by_name(&splines, pname);
+                    }
+                }
+            }
+        }
+        g
+    });
     if let Some(p) = play.as_mut() {
         // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
-        cam.yaw = p.player.facing;
-        cam.pitch = ORBIT_PITCH;
+        if cli.yaw == 0.0 {
+            cam.yaw = p.player.facing;
+        }
+        cam.pitch = if cli.pitch != 0.0 {
+            cli.pitch.to_radians()
+        } else {
+            ORBIT_PITCH
+        };
+        if let Some(g) = gc.as_mut() {
+            g.yaw = cam.yaw;
+            g.pitch = cam.pitch;
+            g.step(0.0, p, r.look.fov);
+            // Camera events the scripts sent before the shot (warm-up, --send-msg); without
+            // this a shot taken with no --walk would ignore them.
+            if let Some(s) = scripts.as_mut() {
+                for ev in s.pending_cam.drain(..) {
+                    g.handle_event(ev);
+                }
+                g.step(0.0, p, r.look.fov);
+            }
+        }
         let start = p.player.pos;
         let keys: HashSet<KeyCode> = if cli.run {
             [KeyCode::KeyW, KeyCode::ShiftLeft].into()
@@ -736,10 +833,22 @@ fn screenshot(
             got += collected.len();
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
+                for ev in s.pending_cam.drain(..) {
+                    if let Some(g) = gc.as_mut() {
+                        g.handle_event(ev);
+                    }
+                }
                 if let Some(respawn) = s.pending_respawn.take() {
                     p.player.pos = glam::Vec3::from(respawn);
                     p.player.vel_y = 0.0;
                     p.player.settle(&p.world);
+                }
+            }
+            if let Some(g) = gc.as_mut() {
+                g.step(1.0 / 60.0, p, r.look.fov);
+                if let Some(s) = scripts.as_mut() {
+                    let v = g.view();
+                    s.host.set_camera_pose(v.eye, v.target);
                 }
             }
         }
@@ -799,15 +908,16 @@ fn screenshot(
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         if cli.collision {
             r.add_debug_volumes(&sfx.emitter_debug_boxes());
-            r.add_debug_volumes(&campath_debug_boxes(&cli.file));
+            r.add_debug_lines(&campath_debug_lines(&cli.file));
         }
         drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
-        if sfx.resolved_calls + sfx.unresolved_calls > 0 {
+        if sfx.resolved_calls + sfx.unresolved_calls + sfx.empty_calls > 0 {
             println!(
-                "sfx: {} resolved, {} unresolved ({} in banks)",
+                "sfx: {} resolved, {} unresolved, {} empty skipped ({} in banks)",
                 sfx.resolved_calls,
                 sfx.unresolved_calls,
+                sfx.empty_calls,
                 sfx.loaded_sound_count()
             );
         }
@@ -815,7 +925,7 @@ fn screenshot(
         let mut sfx = sfx::SfxEngine::load(None, None, true);
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         r.add_debug_volumes(&sfx.emitter_debug_boxes());
-        r.add_debug_volumes(&campath_debug_boxes(&cli.file));
+        r.add_debug_lines(&campath_debug_lines(&cli.file));
     }
     let mover_time = if cli.scripts {
         cli.walk.max(cli.time)
@@ -824,12 +934,30 @@ fn screenshot(
     };
     r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time));
     cam.fov = r.look.fov;
-    r.eye = cam.pos.to_array();
+    let cam_fly = cli
+        .cam
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("fly"));
+    let cam_path = cli.cam.as_deref().is_some_and(|c| c.starts_with("path:"));
+    let use_gamecam = !cam_fly && play.is_some() && (cli.scripts || cam_path);
+    let (eye, view_proj) = if use_gamecam {
+        let v = gc.as_ref().unwrap().view();
+        let gap = Vec3::from(v.eye).distance(Vec3::from(v.target));
+        println!(
+            "gamecam: eye {:.2?} target {:.2?} ({gap:.2} m apart)",
+            v.eye, v.target
+        );
+        let near = (cam.speed * 0.01).clamp(0.003, 0.1);
+        (v.eye, v.view_proj(w as f32 / h as f32, near, cam.far))
+    } else {
+        (cam.pos.to_array(), cam.view_proj(w as f32 / h as f32))
+    };
+    r.eye = eye;
     if cli.bench_frames > 0 {
-        let avg_ms = r.bench_draw(w, h, cam.view_proj(w as f32 / h as f32), cli.bench_frames);
+        let avg_ms = r.bench_draw(w, h, view_proj, cli.bench_frames);
         println!("bench ({} frames): {avg_ms:.3} ms/frame", cli.bench_frames);
     }
-    let rgba = r.screenshot(w, h, cam.view_proj(w as f32 / h as f32))?;
+    let rgba = r.screenshot(w, h, view_proj)?;
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     enc.set_color(png::ColorType::Rgba);
@@ -868,6 +996,7 @@ struct App {
     play: Option<play::Play>,
     /// Free camera instead of following Wilbur.
     fly: bool,
+    gamecam: gamecam::GameCamera,
     /// The level's characters and their animation clock (seconds).
     cast: Vec<cast::CastMember>,
     cast_time: f32,
@@ -878,6 +1007,24 @@ struct App {
 }
 
 impl App {
+    /// Active camera view for play mode (and cutscenes once integrated).
+    fn active_view(
+        scripts_active: bool,
+        fly: bool,
+        play_active: bool,
+        gamecam: &gamecam::GameCamera,
+        cam: &Camera,
+    ) -> gamecam::CamView {
+        if scripts_active && !fly && play_active {
+            return gamecam.view();
+        }
+        gamecam::CamView {
+            eye: cam.pos.to_array(),
+            target: (cam.pos + cam.forward()).to_array(),
+            fov_deg: cam.fov,
+        }
+    }
+
     fn title(&self) -> String {
         let name = self
             .cli
@@ -955,7 +1102,7 @@ impl ApplicationHandler for App {
         renderer.look = level_look(&self.cli);
         renderer.show_collision = self.cli.collision;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
-        renderer.add_debug_volumes(&campath_debug_boxes(&self.cli.file));
+        renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
         upload_movers(&mut renderer, &self.cast, &self.pickups);
         renderer.update_cast_vertices(&posed_movers(&self.cast, &self.pickups, 0.0));
         let mut camera = Camera::frame(&self.scene, &self.cli);
@@ -1040,6 +1187,13 @@ impl ApplicationHandler for App {
                         Some(p) if !self.fly => p.player.respawn(),
                         _ => s.camera = s.home,
                     },
+                    KeyCode::KeyB => {
+                        if let Some(p) = &self.play {
+                            s.camera.yaw = p.player.facing;
+                            s.camera.pitch = ORBIT_PITCH;
+                            self.gamecam.recenter_behind(p.player.facing);
+                        }
+                    }
                     KeyCode::KeyF if self.play.is_some() => self.fly = !self.fly,
                     KeyCode::KeyP => s.playing = !s.playing,
                     KeyCode::KeyC => s.renderer.show_collision = !s.renderer.show_collision,
@@ -1110,6 +1264,9 @@ impl ApplicationHandler for App {
                         Some(s.camera.pos.to_array())
                     };
                     sc.step(dt, ppos, &mut self.cast);
+                    for ev in sc.pending_cam.drain(..) {
+                        self.gamecam.handle_event(ev);
+                    }
                     if let Some((track, looped, fade_out, fade_in)) = sc.pending_music.take() {
                         if let Some(root) = music::game_root(&self.cli.file) {
                             music::switch_track(
@@ -1190,7 +1347,7 @@ impl ApplicationHandler for App {
                                 s.renderer
                                     .add_debug_volumes(&self.sfx.emitter_debug_boxes());
                                 s.renderer
-                                    .add_debug_volumes(&campath_debug_boxes(&self.cli.file));
+                                    .add_debug_lines(&campath_debug_lines(&self.cli.file));
                                 self.collected.clear();
                             }
                         }
@@ -1220,9 +1377,36 @@ impl ApplicationHandler for App {
                             println!("picked up {kind}: {n} ({left} left)");
                         }
                         s.renderer.update_actor_vertices(&p.posed_actor());
-                        // Orbit: keep the camera from looking too far under or over him.
+                        // Arrow keys orbit the game camera with a 2.5 s manual hold timer.
+                        let mut dyaw = 0.0f32;
+                        let mut dpitch = 0.0f32;
+                        if s.keys.contains(&KeyCode::ArrowLeft) {
+                            dyaw -= 2.0 * dt;
+                        }
+                        if s.keys.contains(&KeyCode::ArrowRight) {
+                            dyaw += 2.0 * dt;
+                        }
+                        if s.keys.contains(&KeyCode::ArrowUp) {
+                            dpitch += 1.5 * dt;
+                        }
+                        if s.keys.contains(&KeyCode::ArrowDown) {
+                            dpitch -= 1.5 * dt;
+                        }
+                        if dyaw != 0.0 || dpitch != 0.0 {
+                            s.camera.yaw += dyaw;
+                            s.camera.pitch = (s.camera.pitch + dpitch).clamp(-0.5, 1.3);
+                            self.gamecam.apply_manual_orbit(dyaw, dpitch, 2.5);
+                        } else {
+                            self.gamecam.yaw = s.camera.yaw;
+                            self.gamecam.pitch = s.camera.pitch;
+                        }
                         s.camera.pitch = s.camera.pitch.clamp(-0.5, 1.3);
                         s.camera.pos = p.camera_position(s.camera.forward(), s.orbit);
+                        self.gamecam.step(dt, p, s.renderer.look.fov);
+                        if let Some(sc) = &mut self.scripts {
+                            let v = self.gamecam.view();
+                            sc.host.set_camera_pose(v.eye, v.target);
+                        }
                     }
                     _ => s.camera.fly(&s.keys, dt),
                 }
@@ -1237,18 +1421,27 @@ impl ApplicationHandler for App {
                     s.renderer
                         .update_vertices(&self.scene.posed_vertices(Some(c), s.time));
                 }
+                let aspect = s.config.width as f32 / s.config.height as f32;
+                s.camera.fov = s.renderer.look.fov;
+                let near = (s.camera.speed * 0.01).clamp(0.003, 0.1);
+                let far = s.camera.far;
+                let view_cam = Self::active_view(
+                    self.scripts.is_some(),
+                    self.fly,
+                    self.play.is_some(),
+                    &self.gamecam,
+                    &s.camera,
+                );
                 match s.surface.get_current_texture() {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
-                        let aspect = s.config.width as f32 / s.config.height as f32;
-                        s.camera.fov = s.renderer.look.fov;
-                        s.renderer.eye = s.camera.pos.to_array();
+                        s.renderer.eye = view_cam.eye;
                         s.renderer.frame_dt = Some(dt);
                         s.renderer.draw(
                             &view,
                             s.config.width,
                             s.config.height,
-                            s.camera.view_proj(aspect),
+                            view_cam.view_proj(aspect, near, far),
                         );
                         frame.present();
                     }

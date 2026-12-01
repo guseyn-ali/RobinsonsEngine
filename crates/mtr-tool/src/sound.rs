@@ -79,6 +79,9 @@ fn scan(dir: &Path) -> Result<()> {
     let mut total_waves = 0usize;
     let mut total_cues = 0usize;
     let mut total_sounds = 0usize;
+    let mut ptr_total = 0usize;
+    let mut ptr_str = 0usize;
+    let mut ptr_tbl = 0usize;
     let mut problems = 0usize;
 
     for path in &files {
@@ -108,11 +111,16 @@ fn scan(dir: &Path) -> Result<()> {
         total_waves += bank.waves.len();
         total_cues += bank.cues.len();
         total_sounds += bank.sounds.len();
+        ptr_total += bank.pointer_stats.total;
+        ptr_str += bank.pointer_stats.exact_string_starts;
+        ptr_tbl += bank.pointer_stats.exact_table_entries;
     }
 
     println!(
-        "{ok}/{} .dba banks ok, {total_waves} waves, {total_cues} cues, {total_sounds} sounds, {problems} problems",
-        files.len()
+        "{ok}/{} .dba banks ok, {total_waves} waves, {total_cues} cues, {total_sounds} sounds, {problems} problems ({}/{} self-relative ptrs exact: {ptr_str} strings, {ptr_tbl} table entries)",
+        files.len(),
+        ptr_str + ptr_tbl,
+        ptr_total
     );
     if problems > 0 {
         anyhow::bail!("{problems} problems found");
