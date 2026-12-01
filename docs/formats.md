@@ -589,7 +589,7 @@ Following `string_offsets` (`string_count × u32` self-relative pointers) are th
 
 ## Scripts (`.sx`): bytecode
 
-* Status: ✅ stage 2 decoded (48 opcodes, 840 natives, 99.48% stack-consistent, pretty disassembler)
+* Status: 🔍 stage 2: instruction lengths, stack effects, natives and variables decoded (99.48% stack-consistent); 31 functions, a few opcodes and native argument/return splits still open
 * Reader: [`crates/mtr-formats/src/sx_ops.rs`](../crates/mtr-formats/src/sx_ops.rs)
 
 Evidence (`mtr sx scan` across all 247 `.sx` files):
@@ -597,7 +597,7 @@ Evidence (`mtr sx scan` across all 247 `.sx` files):
 * **b. Jump targets:** **28,103 / 28,103** (100%) jump operands (`0x22..0x26`, `0x2B`) land on valid instruction starts (or `end_word` for 71 end-of-function conditional branches), with **22,863** within the same function and **0** invalid targets. All **7,911 / 7,911** `0x27` (`call`) targets match `0x5C` function entry points.
 * **c. String operands:** **19,903 / 19,903** (100%) `0x04` (`push_str`) operands are `< string_count`.
 * **d. Word coverage:** **465,280 / 465,280** (100%) code words (930,560 bytes) belong to **exactly one** instruction.
-* **e. Natives (`0x54`):** **25,194 / 25,194** `call_ext` operands resolve to **840** distinct native names, **840 / 840** with identical `stack_delta` across every call site.
+* **e. Natives (`0x54`):** **25,194 / 25,194** `call_ext` operands resolve to **840** distinct native names, each with one `stack_delta` stored in its `0x54` record (so it is the same at every call site by construction; the evidence that the stored deltas are right is check **g**).
 * **f. Variables (`0x4C`):** **66,465 / 66,465** variable operands (`0x00`, `0x01`, `0x06`, `0x07`, `0x08`, `0x2A`) are valid (**66,415** `< table_4c_count`, **50** negative `i16` slots `-8..-1`).
 * **g. Stack consistency:** **5,903 / 5,934** (99.48%) function ranges pass fixed-point CFG stack-depth analysis.
 
@@ -614,7 +614,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | Opcode | Len | Stack (`-pop/+push`) | Operand | Count | Meaning / Confidence / Evidence |
 | --- | --- | --- | --- | --- | --- |
 | `0x00` | 2 | `-0/+1` | `var` | 34,461 | `load_var` (proven: indexes `0x4C` or negative slot) |
-| `0x01` | 2 | `-1/+1` | `var` | 1,024 | `load_array` (proven: pops index, pushes `arr[i]`) |
+| `0x01` | 2 | `-1/+1` | `var` | 1,024 | `load_array` (stack effect proven by **g**; name: high confidence) |
 | `0x02` | 3 | `-0/+1` | `i32` | 36,829 | `push_i32` (proven: `(hi << 16) \| lo`) |
 | `0x03` | 3 | `-0/+1` | `f32` | 7,159 | `push_f32` (proven: IEEE-754 bits) |
 | `0x04` | 2 | `-0/+1` | `str` | 19,903 | `push_str` (proven: `< string_count`) |
@@ -622,7 +622,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | `0x06` | 2 | `-1/+0` | `var` | 30,145 | `store_var` (proven: pops value into `0x4C` var/param) |
 | `0x07`, `0x0A` | 2 | `-1/+0` | `u16` | 54 | `0x07` (12×) / `0x0A` (42×, packed bytes); exact semantics open |
 | `0x08` | 2 | `-2/+1` | `var` | 458 | `store_array` (proven: always followed by `0x05` `pop`) |
-| `0x09` | 1 | `-1/+2` | — | 516 | `dup` (proven: used in `i++` post-increment) |
+| `0x09` | 1 | `-1/+2` | — | 516 | `dup` (stack effect proven by **g**; name: high confidence, seen in `i++`) |
 | `0x0B` | 1 | `-0/+1` | — | 5,175 | `push_self` (high: first arg to `AttachComponent`, etc.) |
 | `0x0C..0x11` | 1 | `-2/+1` | — | 9,285 | `<`, `>`, `<=`, `>=`, `==`, `!=` (high: consumed by branches) |
 | `0x12..0x16` | 1 | `-2/+1` | — | 2,547 | `+`, `-`, `*`, `/`, `%` (`0x16` int-only; `0x12` in `i++`) |
@@ -633,9 +633,9 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | `0x26` | 2 | `0/0` | `word` | 13,367 | `jmp` (proven: unconditional jump within script) |
 | `0x27` | 2 | callee | `word` | 7,911 | `call` (proven: targets `0x5C` function entries) |
 | `0x28` | 2 | `0x54` | `u16` | 25,194 | `call_ext` (proven: `< table_54_count`) |
-| `0x29` | 1 | `0/0` | — | 7,392 | `return` (proven: terminates function, leaves return value) |
+| `0x29` | 1 | `0/0` | — | 7,392 | `return` (high confidence: ends a path, leaves the return value) |
 | `0x2A` | 2 | `-1/+0` | `var` | 365 | `op_0x2a` (pops 1, indexes `0x4C`; exact semantics open) |
-| `0x2B..0x2D` | 2/1/1 | `0/0` | `word`/— | 366 | `try_begin`/`catch`/`try_end` (122 each, 1:1:1 paired) |
+| `0x2B..0x2D` | 2/1/1 | `0/0` | `word`/— | 366 | guess: `try_begin`/`catch`/`try_end` (122 each, always 1:1:1); unproven |
 | `0x2E` | 1 | `0/0` | — | 346 | `ret` (script/function epilogue, `(0,0)` in `0x44`) |
 | `0x2F`, `0x32` | 1 | `-1/+0`, `0/0` | — | 4,632 | `wait(t)` + `yield` (always adjacent, 2,316 pairs) |
 | `0x30` | 1 | `-(argc+1)/+0` | — | 269 | `debug_log` (variadic trace/assert) |
@@ -650,5 +650,8 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 * **Mission / objective state:** `SetPersistentGlobalData` (535), `GetPersistentGlobalData` (304), `MissionTaskComplete` (93), `StartMission` (19), `RestoreMissionStates` (11), `GetMissionState` (1).
 
 **Still open:**
+* Native argument vs. return counts: only the net `stack_delta` is stored and proven. The split into
+  arity and return values in `mtr sx natives` / `--pretty` is a heuristic (e.g. net `+2` is shown as
+  3 return values); confirm each native's signature before implementing it in the VM (E13).
 * Exact semantics of the 31/5,934 functions where linear stack-depth analysis hit a mismatch, and rare opcodes `0x07`, `0x0A`, `0x2A`, `0x2B..0x2D`.
 * Meaning of `0x50` (`table_50`) and `0x58`/`0x60` tables.
