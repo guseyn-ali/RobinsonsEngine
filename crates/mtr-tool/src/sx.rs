@@ -8,7 +8,7 @@ use mtr_formats::dbl::Dbl;
 use mtr_formats::light::{parse_lights, parse_locators, LIGHT_CHUNK, LOCATOR_CHUNK};
 use mtr_formats::node::parse_nodes;
 use mtr_formats::sx::SxScript;
-use mtr_formats::sx_ops::{disassemble, Operand};
+use mtr_formats::sx_ops::{analyze_stack, disassemble, Operand};
 
 use crate::common::{collect_dbls, collect_ext, read_file};
 
@@ -197,6 +197,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             let (mut jumps_total, mut jumps_in_fn, mut jumps_in_script) = (0usize, 0usize, 0usize);
             let (mut strs_total, mut strs_ok) = (0usize, 0usize);
             let (mut exts_total, mut exts_ok) = (0usize, 0usize);
+            let (mut stack_ok, mut stack_total) = (0usize, 0usize);
             let mut distinct_natives: BTreeSet<String> = BTreeSet::new();
             let (mut words_total, mut words_once) = (0usize, 0usize);
             let mut op_hist: BTreeMap<u16, (&'static str, usize)> = BTreeMap::new();
@@ -300,6 +301,9 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                 }
                             }
                         }
+                        let st = analyze_stack(&sx);
+                        stack_ok += st.consistent;
+                        stack_total += st.total;
                         words_once += word_hits.iter().filter(|&&c| c == 1).count();
                     }
                     Err(e) => problems.push(format!("{rel}: {e}")),
@@ -365,7 +369,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 problems.len()
             );
             println!(
-                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({} distinct natives), jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
+                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({} distinct natives), stack: {stack_ok}/{stack_total} consistent, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
                 distinct_natives.len()
             );
             println!(
