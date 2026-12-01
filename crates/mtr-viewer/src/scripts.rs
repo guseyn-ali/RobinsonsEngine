@@ -40,7 +40,7 @@ pub struct ScriptRuntime {
     pub node_index_by_name: HashMap<String, usize>,
     pub node_hidden: Vec<bool>,
     pub node_base_pos: Vec<[f32; 3]>,
-    pub node_moved: BTreeMap<usize, ([f32; 3], [f32; 3], f32)>,
+    pub node_moved: BTreeMap<usize, crate::collide::NodeXform>,
     pub dirty_hidden_nodes: Vec<usize>,
     pub dirty_moved_nodes: Vec<usize>,
     pub dirty_collision: bool,
@@ -377,7 +377,7 @@ impl ScriptRuntime {
                         {
                             let base = self.node_base_pos.get(ni).copied().unwrap_or(position);
                             let prev = self.node_moved.get(&ni).map(|m| m.1).unwrap_or(base);
-                            let rot = self.node_moved.get(&ni).map(|m| m.2).unwrap_or(0.0);
+                            let rot = self.node_moved.get(&ni).map(|m| m.2).unwrap_or([0.0; 3]);
                             if let Some(ppos) = player_pos {
                                 // Carry Wilbur if he is standing near/on this moving object.
                                 let dx = ppos[0] - prev[0];
@@ -401,13 +401,13 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                HostAction::ActorRotated { actor, rot_y } => {
+                HostAction::ActorRotated { actor, rot } => {
                     if let Some(a) = self.host.actors.get(&actor) {
                         if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
                         {
                             let base = self.node_base_pos.get(ni).copied().unwrap_or(a.position);
                             let cur = self.node_moved.get(&ni).map(|m| m.1).unwrap_or(base);
-                            self.node_moved.insert(ni, (base, cur, rot_y));
+                            self.node_moved.insert(ni, (base, cur, rot));
                             self.dirty_moved_nodes.push(ni);
                             self.dirty_collision = true;
                         }
@@ -415,7 +415,7 @@ impl ScriptRuntime {
                             .iter_mut()
                             .find(|m| m.node.eq_ignore_ascii_case(&a.name))
                         {
-                            m.facing = rot_y;
+                            m.facing = rot[1];
                         }
                     }
                 }
@@ -579,15 +579,15 @@ impl ScriptRuntime {
             renderer.set_node_hidden(ni, hidden);
         }
         for ni in self.dirty_moved_nodes.drain(..) {
-            if let Some(&(base, cur, rot_y)) = self.node_moved.get(&ni) {
-                renderer.set_node_transform(ni, scene, base, cur, rot_y);
+            if let Some(&(base, cur, rot)) = self.node_moved.get(&ni) {
+                renderer.set_node_transform(ni, scene, base, cur, rot);
             }
         }
         let delta = std::mem::take(&mut self.player_delta);
-        let moved_list: Vec<(usize, [f32; 3], [f32; 3], f32)> = self
+        let moved_list: Vec<(usize, crate::collide::NodeXform)> = self
             .node_moved
             .iter()
-            .map(|(&ni, &(base, cur, rot_y))| (ni, base, cur, rot_y))
+            .map(|(&ni, &xform)| (ni, xform))
             .collect();
         if let Some(p) = play {
             if let Some(respawn) = self.pending_respawn.take() {

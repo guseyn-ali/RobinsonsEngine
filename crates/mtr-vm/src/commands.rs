@@ -48,6 +48,8 @@ pub struct Command {
     pub data: Option<String>,
     /// Seconds to wait before running this command (0 when not delayed).
     pub delay: f32,
+    /// Additional key/value fields directly under `<prefix>/` (lowercased keys).
+    pub fields: BTreeMap<String, String>,
     pub subs: Vec<Command>,
 }
 
@@ -118,17 +120,59 @@ pub fn parse_command(params: &BTreeMap<String, Value>, prefix: &str) -> Option<C
     } else {
         0.0
     };
+    let p_slash = format!("{}/", prefix.to_ascii_lowercase());
+    let mut fields = BTreeMap::new();
+    for (k, v) in params.range(p_slash.clone()..) {
+        let Some(rest) = k.strip_prefix(&p_slash) else {
+            break;
+        };
+        let head = rest.split('/').next().unwrap_or(rest);
+        let is_sub = head
+            .strip_prefix("sub")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if !is_sub {
+            fields.insert(rest.to_owned(), v.as_str().trim().to_owned());
+        }
+    }
     Some(Command {
         kind: kind.unwrap_or_else(|| "none".to_owned()),
         target,
         message: get_str(params, &format!("{prefix}/message")),
         data: get_str(params, &format!("{prefix}/data")),
         delay,
+        fields,
         subs,
     })
 }
 
 impl Command {
+    pub fn str(&self, key: &str) -> Option<&str> {
+        self.fields
+            .get(&key.to_ascii_lowercase())
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn f32(&self, key: &str) -> Option<f32> {
+        let s = self.str(key)?;
+        s.trim_end_matches(['f', 'F']).parse::<f32>().ok()
+    }
+
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        let s = self.str(key)?;
+        if s.eq_ignore_ascii_case("true") || s == "1" {
+            Some(true)
+        } else if s.eq_ignore_ascii_case("false") || s == "0" {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn i32(&self, key: &str) -> Option<i32> {
+        let s = self.str(key)?;
+        s.parse::<i32>().ok()
+    }
     /// Every message this command (or its subs) sends with `sendMsg`.
     pub fn messages(&self) -> Vec<&str> {
         let mut out = Vec::new();

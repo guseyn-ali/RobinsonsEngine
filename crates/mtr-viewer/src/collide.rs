@@ -92,6 +92,9 @@ impl Tri {
     }
 }
 
+/// `(base_pos, current_pos, rot_xyz)` transform for a moved `0x60` node.
+pub type NodeXform = ([f32; 3], [f32; 3], [f32; 3]);
+
 pub struct CollisionWorld {
     pub tris: Vec<Tri>,
     origin: Vec2,
@@ -143,12 +146,12 @@ impl CollisionWorld {
     }
 
     /// Level collision plus per-node prop triangles, skipping hidden nodes and applying
-    /// `(node_idx, base_pos, current_pos, rot_y)` transforms for moved nodes.
+    /// `(node_idx, base_pos, current_pos, rot_xyz)` transforms for moved nodes.
     pub fn with_node_props(
         objects: &[CollisionObject],
         node_props: &[(usize, Vec<[[f32; 3]; 3]>)],
         hidden: &[bool],
-        moved: &[(usize, [f32; 3], [f32; 3], f32)],
+        moved: &[(usize, NodeXform)],
     ) -> Self {
         let mut world = Self::new(objects);
         if node_props.is_empty() {
@@ -162,16 +165,18 @@ impl CollisionWorld {
             let xform = moved.iter().find(|m| m.0 == *ni);
             for t in raw_tris {
                 let mut pts = t.map(Vec3::from);
-                if let Some(&(_, base, cur, rot_y)) = xform {
-                    let (s, c) = rot_y.sin_cos();
-                    let rotated = rot_y.abs() > 1e-5;
-                    let delta = Vec3::from(cur) - Vec3::from(base);
+                if let Some(&(_, (base, cur, rot))) = xform {
+                    let rotated = rot[0].abs() > 1e-5 || rot[1].abs() > 1e-5 || rot[2].abs() > 1e-5;
+                    let mat = if rotated {
+                        glam::Mat3::from_euler(glam::EulerRot::YXZ, rot[1], rot[0], rot[2])
+                    } else {
+                        glam::Mat3::IDENTITY
+                    };
+                    let base_v = Vec3::from(base);
+                    let delta = Vec3::from(cur) - base_v;
                     for p in &mut pts {
                         if rotated {
-                            let lx = p.x - base[0];
-                            let lz = p.z - base[2];
-                            p.x = base[0] + lx * c + lz * s;
-                            p.z = base[2] - lx * s + lz * c;
+                            *p = base_v + mat * (*p - base_v);
                         }
                         *p += delta;
                     }
@@ -440,10 +445,9 @@ pub mod tests {
             .ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(10.0, 1.0, 0.0))
             .unwrap();
         assert!((t - 2.0).abs() < 1e-4);
-        assert!(
-            w.ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0))
-                .is_none()
-        );
+        assert!(w
+            .ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0))
+            .is_none());
     }
 
     #[test]
@@ -454,10 +458,9 @@ pub mod tests {
             c: Vec3::Z,
             n: Vec3::Y,
         };
-        assert!(
-            t.closest_point(Vec3::new(0.2, 1.0, 0.2))
-                .abs_diff_eq(Vec3::new(0.2, 0.0, 0.2), 1e-6)
-        );
+        assert!(t
+            .closest_point(Vec3::new(0.2, 1.0, 0.2))
+            .abs_diff_eq(Vec3::new(0.2, 0.0, 0.2), 1e-6));
         assert_eq!(t.closest_point(Vec3::new(-1.0, 0.0, -1.0)), Vec3::ZERO);
         assert_eq!(t.closest_point(Vec3::new(2.0, 0.0, -1.0)), Vec3::X);
     }
@@ -474,23 +477,11 @@ pub mod tests {
 
         let hidden_yes = vec![true];
         let w_hidden = CollisionWorld::with_node_props(&[], &node_props, &hidden_yes, &[]);
-        assert!(
-            w_hidden
-                .floor(Vec3::new(0.5, 2.0, 0.5), 2.0, 1.0)
-                .is_none()
-        );
+        assert!(w_hidden.floor(Vec3::new(0.5, 2.0, 0.5), 2.0, 1.0).is_none());
 
-        let moved = vec![(0usize, [0.0, 1.0, 0.0], [10.0, 1.0, 0.0], 0.0)];
+        let moved = vec![(0usize, ([0.0, 1.0, 0.0], [10.0, 1.0, 0.0], [0.0; 3]))];
         let w_moved = CollisionWorld::with_node_props(&[], &node_props, &hidden, &moved);
-        assert!(
-            w_moved
-                .floor(Vec3::new(0.5, 2.0, 0.5), 2.0, 1.0)
-                .is_none()
-        );
-        assert!(
-            w_moved
-                .floor(Vec3::new(10.5, 2.0, 0.5), 2.0, 1.0)
-                .is_some()
-        );
+        assert!(w_moved.floor(Vec3::new(0.5, 2.0, 0.5), 2.0, 1.0).is_none());
+        assert!(w_moved.floor(Vec3::new(10.5, 2.0, 0.5), 2.0, 1.0).is_some());
     }
 }

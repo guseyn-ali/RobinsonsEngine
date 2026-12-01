@@ -11,6 +11,14 @@ pub enum ImplKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlaveLink {
+    pub target_name: String,
+    pub offset: [f32; 3],
+    pub rot_offset: [f32; 3],
+    pub lock_orient: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActorState {
     pub name: String,
@@ -21,9 +29,13 @@ pub struct ActorState {
     pub current_motion: Option<String>,
     pub params: BTreeMap<String, Value>,
     pub move_target: Option<([f32; 3], [f32; 3], f32, f32)>,
-    pub rot_y: f32,
-    pub ang_vel_y: f32,
-    pub rot_target: Option<(f32, f32, f32, f32)>,
+    pub vel: [f32; 3],
+    pub vel_gravity: f32,
+    pub vel_relative: bool,
+    pub rot: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub rot_target: Option<([f32; 3], [f32; 3], f32, f32)>,
+    pub slave_to: Option<SlaveLink>,
     pub health: f32,
     pub max_health: f32,
 }
@@ -39,9 +51,13 @@ impl ActorState {
             current_motion: None,
             params: BTreeMap::new(),
             move_target: None,
-            rot_y: 0.0,
-            ang_vel_y: 0.0,
+            vel: [0.0; 3],
+            vel_gravity: 0.0,
+            vel_relative: false,
+            rot: [0.0; 3],
+            ang_vel: [0.0; 3],
             rot_target: None,
+            slave_to: None,
             health: 100.0,
             max_health: 100.0,
         }
@@ -103,7 +119,7 @@ pub enum HostAction {
     },
     ActorRotated {
         actor: u32,
-        rot_y: f32,
+        rot: [f32; 3],
     },
     SetWarpPoint {
         warp_name: String,
@@ -336,6 +352,111 @@ impl WorldHost {
         let kind = cmd.kind.to_ascii_lowercase();
         let targets = self.resolve_targets(owner, triggering, &cmd.target);
         let handled = match kind.as_str() {
+            "constvel" => {
+                let vx = cmd.f32("velx").unwrap_or(0.0);
+                let vy = cmd.f32("vely").unwrap_or(0.0);
+                let vz = cmd.f32("velz").unwrap_or(0.0);
+                let grav = cmd.f32("gravity").unwrap_or(0.0);
+                let rel = cmd.bool("velrelative").unwrap_or(false);
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.vel = [vx, vy, vz];
+                        a.vel_gravity = grav;
+                        a.vel_relative = rel;
+                    }
+                }
+                true
+            }
+            "constrot" => {
+                let rx = cmd.f32("rotatex").unwrap_or(0.0);
+                let ry = cmd.f32("rotatey").unwrap_or(0.0);
+                let rz = cmd.f32("rotatez").unwrap_or(0.0);
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.ang_vel = [rx, ry, rz];
+                    }
+                }
+                true
+            }
+            "moverel" => {
+                let dx = cmd.f32("distancex").unwrap_or(0.0);
+                let dy = cmd.f32("distancey").unwrap_or(0.0);
+                let dz = cmd.f32("distancez").unwrap_or(0.0);
+                let dur = if cmd
+                    .str("speedtype")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("movespeed"))
+                {
+                    let speed = cmd.f32("speed").unwrap_or(1.0).abs().max(1e-4);
+                    (dx * dx + dy * dy + dz * dz).sqrt() / speed
+                } else {
+                    cmd.f32("duration").unwrap_or(0.0)
+                };
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        let start = a.position;
+                        let end = [start[0] + dx, start[1] + dy, start[2] + dz];
+                        if dur <= 1e-4 {
+                            a.position = end;
+                            a.move_target = None;
+                            self.pending_actions.push(HostAction::ActorMoved {
+                                actor: t,
+                                position: end,
+                            });
+                        } else {
+                            a.move_target = Some((start, end, 0.0, dur));
+                        }
+                    }
+                }
+                true
+            }
+            "rotrel" => {
+                let rx = cmd.f32("rotx").unwrap_or(0.0);
+                let ry = cmd.f32("roty").unwrap_or(0.0);
+                let rz = cmd.f32("rotz").unwrap_or(0.0);
+                let dur = cmd.f32("duration").unwrap_or(0.0);
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        let start = a.rot;
+                        let end = [start[0] + rx, start[1] + ry, start[2] + rz];
+                        if dur <= 1e-4 {
+                            a.rot = end;
+                            a.rot_target = None;
+                            a.facing = [end[1].sin(), 0.0, end[1].cos()];
+                            self.pending_actions
+                                .push(HostAction::ActorRotated { actor: t, rot: end });
+                        } else {
+                            a.rot_target = Some((start, end, 0.0, dur));
+                        }
+                    }
+                }
+                true
+            }
+            "slaveto" => {
+                if let Some(target_name) = cmd.str("slavetoactor").map(str::to_owned) {
+                    let offset = [
+                        cmd.f32("posx").unwrap_or(0.0),
+                        cmd.f32("posy").unwrap_or(0.0),
+                        cmd.f32("posz").unwrap_or(0.0),
+                    ];
+                    let rot_offset = [
+                        cmd.f32("xrot").unwrap_or(0.0),
+                        cmd.f32("yrot").unwrap_or(0.0),
+                        cmd.f32("zrot").unwrap_or(0.0),
+                    ];
+                    let lock_orient = cmd.bool("lockorient").unwrap_or(false);
+                    for t in targets {
+                        if let Some(a) = self.actors.get_mut(&t) {
+                            a.slave_to = Some(SlaveLink {
+                                target_name: target_name.clone(),
+                                offset,
+                                rot_offset,
+                                lock_orient,
+                            });
+                        }
+                    }
+                }
+                true
+            }
             "none" => true,
             "sendmsg" => {
                 let msg = cmd.message.clone().unwrap_or_default();
@@ -465,6 +586,30 @@ impl WorldHost {
             }
         }
         for (&handle, actor) in &mut self.actors {
+            if actor.vel[0].abs() > 1e-5
+                || actor.vel[1].abs() > 1e-5
+                || actor.vel[2].abs() > 1e-5
+                || actor.vel_gravity.abs() > 1e-5
+            {
+                actor.vel[1] -= actor.vel_gravity * dt;
+                let (vx, vy, vz) = if actor.vel_relative {
+                    let (s, c) = actor.rot[1].sin_cos();
+                    (
+                        actor.vel[0] * c + actor.vel[2] * s,
+                        actor.vel[1],
+                        -actor.vel[0] * s + actor.vel[2] * c,
+                    )
+                } else {
+                    (actor.vel[0], actor.vel[1], actor.vel[2])
+                };
+                actor.position[0] += vx * dt;
+                actor.position[1] += vy * dt;
+                actor.position[2] += vz * dt;
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: handle,
+                    position: actor.position,
+                });
+            }
             if let Some((start, end, mut elapsed, dur)) = actor.move_target {
                 elapsed += dt;
                 let t = if dur <= 1e-4 {
@@ -494,24 +639,91 @@ impl WorldHost {
                 } else {
                     (elapsed / dur).clamp(0.0, 1.0)
                 };
-                actor.rot_y = start_r + (end_r - start_r) * t;
-                actor.facing = [actor.rot_y.sin(), 0.0, actor.rot_y.cos()];
+                actor.rot = [
+                    start_r[0] + (end_r[0] - start_r[0]) * t,
+                    start_r[1] + (end_r[1] - start_r[1]) * t,
+                    start_r[2] + (end_r[2] - start_r[2]) * t,
+                ];
+                actor.facing = [actor.rot[1].sin(), 0.0, actor.rot[1].cos()];
                 self.pending_actions.push(HostAction::ActorRotated {
                     actor: handle,
-                    rot_y: actor.rot_y,
+                    rot: actor.rot,
                 });
                 if t >= 1.0 {
                     actor.rot_target = None;
                 } else {
                     actor.rot_target = Some((start_r, end_r, elapsed, dur));
                 }
-            } else if actor.ang_vel_y.abs() > 1e-5 {
-                actor.rot_y += actor.ang_vel_y * dt;
-                actor.facing = [actor.rot_y.sin(), 0.0, actor.rot_y.cos()];
+            } else if actor.ang_vel[0].abs() > 1e-5
+                || actor.ang_vel[1].abs() > 1e-5
+                || actor.ang_vel[2].abs() > 1e-5
+            {
+                actor.rot[0] += actor.ang_vel[0] * dt;
+                actor.rot[1] += actor.ang_vel[1] * dt;
+                actor.rot[2] += actor.ang_vel[2] * dt;
+                actor.facing = [actor.rot[1].sin(), 0.0, actor.rot[1].cos()];
                 self.pending_actions.push(HostAction::ActorRotated {
                     actor: handle,
-                    rot_y: actor.rot_y,
+                    rot: actor.rot,
                 });
+            }
+        }
+        // Second pass: update `slaveTo` followers.
+        let has_slaves = self.actors.values().any(|a| a.slave_to.is_some());
+        if has_slaves {
+            let mut snapshots: Vec<(u32, SlaveLink)> = Vec::new();
+            for (&h, a) in &self.actors {
+                if let Some(link) = &a.slave_to {
+                    snapshots.push((h, link.clone()));
+                }
+            }
+            for (h, link) in snapshots {
+                let Some((tpos, trot)) = self
+                    .actors
+                    .values()
+                    .find(|t| t.name.eq_ignore_ascii_case(&link.target_name))
+                    .map(|t| (t.position, t.rot))
+                else {
+                    continue;
+                };
+                if let Some(a) = self.actors.get_mut(&h) {
+                    let (s, c) = trot[1].sin_cos();
+                    let new_pos = if link.lock_orient {
+                        [
+                            tpos[0] + link.offset[0] * c + link.offset[2] * s,
+                            tpos[1] + link.offset[1],
+                            tpos[2] - link.offset[0] * s + link.offset[2] * c,
+                        ]
+                    } else {
+                        [
+                            tpos[0] + link.offset[0],
+                            tpos[1] + link.offset[1],
+                            tpos[2] + link.offset[2],
+                        ]
+                    };
+                    if new_pos != a.position {
+                        a.position = new_pos;
+                        self.pending_actions.push(HostAction::ActorMoved {
+                            actor: h,
+                            position: new_pos,
+                        });
+                    }
+                    if link.lock_orient {
+                        let new_rot = [
+                            trot[0] + link.rot_offset[0],
+                            trot[1] + link.rot_offset[1],
+                            trot[2] + link.rot_offset[2],
+                        ];
+                        if new_rot != a.rot {
+                            a.rot = new_rot;
+                            a.facing = [new_rot[1].sin(), 0.0, new_rot[1].cos()];
+                            self.pending_actions.push(HostAction::ActorRotated {
+                                actor: h,
+                                rot: new_rot,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -1300,35 +1512,28 @@ impl Host for WorldHost {
                 if let Some(a) = self.actors.get_mut(&caller) {
                     let yaw = (target[0] - a.position[0]).atan2(target[2] - a.position[2]);
                     if dur <= 1e-4 {
-                        a.rot_y = yaw;
+                        a.rot[1] = yaw;
                         a.rot_target = None;
                         a.facing = [yaw.sin(), 0.0, yaw.cos()];
                         self.pending_actions.push(HostAction::ActorRotated {
                             actor: caller,
-                            rot_y: yaw,
+                            rot: a.rot,
                         });
                     } else {
-                        a.rot_target = Some((a.rot_y, yaw, 0.0, dur));
+                        let end = [a.rot[0], yaw, a.rot[2]];
+                        a.rot_target = Some((a.rot, end, 0.0, dur));
                     }
                 }
                 Vec::new()
             }
             "RotateAtConstantVelocity" => {
                 self.record_call(name, ImplKind::Real);
-                // Args: (actor, rx, ry, rz). Use ry (or rz/rx if ry == 0).
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let rx = args.get(1).map(Value::as_f32).unwrap_or(0.0);
                 let ry = args.get(2).map(Value::as_f32).unwrap_or(0.0);
                 let rz = args.get(3).map(Value::as_f32).unwrap_or(0.0);
-                let vel = if ry.abs() > 1e-5 {
-                    ry
-                } else if rz.abs() > 1e-5 {
-                    rz
-                } else {
-                    rx
-                };
                 if let Some(a) = self.actors.get_mut(&h) {
-                    a.ang_vel_y = vel;
+                    a.ang_vel = [rx, ry, rz];
                 }
                 Vec::new()
             }
@@ -1820,5 +2025,61 @@ mod tests {
             .unwrap(),
             vec![Value::Int(1)]
         );
+    }
+
+    #[test]
+    fn movement_commands_drive_vel_rot_moverel_and_slaveto() {
+        let mut host = WorldHost::new("a1_subbasement2");
+        host.register_actor(1, "mover", [0.0, 0.0, 0.0]);
+        host.register_actor(2, "spinner", [5.0, 0.0, 0.0]);
+        host.register_actor(3, "follower", [0.0, 0.0, 0.0]);
+
+        let p1: Vec<(String, String)> = [
+            ("initialCommandEnabled", "True"),
+            ("initialcmd/commandType", "moveRel"),
+            ("initialcmd/commandTarget", "self"),
+            ("initialcmd/distanceX", "0"),
+            ("initialcmd/distanceY", "4.0"),
+            ("initialcmd/distanceZ", "0"),
+            ("initialcmd/speedType", "moveDuration"),
+            ("initialcmd/duration", "2.0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(1, &p1);
+
+        let p2: Vec<(String, String)> = [
+            ("initialCommandEnabled", "True"),
+            ("initialcmd/commandType", "constRot"),
+            ("initialcmd/commandTarget", "self"),
+            ("initialcmd/rotateY", "1.5"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(2, &p2);
+
+        let p3: Vec<(String, String)> = [
+            ("initialCommandEnabled", "True"),
+            ("initialcmd/commandType", "slaveTo"),
+            ("initialcmd/commandTarget", "self"),
+            ("initialcmd/slaveToActor", "mover"),
+            ("initialcmd/posY", "1.0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(3, &p3);
+
+        host.run_initial_commands();
+        host.advance(1.0);
+        assert!((host.actors[&1].position[1] - 2.0).abs() < 1e-4);
+        assert!((host.actors[&2].rot[1] - 1.5).abs() < 1e-4);
+        assert!((host.actors[&3].position[1] - 3.0).abs() < 1e-4);
+
+        host.advance(1.0);
+        assert!((host.actors[&1].position[1] - 4.0).abs() < 1e-4);
+        assert!((host.actors[&3].position[1] - 5.0).abs() < 1e-4);
     }
 }

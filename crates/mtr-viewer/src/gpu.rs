@@ -7,7 +7,7 @@ use glam::Mat4;
 use wgpu::util::DeviceExt;
 
 use crate::look::Look;
-use crate::post::{HDR_FORMAT, Post};
+use crate::post::{Post, HDR_FORMAT};
 use crate::scene::{Blend, GpuVertex, Scene};
 
 const SHADER: &str = r#"
@@ -490,13 +490,17 @@ impl Renderer {
         scene: &Scene,
         base_pos: [f32; 3],
         pos: [f32; 3],
-        rot_y: f32,
+        rot: [f32; 3],
     ) {
         let Some(batch_indices) = self.node_batches.get(node_idx) else {
             return;
         };
-        let (s, c) = rot_y.sin_cos();
-        let rotated = rot_y.abs() > 1e-5;
+        let rotated = rot[0].abs() > 1e-5 || rot[1].abs() > 1e-5 || rot[2].abs() > 1e-5;
+        let mat = if rotated {
+            glam::Mat3::from_euler(glam::EulerRot::YXZ, rot[1], rot[0], rot[2])
+        } else {
+            glam::Mat3::IDENTITY
+        };
         let dx = pos[0] - base_pos[0];
         let dy = pos[1] - base_pos[1];
         let dz = pos[2] - base_pos[2];
@@ -514,11 +518,15 @@ impl Renderer {
                     let mut p = v.position;
                     let mut n = v.normal;
                     if rotated {
-                        let lx = p[0] - base_pos[0];
-                        let lz = p[2] - base_pos[2];
-                        p[0] = base_pos[0] + lx * c + lz * s;
-                        p[2] = base_pos[2] - lx * s + lz * c;
-                        n = [n[0] * c + n[2] * s, n[1], -n[0] * s + n[2] * c];
+                        let local = glam::Vec3::new(
+                            p[0] - base_pos[0],
+                            p[1] - base_pos[1],
+                            p[2] - base_pos[2],
+                        );
+                        let rp = mat * local;
+                        p = [base_pos[0] + rp.x, base_pos[1] + rp.y, base_pos[2] + rp.z];
+                        let rn = mat * glam::Vec3::from(n);
+                        n = rn.to_array();
                     }
                     GpuVertex {
                         position: [p[0] + dx, p[1] + dy, p[2] + dz],
