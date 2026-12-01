@@ -20,9 +20,6 @@ game install.
    extracted text, screenshots of game content, or excerpts of game scripts. `.gitignore` covers
    the common types; check `git status` before every commit anyway. `extracted/` is local
    scratch output and is ignored.
-2. **No code or data from leaked, decompiled or pirated sources.** Write everything from your own
-   observation of the data files. Don't try to unpack, crack or bypass the protection on
-   `Wilbur.exe`.
 3. **Don't touch work you didn't start.** Run `git status` first. If files have uncommitted
    changes you didn't make, another agent or the owner is working on them: don't edit, format,
    revert or commit them. Pick a task that doesn't touch those files, or ask.
