@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use mtr_formats::dbl::Dbl;
+use mtr_formats::particle::{is_particle_chunk, parse_bundle};
 
 use crate::common::collect_dbls;
 
@@ -12,6 +13,10 @@ use crate::common::collect_dbls;
 pub enum ParticleCmd {
     /// Survey particle chunks, name strings, and cross-references across .dbl files
     Survey { dir: PathBuf },
+    /// List particle systems, effects, and emitters in one .dbl file
+    List { file: PathBuf },
+    /// Parse every particle chunk under a directory, accounting for every byte
+    Scan { dir: PathBuf },
 }
 
 fn is_particle_kind(kind: u16, version: u16) -> bool {
@@ -41,7 +46,7 @@ fn read_cstr(b: &[u8], off: usize) -> String {
     String::from_utf8_lossy(&slice[..end]).into_owned()
 }
 
-fn parse_name_table(data: &[u8]) -> Vec<String> {
+fn parse_name_table_raw(data: &[u8]) -> Vec<String> {
     let Some(count) = read_u16(data, 0) else {
         return Vec::new();
     };
@@ -84,7 +89,183 @@ fn parse_var_records(data: &[u8]) -> Vec<&[u8]> {
 pub fn run(cmd: ParticleCmd) -> Result<()> {
     match cmd {
         ParticleCmd::Survey { dir } => survey(&dir),
+        ParticleCmd::List { file } => list(&file),
+        ParticleCmd::Scan { dir } => scan(&dir),
     }
+}
+
+fn list(file: &PathBuf) -> Result<()> {
+    let bytes = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let dbl = Dbl::parse(&bytes)?;
+    let bundle = parse_bundle(&dbl)?;
+
+    println!(
+        "{}: {} systems (0x64), {} effects (0x66), {} emitters (0x65), {} 0x6A, {} 0x6C, {} 0x6D",
+        file.display(),
+        bundle.systems.len(),
+        bundle.effects.len(),
+        bundle.emitters.len(),
+        bundle.records_6a.len(),
+        bundle.records_6c.len(),
+        bundle.records_6d.len()
+    );
+
+    if !bundle.systems.is_empty() {
+        println!("\nSystems (0x64):");
+        for (i, s) in bundle.systems.iter().enumerate() {
+            let fx = bundle
+                .effects
+                .get(s.effect_index as usize)
+                .map(|e| e.name.as_str())
+                .unwrap_or("OUT_OF_RANGE");
+            println!(
+                "  [{i:>2}] {:<28} -> effect[{}] {} (flags=0x{:08x})",
+                s.name, s.effect_index, fx, s.flags
+            );
+        }
+    }
+
+    if !bundle.effects.is_empty() {
+        println!("\nEffects (0x66):");
+        for (i, fx) in bundle.effects.iter().enumerate() {
+            let parts: Vec<String> = fx
+                .entries
+                .iter()
+                .map(|e| {
+                    let em = bundle
+                        .emitters
+                        .get(e.emitter_index as usize)
+                        .map(|m| m.name.as_str())
+                        .unwrap_or("OUT_OF_RANGE");
+                    format!("{em} (delay={:.2}, dur={:.2})", e.delay, e.duration)
+                })
+                .collect();
+            println!("  [{i:>2}] {:<28} -> [{}]", fx.name, parts.join(", "));
+        }
+    }
+
+    if !bundle.emitters.is_empty() {
+        println!("\nEmitters (0x65):");
+        for (i, em) in bundle.emitters.iter().enumerate() {
+            println!("  [{i:>2}] {:<28} (extra={})", em.name, em.extra.len());
+        }
+    }
+
+    Ok(())
+}
+
+fn scan(dir: &PathBuf) -> Result<()> {
+    let mut files = Vec::new();
+    collect_dbls(dir, &mut files)?;
+    files.sort();
+
+    let mut particle_files = 0usize;
+    let mut total_chunks = 0usize;
+    let mut total_bytes = 0usize;
+    let mut header_bytes = 0usize;
+    let mut record_bytes = 0usize;
+    let mut padding_bytes = 0usize;
+    let mut unexplained_bytes = 0usize;
+    let mut systems_total = 0usize;
+    let mut effects_total = 0usize;
+    let mut emitters_total = 0usize;
+    let mut rec_6a_total = 0usize;
+    let mut rec_6c_total = 0usize;
+    let mut rec_6d_total = 0usize;
+    let mut problems: Vec<String> = Vec::new();
+
+    for f in &files {
+        let rel = f.strip_prefix(dir).unwrap_or(f).display().to_string();
+        let bytes = fs::read(f).with_context(|| format!("reading {}", f.display()))?;
+        let dbl = match Dbl::parse(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                problems.push(format!("{rel}: Dbl::parse: {e}"));
+                continue;
+            }
+        };
+        let pchunk_count = dbl.chunks.iter().filter(|c| is_particle_chunk(c)).count();
+        if pchunk_count == 0 {
+            continue;
+        }
+        particle_files += 1;
+
+        match parse_bundle(&dbl) {
+            Ok(bundle) => {
+                total_chunks += bundle.stats.len();
+                for st in &bundle.stats {
+                    total_bytes += st.total_bytes;
+                    header_bytes += st.header_bytes;
+                    record_bytes += st.record_bytes;
+                    padding_bytes += st.padding_bytes;
+                    unexplained_bytes += st.unexplained_bytes;
+                    if st.unexplained_bytes > 0 {
+                        problems.push(format!(
+                            "{rel} chunk 0x{:04x}: {} unexplained bytes",
+                            st.kind, st.unexplained_bytes
+                        ));
+                    }
+                    if st.header_bytes + st.record_bytes + st.padding_bytes + st.unexplained_bytes
+                        != st.total_bytes
+                    {
+                        problems.push(format!("{rel} chunk 0x{:04x}: byte sum mismatch", st.kind));
+                    }
+                }
+                for (i, s) in bundle.systems.iter().enumerate() {
+                    if (s.effect_index as usize) >= bundle.effects.len() {
+                        problems.push(format!(
+                            "{rel} 0x64[{i}] {}: effect_index {} >= {}",
+                            s.name,
+                            s.effect_index,
+                            bundle.effects.len()
+                        ));
+                    }
+                }
+                for (i, fx) in bundle.effects.iter().enumerate() {
+                    for (j, e) in fx.entries.iter().enumerate() {
+                        if (e.emitter_index as usize) >= bundle.emitters.len() {
+                            problems.push(format!(
+                                "{rel} 0x66[{i}].entries[{j}] {}: emitter_index {} >= {}",
+                                fx.name,
+                                e.emitter_index,
+                                bundle.emitters.len()
+                            ));
+                        }
+                    }
+                }
+                for (i, r) in bundle.records_6c.iter().enumerate() {
+                    if (r.ref_6a_index as usize) >= bundle.records_6a.len() {
+                        problems.push(format!(
+                            "{rel} 0x6c[{i}] {}: ref_6a_index {} >= {}",
+                            r.name,
+                            r.ref_6a_index,
+                            bundle.records_6a.len()
+                        ));
+                    }
+                }
+                systems_total += bundle.systems.len();
+                effects_total += bundle.effects.len();
+                emitters_total += bundle.emitters.len();
+                rec_6a_total += bundle.records_6a.len();
+                rec_6c_total += bundle.records_6c.len();
+                rec_6d_total += bundle.records_6d.len();
+            }
+            Err(e) => problems.push(format!("{rel}: {e}")),
+        }
+    }
+
+    let accounted = header_bytes + record_bytes + padding_bytes;
+    println!(
+        "{particle_files} particle files, {total_chunks} chunks, {accounted}/{total_bytes} bytes accounted for (header={header_bytes}, records={record_bytes}, padding={padding_bytes}, unexplained={unexplained_bytes}), {} problems",
+        problems.len()
+    );
+    println!(
+        "records: {systems_total} systems (0x64), {effects_total} effects (0x66), {emitters_total} emitters (0x65), {rec_6a_total} 0x6A, {rec_6c_total} 0x6C, {rec_6d_total} 0x6D"
+    );
+    for p in problems.iter().take(20) {
+        println!("  PROBLEM: {p}");
+    }
+    Ok(())
 }
 
 fn survey(dir: &PathBuf) -> Result<()> {
@@ -121,7 +302,7 @@ fn survey(dir: &PathBuf) -> Result<()> {
             if is_particle_kind(c.kind, c.version) {
                 chunks_by_kind.insert(c.kind, c.data);
                 if is_name_kind(c.kind) {
-                    names_by_kind.insert(c.kind, parse_name_table(c.data));
+                    names_by_kind.insert(c.kind, parse_name_table_raw(c.data));
                 }
             }
         }
@@ -163,7 +344,6 @@ fn survey(dir: &PathBuf) -> Result<()> {
             }
         }
 
-        // Cross-references: 0x64 -> 0x66, 0x66 -> 0x65
         if let Some(c64) = chunks_by_kind.get(&0x64) {
             let cnt = read_u16(c64, 0).unwrap_or(0) as usize;
             let stride = read_u32(c64, 4).unwrap_or(0) as usize;
