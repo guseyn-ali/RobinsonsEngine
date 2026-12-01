@@ -184,6 +184,13 @@ pub enum HostAction {
         pos: [f32; 3],
         yaw: f32,
     },
+    SetPathCam {
+        caller: u32,
+        path_name: Option<String>,
+        target_actor: Option<u32>,
+        target_point: Option<[f32; 3]>,
+        time_active: Option<f32>,
+    },
 }
 
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
@@ -1537,6 +1544,65 @@ impl Host for WorldHost {
                         position: pos,
                     });
                 }
+                Vec::new()
+            }
+            "SetPathCamProperties" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
+            "SetPathCamTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let target = args
+                    .first()
+                    .map(Value::as_handle)
+                    .unwrap_or(self.avatar_handle);
+                let path_name = self
+                    .actors
+                    .get(&caller)
+                    .and_then(|a| a.params.get("path_name"))
+                    .map(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                self.pending_actions.push(HostAction::SetPathCam {
+                    caller,
+                    path_name,
+                    target_actor: Some(target),
+                    target_point: None,
+                    time_active: None,
+                });
+                Vec::new()
+            }
+            "SetPathCamTargetPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let pt = read_vec3(args, 0);
+                self.pending_actions.push(HostAction::SetPathCam {
+                    caller,
+                    path_name: None,
+                    target_actor: None,
+                    target_point: Some(pt),
+                    time_active: None,
+                });
+                Vec::new()
+            }
+            "SetPathCamTimeActive" => {
+                self.record_call(name, ImplKind::Real);
+                let t = args.first().map(Value::as_f32).unwrap_or(0.0);
+                self.pending_actions.push(HostAction::SetPathCam {
+                    caller,
+                    path_name: None,
+                    target_actor: None,
+                    target_point: None,
+                    time_active: (t > 0.0).then_some(t),
+                });
+                Vec::new()
+            }
+            "SetPathCamSpeed"
+            | "SetPathCamTargetSpeed"
+            | "SetPathCamAccel"
+            | "SetPathCamDecel"
+            | "SetPathCamEndDelay"
+            | "SetPathCamTargetingBehavior"
+            | "SetPathTextMessage" => {
+                self.record_call(name, ImplKind::Real);
                 Vec::new()
             }
             "MoveToPoint" => {

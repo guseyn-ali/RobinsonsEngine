@@ -5,6 +5,7 @@
 //! and manual orbit override (K11).
 
 use glam::{Mat4, Vec3};
+use mtr_formats::campath::PathSpline;
 
 use crate::play::Play;
 
@@ -71,6 +72,20 @@ pub enum CameraEvent {
     VolumeExit {
         name: String,
     },
+    PathCamStart {
+        spline: PathSpline,
+        target_point: Option<[f32; 3]>,
+        time_active: Option<f32>,
+    },
+    #[allow(dead_code)]
+    PathCamClear,
+}
+
+#[derive(Debug, Clone)]
+struct PathCamState {
+    spline: PathSpline,
+    target_point: Option<[f32; 3]>,
+    time_left: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +102,7 @@ pub struct GameCamera {
     pub current: FollowSettings,
     sticky_follow: Option<FollowSettings>,
     active_volumes: Vec<ActiveVolume>,
+    path_cam: Option<PathCamState>,
     pub yaw: f32,
     pub pitch: f32,
     pub manual_timer: f32,
@@ -107,6 +123,7 @@ impl GameCamera {
             current: base,
             sticky_follow: None,
             active_volumes: Vec::new(),
+            path_cam: None,
             yaw: initial_yaw,
             pitch: initial_pitch,
             manual_timer: 0.0,
@@ -157,6 +174,21 @@ impl GameCamera {
                 self.active_volumes
                     .retain(|v| !v.name.eq_ignore_ascii_case(&name));
             }
+            CameraEvent::PathCamStart {
+                spline,
+                target_point,
+                time_active,
+            } => {
+                let prev_time = self.path_cam.as_ref().and_then(|p| p.time_left);
+                self.path_cam = Some(PathCamState {
+                    spline,
+                    target_point,
+                    time_left: time_active.or(prev_time),
+                });
+            }
+            CameraEvent::PathCamClear => {
+                self.path_cam = None;
+            }
         }
     }
 
@@ -177,6 +209,20 @@ impl GameCamera {
         out
     }
 
+    #[allow(dead_code)]
+    pub fn set_path_cam_by_name(&mut self, paths: &[PathSpline], name: &str) -> bool {
+        if let Some(sp) = paths.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+            self.path_cam = Some(PathCamState {
+                spline: sp.clone(),
+                target_point: None,
+                time_left: None,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn view(&self) -> CamView {
         self.view
     }
@@ -195,8 +241,29 @@ impl GameCamera {
         self.manual_timer = 0.0;
     }
 
-    /// Advance the follow camera by `dt` seconds.
+    /// Advance the active camera (path camera if active, otherwise follow camera) by `dt` seconds.
     pub fn step(&mut self, dt: f32, play: &Play, fov_deg: f32) {
+        if let Some(pc) = &mut self.path_cam {
+            let target = pc
+                .target_point
+                .map(Vec3::from)
+                .unwrap_or_else(|| play.focus());
+            let d = pc.spline.nearest_distance(target.to_array());
+            let t = pc.spline.t_from_distance(d);
+            let eye = pc.spline.eval(t);
+            self.view = CamView {
+                eye,
+                target: target.to_array(),
+                fov_deg,
+            };
+            if let Some(left) = &mut pc.time_left {
+                *left -= dt;
+                if *left <= 0.0 {
+                    self.path_cam = None;
+                }
+            }
+            return;
+        }
         let desired = self.desired_follow();
         if dt > 0.0 {
             self.manual_timer = (self.manual_timer - dt).max(0.0);

@@ -759,6 +759,44 @@ impl ScriptRuntime {
                     self.pending_respawn = Some(pos);
                     self.pending_respawn_yaw = Some(yaw);
                 }
+                HostAction::SetPathCam {
+                    caller,
+                    path_name,
+                    target_actor,
+                    target_point,
+                    time_active,
+                } => {
+                    let chosen = path_name
+                        .as_deref()
+                        .and_then(|pn| {
+                            self.host
+                                .paths
+                                .iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(pn))
+                                .cloned()
+                        })
+                        .or_else(|| self.host.paths.first().cloned());
+                    let target_pt = target_point.or_else(|| {
+                        target_actor
+                            .filter(|&h| h != self.host.avatar_handle)
+                            .and_then(|h| self.host.actors.get(&h).map(|a| a.position))
+                    });
+                    if let Some(sp) = chosen {
+                        let cname = self
+                            .host
+                            .actors
+                            .get(&caller)
+                            .map(|a| a.name.as_str())
+                            .unwrap_or("cam");
+                        println!("pathcam: {cname} -> {} (time={time_active:?})", sp.name);
+                        self.pending_cam
+                            .push(crate::gamecam::CameraEvent::PathCamStart {
+                                spline: sp,
+                                target_point: target_pt,
+                                time_active,
+                            });
+                    }
+                }
                 _ => {}
             }
         }
