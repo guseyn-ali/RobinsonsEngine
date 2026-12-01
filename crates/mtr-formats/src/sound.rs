@@ -35,6 +35,25 @@ pub enum SoundError {
     SoundNotFound(String),
     #[error("wave index {0} out of range")]
     WaveIndexOutOfRange(usize),
+    #[error("invalid emitter/zone chunk header or size")]
+    InvalidChunk,
+}
+
+#[derive(Debug, Clone)]
+pub struct SoundEmitter {
+    pub sound_name: String,
+    pub position: [f32; 3],
+    pub radius: f32,
+    pub volume: f32,
+    pub min_distance: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SoundZone {
+    pub name: String,
+    pub half_extents: [f32; 3],
+    pub position: [f32; 3],
+    pub rotation: [[f32; 3]; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +353,103 @@ impl DbaBank {
     }
 }
 
+fn read_f32(data: &[u8], off: usize) -> Result<f32, SoundError> {
+    let bits = read_u32(data, off)?;
+    Ok(f32::from_bits(bits))
+}
+
+fn read_fixed_cstr(data: &[u8], off: usize, max_len: usize) -> Result<String, SoundError> {
+    let slice = data
+        .get(off..off + max_len)
+        .ok_or(SoundError::OutOfBounds(off))?;
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(max_len);
+    Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
+}
+
+/// Parse a `.dbl` chunk `0x600` (ambient sound emitters: 8-byte header + N * 128-byte records).
+pub fn parse_emitters_chunk(payload: &[u8]) -> Result<Vec<SoundEmitter>, SoundError> {
+    if payload.len() < 8 {
+        return Err(SoundError::TooShort);
+    }
+    let count = read_u16(payload, 0)? as usize;
+    let rec_size = read_u32(payload, 4)? as usize;
+    if rec_size < 0x44 || 8 + count * rec_size != payload.len() {
+        return Err(SoundError::InvalidChunk);
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 8 + i * rec_size;
+        let sound_name = read_fixed_cstr(payload, base + 4, 32)?;
+        let position = [
+            read_f32(payload, base + 0x2c)?,
+            read_f32(payload, base + 0x30)?,
+            read_f32(payload, base + 0x34)?,
+        ];
+        let radius = read_f32(payload, base + 0x38)?;
+        let volume = read_f32(payload, base + 0x44)?;
+        let min_distance = read_f32(payload, base + 0x48)?;
+        out.push(SoundEmitter {
+            sound_name,
+            position,
+            radius,
+            volume,
+            min_distance,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse a `.dbl` chunk `0x601` (sound reverb zones: 8-byte header + N * 192-byte records).
+pub fn parse_sound_zones_chunk(payload: &[u8]) -> Result<Vec<SoundZone>, SoundError> {
+    if payload.len() < 8 {
+        return Err(SoundError::TooShort);
+    }
+    let count = read_u16(payload, 0)? as usize;
+    let rec_size = read_u32(payload, 4)? as usize;
+    if rec_size < 0x60 || 8 + count * rec_size != payload.len() {
+        return Err(SoundError::InvalidChunk);
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 8 + i * rec_size;
+        let half_extents = [
+            read_f32(payload, base + 0x0c)?,
+            read_f32(payload, base + 0x10)?,
+            read_f32(payload, base + 0x14)?,
+        ];
+        let position = [
+            read_f32(payload, base + 0x18)?,
+            read_f32(payload, base + 0x1c)?,
+            read_f32(payload, base + 0x20)?,
+        ];
+        let rotation = [
+            [
+                read_f32(payload, base + 0x24)?,
+                read_f32(payload, base + 0x28)?,
+                read_f32(payload, base + 0x2c)?,
+            ],
+            [
+                read_f32(payload, base + 0x30)?,
+                read_f32(payload, base + 0x34)?,
+                read_f32(payload, base + 0x38)?,
+            ],
+            [
+                read_f32(payload, base + 0x3c)?,
+                read_f32(payload, base + 0x40)?,
+                read_f32(payload, base + 0x44)?,
+            ],
+        ];
+        let name = read_fixed_cstr(payload, base + 0x48, 32)?;
+        out.push(SoundZone {
+            name,
+            half_extents,
+            position,
+            rotation,
+        });
+    }
+    Ok(out)
+}
+
 /// Encode 16-bit PCM samples into a standard RIFF/WAVE file in memory.
 pub fn write_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -451,5 +567,33 @@ mod tests {
         ));
         let bad = vec![0u8; DOMS_OFFSET + DOMS_HEADER_LEN];
         assert!(matches!(DbaBank::parse(&bad), Err(SoundError::BadMagic)));
+    }
+
+    #[test]
+    fn parses_synthetic_emitters_and_zones() {
+        let mut em = vec![0u8; 8 + 128];
+        em[0..2].copy_from_slice(&1u16.to_le_bytes());
+        em[2..4].copy_from_slice(&2u16.to_le_bytes());
+        em[4..8].copy_from_slice(&128u32.to_le_bytes());
+        em[8 + 4..8 + 13].copy_from_slice(b"air_loop\0");
+        em[8 + 0x2c..8 + 0x30].copy_from_slice(&1.5f32.to_bits().to_le_bytes());
+        em[8 + 0x30..8 + 0x34].copy_from_slice(&2.5f32.to_bits().to_le_bytes());
+        em[8 + 0x34..8 + 0x38].copy_from_slice(&3.5f32.to_bits().to_le_bytes());
+        em[8 + 0x38..8 + 0x3c].copy_from_slice(&15.0f32.to_bits().to_le_bytes());
+        em[8 + 0x44..8 + 0x48].copy_from_slice(&0.5f32.to_bits().to_le_bytes());
+        let parsed = parse_emitters_chunk(&em).expect("parse emitters");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].sound_name, "air_loop");
+        assert_eq!(parsed[0].position, [1.5, 2.5, 3.5]);
+        assert!((parsed[0].radius - 15.0).abs() < 1e-6);
+
+        let mut zn = vec![0u8; 8 + 192];
+        zn[0..2].copy_from_slice(&1u16.to_le_bytes());
+        zn[2..4].copy_from_slice(&2u16.to_le_bytes());
+        zn[4..8].copy_from_slice(&192u32.to_le_bytes());
+        zn[8 + 0x48..8 + 0x50].copy_from_slice(b"HANGAR\0\0");
+        let zones = parse_sound_zones_chunk(&zn).expect("parse zones");
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].name, "HANGAR");
     }
 }

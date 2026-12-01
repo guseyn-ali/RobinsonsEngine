@@ -7,8 +7,9 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
+use mtr_formats::dbl::Dbl;
 use mtr_formats::hog::Hog;
-use mtr_formats::sound::DbaBank;
+use mtr_formats::sound::{parse_emitters_chunk, DbaBank, SoundEmitter};
 use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink, Source};
 
 /// Sound occlusion factors from `data/soundocc.txt` (material -> volume multiplier in `0.0..=1.0`).
@@ -179,12 +180,18 @@ pub fn distance_attenuation(pos: [f32; 3], listener: [f32; 3]) -> f32 {
     }
 }
 
+struct ActiveEmitter {
+    emitter: SoundEmitter,
+    sink: Option<Sink>,
+}
+
 pub struct SfxEngine {
     _stream: Option<OutputStream>,
     handle: Option<OutputStreamHandle>,
     banks: Vec<LoadedBank>,
     cache: HashMap<String, Option<DecodedSfx>>,
     active: HashMap<String, ActiveSfx>,
+    emitters: Vec<ActiveEmitter>,
     pub say: SayTable,
     pub occlusion: OcclusionTable,
     pub muted: bool,
@@ -247,6 +254,7 @@ impl SfxEngine {
             banks,
             cache: HashMap::new(),
             active: HashMap::new(),
+            emitters: Vec::new(),
             say,
             occlusion,
             muted: false,
@@ -407,6 +415,89 @@ impl SfxEngine {
                     .set_volume((active.base_volume * atten).clamp(0.0, 1.5));
             }
         }
+        for em in &mut self.emitters {
+            if let Some(sink) = &em.sink {
+                if self.muted {
+                    sink.set_volume(0.0);
+                } else {
+                    sink.set_volume(emitter_volume(&em.emitter, listener_pos));
+                }
+            }
+        }
+    }
+
+    pub fn load_emitters_from_dbl(&mut self, dbl_path: &Path, listener_pos: [f32; 3]) -> usize {
+        self.emitters.clear();
+        let Ok(bytes) = fs::read(dbl_path) else {
+            return 0;
+        };
+        let Ok(dbl) = Dbl::parse(&bytes) else {
+            return 0;
+        };
+        let mut parsed = Vec::new();
+        for ch in &dbl.chunks {
+            if ch.kind == 0x0600 {
+                if let Ok(mut list) = parse_emitters_chunk(ch.trimmed()) {
+                    parsed.append(&mut list);
+                }
+            }
+        }
+        for em in parsed {
+            let mut sink_opt = None;
+            if let Some(sfx) = self.resolve(&em.sound_name) {
+                if let Some(handle) = &self.handle {
+                    if let Ok(sink) = Sink::try_new(handle) {
+                        let buf = SamplesBuffer::new(
+                            sfx.channels,
+                            sfx.sample_rate,
+                            (*sfx.samples).clone(),
+                        );
+                        sink.append(buf.repeat_infinite());
+                        let vol = if self.muted {
+                            0.0
+                        } else {
+                            emitter_volume(&em, listener_pos)
+                        };
+                        sink.set_volume(vol);
+                        sink_opt = Some(sink);
+                    }
+                }
+            }
+            self.emitters.push(ActiveEmitter {
+                emitter: em,
+                sink: sink_opt,
+            });
+        }
+        self.emitters.len()
+    }
+
+    pub fn emitter_debug_boxes(&self) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
+        self.emitters
+            .iter()
+            .map(|e| {
+                let p = e.emitter.position;
+                let r = 0.35f32;
+                (
+                    [p[0] - r, p[1] - r, p[2] - r],
+                    [p[0] + r, p[1] + r, p[2] + r],
+                    [0.1, 0.9, 0.4, 0.65],
+                )
+            })
+            .collect()
+    }
+}
+
+fn emitter_volume(em: &SoundEmitter, listener: [f32; 3]) -> f32 {
+    let dx = em.position[0] - listener[0];
+    let dy = em.position[1] - listener[1];
+    let dz = em.position[2] - listener[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let max_r = em.radius.max(1.0);
+    if dist >= max_r {
+        0.0
+    } else {
+        let t = 1.0 - (dist / max_r);
+        (em.volume.clamp(0.0, 1.5) * t * t).clamp(0.0, 1.5)
     }
 }
 

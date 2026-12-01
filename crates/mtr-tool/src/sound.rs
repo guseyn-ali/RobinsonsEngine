@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use mtr_formats::sound::{write_wav, DbaBank};
+use mtr_formats::dbl::Dbl;
+use mtr_formats::sound::{parse_emitters_chunk, parse_sound_zones_chunk, write_wav, DbaBank};
 
-use crate::common::collect_ext;
+use crate::common::{collect_dbls, collect_ext};
 
 #[derive(Subcommand)]
 pub(crate) enum SoundCmd {
@@ -13,6 +14,8 @@ pub(crate) enum SoundCmd {
     List { file: PathBuf },
     /// Scan every .dba bank under a directory
     Scan { dir: PathBuf },
+    /// Scan every 0x600 (emitters) and 0x601 (zones) chunk in .dbl files under a directory
+    Emitters { dir: PathBuf },
     /// Export a named sound from a .dba bank to a WAV file
     Export {
         file: PathBuf,
@@ -25,6 +28,7 @@ pub(crate) fn run(cmd: SoundCmd) -> Result<()> {
     match cmd {
         SoundCmd::List { file } => list(&file),
         SoundCmd::Scan { dir } => scan(&dir),
+        SoundCmd::Emitters { dir } => scan_emitters(&dir),
         SoundCmd::Export { file, name, out } => export(&file, &name, &out),
     }
 }
@@ -109,6 +113,61 @@ fn scan(dir: &Path) -> Result<()> {
     println!(
         "{ok}/{} .dba banks ok, {total_waves} waves, {total_cues} cues, {total_sounds} sounds, {problems} problems",
         files.len()
+    );
+    if problems > 0 {
+        anyhow::bail!("{problems} problems found");
+    }
+    Ok(())
+}
+
+fn scan_emitters(dir: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    collect_dbls(dir, &mut files)?;
+    files.sort();
+    let mut em_chunks = 0usize;
+    let mut zn_chunks = 0usize;
+    let mut total_emitters = 0usize;
+    let mut total_zones = 0usize;
+    let mut problems = 0usize;
+
+    for path in &files {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("ERROR {}: {e}", path.display());
+                problems += 1;
+                continue;
+            }
+        };
+        let dbl = match Dbl::parse(&bytes) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        for (idx, ch) in dbl.chunks.iter().enumerate() {
+            if ch.kind == 0x0600 {
+                em_chunks += 1;
+                match parse_emitters_chunk(ch.trimmed()) {
+                    Ok(ems) => total_emitters += ems.len(),
+                    Err(e) => {
+                        println!("ERROR {} chunk {idx} (0x0600): {e}", path.display());
+                        problems += 1;
+                    }
+                }
+            } else if ch.kind == 0x0601 {
+                zn_chunks += 1;
+                match parse_sound_zones_chunk(ch.trimmed()) {
+                    Ok(zns) => total_zones += zns.len(),
+                    Err(e) => {
+                        println!("ERROR {} chunk {idx} (0x0601): {e}", path.display());
+                        problems += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    println!(
+        "{em_chunks} 0x600 chunks ({total_emitters} emitters), {zn_chunks} 0x601 chunks ({total_zones} zones), {problems} problems"
     );
     if problems > 0 {
         anyhow::bail!("{problems} problems found");

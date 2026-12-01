@@ -444,11 +444,16 @@ fn main() -> Result<()> {
                 .flatten()
         })
     });
-    let sfx = sfx::SfxEngine::load(
+    let mut sfx = sfx::SfxEngine::load(
         music::game_root(&cli.file).as_deref(),
         music::level_name(&cli.file).as_deref(),
         false,
     );
+    let init_listener = play
+        .as_ref()
+        .map(|p| p.player.pos.to_array())
+        .unwrap_or([0.0; 3]);
+    sfx.load_emitters_from_dbl(&cli.file, init_listener);
     let event_loop = EventLoop::new()?;
     let fly = play.is_none();
     let mut app = App {
@@ -755,6 +760,10 @@ fn screenshot(
             music::level_name(&cli.file).as_deref(),
             true,
         );
+        sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
+        if cli.collision {
+            r.add_debug_volumes(&sfx.emitter_debug_boxes());
+        }
         drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
         if sfx.resolved_calls + sfx.unresolved_calls > 0 {
@@ -765,6 +774,10 @@ fn screenshot(
                 sfx.loaded_sound_count()
             );
         }
+    } else if cli.collision {
+        let mut sfx = sfx::SfxEngine::load(None, None, true);
+        sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
+        r.add_debug_volumes(&sfx.emitter_debug_boxes());
     }
     let mover_time = if cli.scripts {
         cli.walk.max(cli.time)
@@ -903,6 +916,7 @@ impl ApplicationHandler for App {
         let mut renderer = gpu::Renderer::new(device, queue, config.format, &self.scene);
         renderer.look = level_look(&self.cli);
         renderer.show_collision = self.cli.collision;
+        renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         upload_movers(&mut renderer, &self.cast, &self.pickups);
         renderer.update_cast_vertices(&posed_movers(&self.cast, &self.pickups, 0.0));
         let mut camera = Camera::frame(&self.scene, &self.cli);
@@ -1128,6 +1142,14 @@ impl ApplicationHandler for App {
                                     music::level_name(&self.cli.file).as_deref(),
                                     false,
                                 );
+                                let lpos = self
+                                    .play
+                                    .as_ref()
+                                    .map(|p| p.player.pos.to_array())
+                                    .unwrap_or([0.0; 3]);
+                                self.sfx.load_emitters_from_dbl(&self.cli.file, lpos);
+                                s.renderer
+                                    .add_debug_volumes(&self.sfx.emitter_debug_boxes());
                                 self.collected.clear();
                             }
                         }

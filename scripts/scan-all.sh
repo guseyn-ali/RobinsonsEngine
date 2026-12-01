@@ -36,5 +36,13 @@ for group in dbl tex mesh mat skel anim world light props sound sx vm; do
     grep -iE 'problem|fail|error' "$report" | grep -viE '\b0 [a-z0-9 ]*(problems|failed|errors)\b' | head -n 5 | sed 's/^/         /' || true
 done
 
+if "$mtr" sound emitters "$game" >"$out/emitters.txt" 2>&1; then
+    result="ok"
+else
+    result="FAILED (exit $?)"
+    status=1
+fi
+printf '%-6s %-8s %s\n' "emit" "$result" "$(head -n 1 "$out/emitters.txt")"
+
 echo "reports: $out/"
 exit $status
