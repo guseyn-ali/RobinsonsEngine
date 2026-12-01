@@ -154,9 +154,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   model header flags.
 
 ### F11: Cutscenes `.cut`
-- **Status:** open · **Size:** M–L
-- **Touches:** new `formats/src/cut.rs`, `tool`
-- **Inputs:** `data/cutscene/` (47 `.cut`), `data/CutPreview.cut`.
+- **Status:** format done (Claude, branch ai/F11-cutscenes): container, timeline, curves and
+  animations of all 47 files parse with 0 problems (`mtr cut scan`). Some timeline keys still
+  unnamed; see docs/formats.md. Playback is E11.
+- **Touches:** `crates/mtr-formats/src/cut.rs`, `crates/mtr-tool/src/cut.rs`
+- **Inputs:** `data/cutscene/` (46 `.cut`), `data/CutPreview.cut`.
 
 ### F12: UI screens and fonts
 - **Status:** open · **Size:** L
@@ -233,7 +235,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** blocked · **Depends:** F12, F14
 
 ### E11: Cutscene player
-- **Status:** blocked · **Depends:** F11, F13
+- **Status:** open (F11 format done) · **Depends:** F11, F13 (only for Bink movies)
+- **Goal:** play a `.cut` from `PlayCutScene`: camera from its curves/lens, characters from the
+  cut's own animations, sounds and script messages at their times; check the camera curve
+  channels (guessed 1–3 position, 4–6 rotation, 30 field of view) by eye.
 
 ### E12: macOS app packaging
 - **Status:** open · **Size:** M
