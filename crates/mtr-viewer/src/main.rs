@@ -118,6 +118,9 @@ struct Cli {
     /// Benchmark average frame time (ms) over N frames when --screenshot is set
     #[arg(long, default_value_t = 0)]
     bench_frames: usize,
+    /// Camera mode: follow, fly, or path:NAME (for --screenshot or startup)
+    #[arg(long)]
+    cam: Option<String>,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -483,14 +486,35 @@ fn main() -> Result<()> {
         .unwrap_or([0.0; 3]);
     sfx.load_emitters_from_dbl(&cli.file, init_listener);
     let event_loop = EventLoop::new()?;
-    let fly = play.is_none();
+    let fly = play.is_none()
+        || cli.fly
+        || cli
+            .cam
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("fly"));
     let init_yaw = play.as_ref().map(|p| p.player.facing).unwrap_or(0.0);
-    let gamecam = gamecam::GameCamera::new(
+    let mut gamecam = gamecam::GameCamera::new(
         init_yaw,
         ORBIT_PITCH,
         cli.zoom.unwrap_or(ORBIT_DISTANCE),
         65.0,
     );
+    if let Some(cam_arg) = cli.cam.as_deref() {
+        if let Some(pname) = cam_arg.strip_prefix("path:") {
+            if let Ok(bytes) = std::fs::read(&cli.file) {
+                if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
+                    let splines: Vec<_> = dbl
+                        .chunks
+                        .iter()
+                        .filter(|c| c.kind == 0x0210)
+                        .filter_map(|c| mtr_formats::campath::parse_splines_chunk(c.trimmed()).ok())
+                        .flatten()
+                        .collect();
+                    gamecam.set_path_cam_by_name(&splines, pname);
+                }
+            }
+        }
+    }
     let mut app = App {
         cli,
         scene,
@@ -716,12 +740,31 @@ fn screenshot(
     }
     let mut cam = Camera::frame(scene, cli);
     let mut gc = play.as_ref().map(|p| {
-        gamecam::GameCamera::new(
+        let mut g = gamecam::GameCamera::new(
             p.player.facing,
             ORBIT_PITCH,
             cli.zoom.unwrap_or(ORBIT_DISTANCE),
             r.look.fov,
-        )
+        );
+        if let Some(cam_arg) = cli.cam.as_deref() {
+            if let Some(pname) = cam_arg.strip_prefix("path:") {
+                if let Ok(bytes) = std::fs::read(&cli.file) {
+                    if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
+                        let splines: Vec<_> = dbl
+                            .chunks
+                            .iter()
+                            .filter(|c| c.kind == 0x0210)
+                            .filter_map(|c| {
+                                mtr_formats::campath::parse_splines_chunk(c.trimmed()).ok()
+                            })
+                            .flatten()
+                            .collect();
+                        g.set_path_cam_by_name(&splines, pname);
+                    }
+                }
+            }
+        }
+        g
     });
     if let Some(p) = play.as_mut() {
         // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
@@ -856,7 +899,12 @@ fn screenshot(
     };
     r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time));
     cam.fov = r.look.fov;
-    let use_gamecam = cli.scripts && !cli.fly && play.is_some();
+    let cam_fly = cli
+        .cam
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("fly"));
+    let cam_path = cli.cam.as_deref().is_some_and(|c| c.starts_with("path:"));
+    let use_gamecam = !cam_fly && play.is_some() && (cli.scripts || cam_path);
     let (eye, view_proj) = if use_gamecam {
         let v = gc.as_ref().unwrap().view();
         let near = (cam.speed * 0.01).clamp(0.003, 0.1);
@@ -1099,6 +1147,13 @@ impl ApplicationHandler for App {
                         Some(p) if !self.fly => p.player.respawn(),
                         _ => s.camera = s.home,
                     },
+                    KeyCode::KeyB => {
+                        if let Some(p) = &self.play {
+                            s.camera.yaw = p.player.facing;
+                            s.camera.pitch = ORBIT_PITCH;
+                            self.gamecam.recenter_behind(p.player.facing);
+                        }
+                    }
                     KeyCode::KeyF if self.play.is_some() => self.fly = !self.fly,
                     KeyCode::KeyP => s.playing = !s.playing,
                     KeyCode::KeyC => s.renderer.show_collision = !s.renderer.show_collision,
@@ -1282,11 +1337,31 @@ impl ApplicationHandler for App {
                             println!("picked up {kind}: {n} ({left} left)");
                         }
                         s.renderer.update_actor_vertices(&p.posed_actor());
-                        // Orbit: keep the camera from looking too far under or over him.
+                        // Arrow keys orbit the game camera with a 2.5 s manual hold timer.
+                        let mut dyaw = 0.0f32;
+                        let mut dpitch = 0.0f32;
+                        if s.keys.contains(&KeyCode::ArrowLeft) {
+                            dyaw -= 2.0 * dt;
+                        }
+                        if s.keys.contains(&KeyCode::ArrowRight) {
+                            dyaw += 2.0 * dt;
+                        }
+                        if s.keys.contains(&KeyCode::ArrowUp) {
+                            dpitch += 1.5 * dt;
+                        }
+                        if s.keys.contains(&KeyCode::ArrowDown) {
+                            dpitch -= 1.5 * dt;
+                        }
+                        if dyaw != 0.0 || dpitch != 0.0 {
+                            s.camera.yaw += dyaw;
+                            s.camera.pitch = (s.camera.pitch + dpitch).clamp(-0.5, 1.3);
+                            self.gamecam.apply_manual_orbit(dyaw, dpitch, 2.5);
+                        } else {
+                            self.gamecam.yaw = s.camera.yaw;
+                            self.gamecam.pitch = s.camera.pitch;
+                        }
                         s.camera.pitch = s.camera.pitch.clamp(-0.5, 1.3);
                         s.camera.pos = p.camera_position(s.camera.forward(), s.orbit);
-                        self.gamecam.yaw = s.camera.yaw;
-                        self.gamecam.pitch = s.camera.pitch;
                         self.gamecam.step(dt, p, s.renderer.look.fov);
                         if let Some(sc) = &mut self.scripts {
                             let v = self.gamecam.view();

@@ -311,14 +311,12 @@ impl GameCamera {
         self.view
     }
 
-    #[allow(dead_code)]
     pub fn apply_manual_orbit(&mut self, dyaw: f32, dpitch: f32, hold_secs: f32) {
         self.yaw += dyaw;
         self.pitch = (self.pitch + dpitch).clamp(-1.2, 1.35);
         self.manual_timer = hold_secs;
     }
 
-    #[allow(dead_code)]
     pub fn recenter_behind(&mut self, player_facing: f32) {
         self.yaw = player_facing;
         self.pitch = self.current.pitch_rad;
