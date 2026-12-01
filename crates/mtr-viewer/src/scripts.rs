@@ -1,6 +1,6 @@
 //! Optional `.sx` script runtime for levels (`--scripts`), driven by `<level>.AP`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mtr_formats::ap::ApFile;
@@ -38,8 +38,12 @@ pub struct ScriptRuntime {
     pub hidden_actors: HashSet<String>,
     pub node_index_by_name: HashMap<String, usize>,
     pub node_hidden: Vec<bool>,
+    pub node_base_pos: Vec<[f32; 3]>,
+    pub node_moved: BTreeMap<usize, ([f32; 3], [f32; 3], f32)>,
     pub dirty_hidden_nodes: Vec<usize>,
+    pub dirty_moved_nodes: Vec<usize>,
     pub dirty_collision: bool,
+    pub player_delta: [f32; 3],
     pub actions_logged: usize,
     pub on_screen_events: Vec<String>,
     pub pending_warp: Option<(String, Option<String>)>,
@@ -78,10 +82,12 @@ impl ScriptRuntime {
 
         let mut node_pos: HashMap<String, [f32; 3]> = HashMap::new();
         let mut node_index_by_name: HashMap<String, usize> = HashMap::new();
+        let mut node_base_pos = Vec::with_capacity(scene.node_positions.len());
         for (ni, (name, pos, _)) in scene.node_positions.iter().enumerate() {
             let lower = name.to_ascii_lowercase();
             node_pos.insert(lower.clone(), *pos);
             node_index_by_name.entry(lower).or_insert(ni);
+            node_base_pos.push(*pos);
         }
         for c in cast {
             node_pos.entry(c.node.to_ascii_lowercase()).or_insert(c.pos);
@@ -218,8 +224,12 @@ impl ScriptRuntime {
             hidden_actors: HashSet::new(),
             node_index_by_name,
             node_hidden: vec![false; scene.node_positions.len()],
+            node_base_pos,
+            node_moved: BTreeMap::new(),
             dirty_hidden_nodes: Vec::new(),
+            dirty_moved_nodes: Vec::new(),
             dirty_collision: false,
+            player_delta: [0.0; 3],
             actions_logged: 0,
             on_screen_events: Vec::new(),
             pending_warp: None,
@@ -305,11 +315,49 @@ impl ScriptRuntime {
                 }
                 HostAction::ActorMoved { actor, position } => {
                     if let Some(a) = self.host.actors.get(&actor) {
+                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
+                        {
+                            let base = self.node_base_pos.get(ni).copied().unwrap_or(position);
+                            let prev = self.node_moved.get(&ni).map(|m| m.1).unwrap_or(base);
+                            let rot = self.node_moved.get(&ni).map(|m| m.2).unwrap_or(0.0);
+                            if let Some(ppos) = player_pos {
+                                // Carry Wilbur if he is standing near/on this moving object.
+                                let dx = ppos[0] - prev[0];
+                                let dy = ppos[1] - prev[1];
+                                let dz = ppos[2] - prev[2];
+                                if dx * dx + dz * dz < 9.0 && dy.abs() < 3.0 {
+                                    self.player_delta[0] += position[0] - prev[0];
+                                    self.player_delta[1] += position[1] - prev[1];
+                                    self.player_delta[2] += position[2] - prev[2];
+                                }
+                            }
+                            self.node_moved.insert(ni, (base, position, rot));
+                            self.dirty_moved_nodes.push(ni);
+                            self.dirty_collision = true;
+                        }
                         if let Some(m) = cast
                             .iter_mut()
                             .find(|m| m.node.eq_ignore_ascii_case(&a.name))
                         {
                             m.pos = position;
+                        }
+                    }
+                }
+                HostAction::ActorRotated { actor, rot_y } => {
+                    if let Some(a) = self.host.actors.get(&actor) {
+                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
+                        {
+                            let base = self.node_base_pos.get(ni).copied().unwrap_or(a.position);
+                            let cur = self.node_moved.get(&ni).map(|m| m.1).unwrap_or(base);
+                            self.node_moved.insert(ni, (base, cur, rot_y));
+                            self.dirty_moved_nodes.push(ni);
+                            self.dirty_collision = true;
+                        }
+                        if let Some(m) = cast
+                            .iter_mut()
+                            .find(|m| m.node.eq_ignore_ascii_case(&a.name))
+                        {
+                            m.facing = rot_y;
                         }
                     }
                 }
@@ -404,16 +452,32 @@ impl ScriptRuntime {
             let hidden = self.node_hidden.get(ni).copied().unwrap_or(false);
             renderer.set_node_hidden(ni, hidden);
         }
-        if self.dirty_collision {
-            self.dirty_collision = false;
-            if let Some(p) = play {
+        for ni in self.dirty_moved_nodes.drain(..) {
+            if let Some(&(base, cur, rot_y)) = self.node_moved.get(&ni) {
+                renderer.set_node_transform(ni, scene, base, cur, rot_y);
+            }
+        }
+        let delta = std::mem::take(&mut self.player_delta);
+        let moved_list: Vec<(usize, [f32; 3], [f32; 3], f32)> = self
+            .node_moved
+            .iter()
+            .map(|(&ni, &(base, cur, rot_y))| (ni, base, cur, rot_y))
+            .collect();
+        if let Some(p) = play {
+            if delta != [0.0; 3] && p.player.on_ground {
+                p.player.pos += glam::Vec3::from(delta);
+            }
+            if self.dirty_collision {
+                self.dirty_collision = false;
                 p.world = crate::collide::CollisionWorld::with_node_props(
                     &scene.collision_objects,
                     &scene.prop_node_tris,
                     &self.node_hidden,
-                    &[],
+                    &moved_list,
                 );
             }
+        } else {
+            self.dirty_collision = false;
         }
     }
 

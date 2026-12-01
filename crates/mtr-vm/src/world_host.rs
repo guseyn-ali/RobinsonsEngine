@@ -20,6 +20,9 @@ pub struct ActorState {
     pub current_motion: Option<String>,
     pub params: BTreeMap<String, Value>,
     pub move_target: Option<([f32; 3], [f32; 3], f32, f32)>,
+    pub rot_y: f32,
+    pub ang_vel_y: f32,
+    pub rot_target: Option<(f32, f32, f32, f32)>,
 }
 
 impl ActorState {
@@ -33,6 +36,9 @@ impl ActorState {
             current_motion: None,
             params: BTreeMap::new(),
             move_target: None,
+            rot_y: 0.0,
+            ang_vel_y: 0.0,
+            rot_target: None,
         }
     }
 }
@@ -85,6 +91,10 @@ pub enum HostAction {
     ActorMoved {
         actor: u32,
         position: [f32; 3],
+    },
+    ActorRotated {
+        actor: u32,
+        rot_y: f32,
     },
     SetWarpPoint {
         warp_name: String,
@@ -221,6 +231,32 @@ impl WorldHost {
                 } else {
                     actor.move_target = Some((start, end, elapsed, dur));
                 }
+            }
+            if let Some((start_r, end_r, mut elapsed, dur)) = actor.rot_target {
+                elapsed += dt;
+                let t = if dur <= 1e-4 {
+                    1.0
+                } else {
+                    (elapsed / dur).clamp(0.0, 1.0)
+                };
+                actor.rot_y = start_r + (end_r - start_r) * t;
+                actor.facing = [actor.rot_y.sin(), 0.0, actor.rot_y.cos()];
+                self.pending_actions.push(HostAction::ActorRotated {
+                    actor: handle,
+                    rot_y: actor.rot_y,
+                });
+                if t >= 1.0 {
+                    actor.rot_target = None;
+                } else {
+                    actor.rot_target = Some((start_r, end_r, elapsed, dur));
+                }
+            } else if actor.ang_vel_y.abs() > 1e-5 {
+                actor.rot_y += actor.ang_vel_y * dt;
+                actor.facing = [actor.rot_y.sin(), 0.0, actor.rot_y.cos()];
+                self.pending_actions.push(HostAction::ActorRotated {
+                    actor: handle,
+                    rot_y: actor.rot_y,
+                });
             }
         }
     }
@@ -864,8 +900,43 @@ impl Host for WorldHost {
                 }
                 Vec::new()
             }
-            "RotateToPoint" | "RotateAtConstantVelocity" => {
+            "RotateToPoint" => {
                 self.record_call(name, ImplKind::Real);
+                let target = read_vec3(args, 0);
+                let dur = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    let yaw = (target[0] - a.position[0]).atan2(target[2] - a.position[2]);
+                    if dur <= 1e-4 {
+                        a.rot_y = yaw;
+                        a.rot_target = None;
+                        a.facing = [yaw.sin(), 0.0, yaw.cos()];
+                        self.pending_actions.push(HostAction::ActorRotated {
+                            actor: caller,
+                            rot_y: yaw,
+                        });
+                    } else {
+                        a.rot_target = Some((a.rot_y, yaw, 0.0, dur));
+                    }
+                }
+                Vec::new()
+            }
+            "RotateAtConstantVelocity" => {
+                self.record_call(name, ImplKind::Real);
+                // Args: (actor, rx, ry, rz). Use ry (or rz/rx if ry == 0).
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let rx = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let ry = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let rz = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                let vel = if ry.abs() > 1e-5 {
+                    ry
+                } else if rz.abs() > 1e-5 {
+                    rz
+                } else {
+                    rx
+                };
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.ang_vel_y = vel;
+                }
                 Vec::new()
             }
             "Speak" => {
@@ -1048,7 +1119,7 @@ fn parse_param_float(v: &Value) -> f32 {
             } else if t.eq_ignore_ascii_case("false") {
                 0.0
             } else {
-                t.parse::<f32>().unwrap_or(0.0)
+                t.trim_end_matches(['f', 'F']).parse::<f32>().unwrap_or(0.0)
             }
         }
         Value::Unknown => 0.0,

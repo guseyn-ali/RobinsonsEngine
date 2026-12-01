@@ -432,7 +432,6 @@ impl Renderer {
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_node_transform(
         &mut self,
         node_idx: usize,
