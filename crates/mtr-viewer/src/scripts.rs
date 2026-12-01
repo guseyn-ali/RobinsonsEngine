@@ -72,6 +72,7 @@ pub struct ScriptRuntime {
     pub spawn_pos: [f32; 3],
     pub pending_respawn: Option<[f32; 3]>,
     pub pending_respawn_yaw: Option<f32>,
+    pub pending_cutscene: Option<String>,
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
     pub pending_sfx: Vec<PendingSfx>,
@@ -361,6 +362,7 @@ impl ScriptRuntime {
             spawn_pos,
             pending_respawn: None,
             pending_respawn_yaw: None,
+            pending_cutscene: None,
             pending_pickups: Vec::new(),
             pending_music: None,
             pending_sfx: Vec::new(),
@@ -596,6 +598,7 @@ impl ScriptRuntime {
                         format!("cutscene:{name}"),
                         format!("scripts: PlayCutScene({name:?})"),
                     );
+                    self.pending_cutscene = Some(name);
                 }
                 HostAction::Speak { actor, line } => {
                     let (who, pos) = self
