@@ -29,6 +29,7 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
 - **Whole levels (27 `.DBL` + `.AP`):** **5,051 instances, 11,212 messages delivered, 0 problems**; `2,936,666` native calls:
   - Before W7: `real=1,711,221` (64.8%), `stub=102,884` (3.9%), `unknown=825,616` (31.3%).
   - After W7: `real=2,616,161` (**89.1%**), `stub=100,002` (3.4%), `unknown=220,503` (7.5%).
+  - Caveat (review): some natives counted as `real` return a fixed value or do nothing (`GetHealth`/`GetMaxHealth` = 100, `MoveForwardAllowed`/`MoveSideAllowed`/`AreBlastersFullyEnergized`/`ActorGetNetMaster` = 1, `IsMultiPlayer`/`IsComponentActive` = 0, `AipLastEnemyCollisionTime` = -1, `RotateToPoint`/`RotateAtConstantVelocity` no-op). In `a1_robinson` they are 13,381 of 322,796 calls (~4%), so honest real coverage there is ~87%, not ~91%. They should be reclassified as `stub` (`IsComponentActive` = 0 is probably wrong, since scripts call `ActivateComponent`).
 
 ## Object → script mapping, parameters, triggers & transitions
 
@@ -39,6 +40,8 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
 - **Viewer effects (`--scripts`):** `StartMotion`/`StartAction` map to `.mdb` `0x102` action names on `CastMember`; `ActorHide`/`ActorHideGeometry` hide cast members; `ActorSetPosition`/`MoveTo*` update actor positions; `PlayCutScene`/`SfxPlay`/`SfxStop` are logged clearly. Without `--scripts`, `mtr-viewer` renders byte-identically to `main`.
 
 ## Still open
+
+- **No visible script effect yet (review):** `a2_altfuture` with `--scripts` at `--time 0` and `--time 10` differs in 16 of ~2M image bytes, i.e. looks identical. Hides and stance animations are applied at t=0, and the objects scripts mostly move (doors, platforms) are baked level geometry. Splitting level batches per node is the next step.
 
 - **Static level geometry transforms/visibility:** `ActorHide` and `MoveTo*` drive `CastMember`s; static level prop batches baked into `Scene::batches` (doors/platforms) are not yet split per node, and trigger AABBs are not yet drawn in collision view (`C`).
 - **`.var` parameter preloading:** `ParmGet*` keys not in `.AP` (e.g. `WalkToRun`) still fall back to defaults (`~36.7%` of `ParmGet*` calls).

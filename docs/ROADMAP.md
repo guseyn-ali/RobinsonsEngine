@@ -251,13 +251,13 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   and `mtr-viewer --scripts` steps level + cast scripts alongside rendering.
 
 ### E14: Live VM effects in the viewer
-- **Status:** done · **Size:** M · **Depends:** E13
+- **Status:** partial: `.AP` scripts, triggers and level transitions work; visible effects limited to cast members (doors/platforms are baked level geometry, see Still open in docs/vm.md) · **Size:** M · **Depends:** E13
 - **Touches:** `crates/mtr-viewer/src/scripts.rs`, `cast.rs`, `scene.rs`, `main.rs`
 - **Goal:** connect `<level>.AP` scripts, triggers (`0x60` AABBs), `SwitchLevel` transitions,
   and `WorldHost` actions (`StartMotion`, `ActorHide`, `MoveTo*`) to `CastMember`s in `--scripts`.
 
 ### E15: `.var` script parameters & remaining native coverage
-- **Status:** partial (`.AP` parameters + 30+ core natives done -> 89.1% real across 27 levels; `.var` preloading & AI/nav natives open) · **Size:** M · **Depends:** E13
+- **Status:** partial (`.AP` parameters + 30+ core natives done -> 89.1% "real" across 27 levels, ~4 points of which are fixed-value placeholders; `.var` preloading & AI/nav natives open) · **Size:** M · **Depends:** E13
 - **Touches:** `crates/mtr-vm/src/world_host.rs`, `crates/mtr-vm/src/natives.rs`
 - **Goal:** preload `WorldHost::params` from `.var` / `0x209` actor properties for `ParmGet*`
   and implement the remaining high-frequency AI/navigation natives (`Ains*`, `UseNavMesh_*`).
