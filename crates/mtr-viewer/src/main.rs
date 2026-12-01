@@ -12,14 +12,15 @@
 
 mod cast;
 mod collide;
-mod pickups;
-mod look;
-mod post;
 mod gpu;
+mod look;
 mod music;
+mod pickups;
 mod play;
 mod player;
+mod post;
 mod scene;
+mod scripts;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -97,6 +98,9 @@ struct Cli {
     /// Screenshots in play mode: run (hold Shift) while walking
     #[arg(long)]
     run: bool,
+    /// Run the level's .sx scripts in the cooperative VM
+    #[arg(long)]
+    scripts: bool,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -335,8 +339,20 @@ fn main() -> Result<()> {
         load_level_cast(&cli.file, &scene)
     };
     let pickups = load_level_pickups(&cli.file, &scene);
+    let mut scripts = if cli.scripts {
+        scripts::ScriptRuntime::load_level(&cli.file, &scene, &cast)
+    } else {
+        None
+    };
 
     if let Some(out) = &cli.screenshot {
+        if let Some(s) = scripts.as_mut() {
+            let frames = (cli.time.max(1.0) * 30.0).round() as usize;
+            for f in 0..=frames {
+                s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 });
+            }
+            println!("{}", s.summary());
+        }
         return screenshot(&scene, &cli, clip, out, play, &cast, &pickups);
     }
 
@@ -355,6 +371,7 @@ fn main() -> Result<()> {
         cast_time: 0.0,
         pickups,
         collected: Default::default(),
+        scripts,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -449,7 +466,8 @@ fn level_look(cli: &Cli) -> look::Look {
         .map_or_else(look::Look::default, look::Look::load);
     println!(
         "look: fog {}, bloom {}, fov {}",
-        look.fog.map_or("off".into(), |f| format!("{:.0}-{:.0} m", f.near, f.far)),
+        look.fog
+            .map_or("off".into(), |f| format!("{:.0}-{:.0} m", f.near, f.far)),
         if look.tone.is_some() { "on" } else { "off" },
         look.fov
     );
@@ -585,6 +603,7 @@ struct App {
     pickups: Vec<pickups::Pickup>,
     /// Pickups collected so far, by kind.
     collected: std::collections::BTreeMap<String, u32>,
+    scripts: Option<scripts::ScriptRuntime>,
 }
 
 impl App {
@@ -771,6 +790,9 @@ impl ApplicationHandler for App {
                 // Cap the step so a stall (e.g. dragging the window) doesn't jump the camera.
                 let dt = now.duration_since(s.last_frame).as_secs_f32().min(0.1);
                 s.last_frame = now;
+                if let Some(sc) = &mut self.scripts {
+                    sc.step(dt);
+                }
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
                     s.renderer.update_cast_vertices(&posed_movers(
@@ -786,7 +808,11 @@ impl ApplicationHandler for App {
                         for (kind, _) in pickups::collect(&mut self.pickups, p.player.pos) {
                             let n = self.collected.entry(kind.clone()).or_default();
                             *n += 1;
-                            let left = self.pickups.iter().filter(|q| q.kind == kind && !q.taken).count();
+                            let left = self
+                                .pickups
+                                .iter()
+                                .filter(|q| q.kind == kind && !q.taken)
+                                .count();
                             println!("picked up {kind}: {n} ({left} left)");
                         }
                         s.renderer.update_actor_vertices(&p.posed_actor());

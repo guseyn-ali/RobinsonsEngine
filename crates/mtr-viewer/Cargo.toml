@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 mtr-formats = { path = "../mtr-formats" }
+mtr-vm = { path = "../mtr-vm" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
