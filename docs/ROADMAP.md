@@ -242,7 +242,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   Never bundle game files.
 
 ### E13: Script VM
-- **Status:** open · **Size:** XL · **Depends:** F2
+- **Status:** in progress (Antigravity, branch ai/E13-script-vm) · **Size:** XL · **Depends:** F2
 - **Touches:** new `viewer/src/vm.rs` (or `mtr-vm` crate), `scene.rs`, `main.rs` (shared)
 - **Goal:** cooperative stack-based VM executing `.sx` (`SLNG`) scripts (`0x00..0x32` opcodes,
   `wait`/`yield` coroutines, `0x4C` variable slots, `SendMessageToAll`/`RouteMessageToFunction`
