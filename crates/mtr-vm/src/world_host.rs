@@ -18,6 +18,7 @@ pub struct ActorState {
     pub hidden: bool,
     pub current_action: Option<String>,
     pub current_motion: Option<String>,
+    pub params: BTreeMap<String, Value>,
 }
 
 impl ActorState {
@@ -29,6 +30,7 @@ impl ActorState {
             hidden: false,
             current_action: None,
             current_motion: None,
+            params: BTreeMap::new(),
         }
     }
 }
@@ -89,6 +91,8 @@ pub struct WorldHost {
     pub real_calls: usize,
     pub stub_calls: usize,
     pub unknown_calls: usize,
+    pub parm_hits: usize,
+    pub parm_misses: usize,
     pub calls_by_name: BTreeMap<String, (ImplKind, usize)>,
 }
 
@@ -113,6 +117,8 @@ impl WorldHost {
             real_calls: 0,
             stub_calls: 0,
             unknown_calls: 0,
+            parm_hits: 0,
+            parm_misses: 0,
             calls_by_name: BTreeMap::new(),
         }
     }
@@ -122,6 +128,39 @@ impl WorldHost {
         self.name_to_handle
             .insert(name.to_ascii_lowercase(), handle);
         self.actors.insert(handle, ActorState::new(name, position));
+    }
+
+    pub fn set_actor_param(&mut self, handle: u32, key: &str, val: Value) {
+        let norm = normalize_param_key(key);
+        if let Some(a) = self.actors.get_mut(&handle) {
+            a.params.insert(norm, val);
+        }
+    }
+
+    pub fn load_ap_section(&mut self, handle: u32, entries: &[(String, String)]) {
+        let Some(a) = self.actors.get_mut(&handle) else {
+            return;
+        };
+        for (k, v) in entries {
+            a.params
+                .insert(normalize_param_key(k), Value::Str(v.clone()));
+        }
+    }
+
+    fn lookup_param(&mut self, caller: u32, key: &str) -> Option<Value> {
+        let norm = normalize_param_key(key);
+        let found = self
+            .actors
+            .get(&caller)
+            .and_then(|a| a.params.get(&norm))
+            .or_else(|| self.params.get(&norm))
+            .cloned();
+        if found.is_some() {
+            self.parm_hits += 1;
+        } else {
+            self.parm_misses += 1;
+        }
+        found
     }
 
     pub fn set_avatar(&mut self, handle: u32) {
@@ -351,24 +390,29 @@ impl Host for WorldHost {
             }
             "ParameterSetString" | "ParmSetString" => {
                 self.record_call(name, ImplKind::Real);
-                // Accepts (actor, key, val) or (key, val) depending on arity.
-                let (key, val) = if args.len() >= 3 {
-                    (args[1].as_str(), args[2].clone())
+                if args.len() >= 3 {
+                    let target = args[0].as_handle();
+                    let key = normalize_param_key(&args[1].as_str());
+                    let val = args[2].clone();
+                    if let Some(a) = self.actors.get_mut(&target) {
+                        a.params.insert(key, val);
+                    } else {
+                        self.params.insert(key, val);
+                    }
                 } else {
-                    (
-                        args.first().map(Value::as_str).unwrap_or_default(),
-                        args.get(1).cloned().unwrap_or(Value::Str(String::new())),
-                    )
-                };
-                self.params.insert(key, val);
+                    let key =
+                        normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
+                    let val = args.get(1).cloned().unwrap_or(Value::Str(String::new()));
+                    self.set_actor_param(caller, &key, val.clone());
+                    self.params.insert(key, val);
+                }
                 Vec::new()
             }
             "ParmGetString" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
                 let val = self
-                    .params
-                    .get(&key)
+                    .lookup_param(caller, &key)
                     .map(|v| Value::Str(v.as_str()))
                     .unwrap_or_else(|| Value::Str(String::new()));
                 vec![val]
@@ -377,9 +421,8 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
                 let val = self
-                    .params
-                    .get(&key)
-                    .map(|v| Value::Int(v.as_i32()))
+                    .lookup_param(caller, &key)
+                    .map(|v| Value::Int(parse_param_int(&v)))
                     .unwrap_or(Value::Int(0));
                 vec![val]
             }
@@ -387,9 +430,8 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
                 let val = self
-                    .params
-                    .get(&key)
-                    .map(|v| Value::Float(v.as_f32()))
+                    .lookup_param(caller, &key)
+                    .map(|v| Value::Float(parse_param_float(&v)))
                     .unwrap_or(Value::Float(0.0));
                 vec![val]
             }
@@ -626,6 +668,52 @@ pub fn format_sprintf(fmt: &str, args: &[Value]) -> String {
     out
 }
 
+fn normalize_param_key(key: &str) -> String {
+    key.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn parse_param_int(v: &Value) -> i32 {
+    match v {
+        Value::Int(i) => *i,
+        Value::Float(f) => *f as i32,
+        Value::Handle(h) => *h as i32,
+        Value::Str(s) => {
+            let t = s.trim();
+            if t.eq_ignore_ascii_case("true") {
+                1
+            } else if t.eq_ignore_ascii_case("false") {
+                0
+            } else if let Ok(i) = t.parse::<i32>() {
+                i
+            } else if let Ok(f) = t.parse::<f32>() {
+                f as i32
+            } else {
+                0
+            }
+        }
+        Value::Unknown => 0,
+    }
+}
+
+fn parse_param_float(v: &Value) -> f32 {
+    match v {
+        Value::Float(f) => *f,
+        Value::Int(i) => *i as f32,
+        Value::Handle(h) => *h as f32,
+        Value::Str(s) => {
+            let t = s.trim();
+            if t.eq_ignore_ascii_case("true") {
+                1.0
+            } else if t.eq_ignore_ascii_case("false") {
+                0.0
+            } else {
+                t.parse::<f32>().unwrap_or(0.0)
+            }
+        }
+        Value::Unknown => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +807,60 @@ mod tests {
 
         let (real, stub, unknown) = host.coverage();
         assert_eq!((real, stub, unknown), (7, 0, 0));
+    }
+
+    #[test]
+    fn ap_params_and_hit_miss_counters() {
+        let mut host = WorldHost::new("a1_robinson");
+        host.register_actor(10, "WalkTrigger1", [0.0; 3]);
+        host.load_ap_section(
+            10,
+            &[
+                ("ai/once".into(), "True".into()),
+                ("ai/entryMessageDelay".into(), "0.25".into()),
+                ("ai/activeMessage".into(), "DoorOpen".into()),
+            ],
+        );
+
+        let once = host
+            .call_native(
+                10,
+                "ParmGetInt",
+                &[Value::Str("ai/once".into())],
+                &signature("ParmGetInt", 0),
+            )
+            .unwrap();
+        assert_eq!(once, vec![Value::Int(1)]);
+
+        let delay = host
+            .call_native(
+                10,
+                "ParmGetFloat",
+                &[Value::Str("ai/entryMessageDelay".into())],
+                &signature("ParmGetFloat", 0),
+            )
+            .unwrap();
+        assert_eq!(delay, vec![Value::Float(0.25)]);
+
+        let msg = host
+            .call_native(
+                10,
+                "ParmGetString",
+                &[Value::Str("ai/activeMessage".into())],
+                &signature("ParmGetString", 0),
+            )
+            .unwrap();
+        assert_eq!(msg, vec![Value::Str("DoorOpen".into())]);
+
+        let miss = host
+            .call_native(
+                10,
+                "ParmGetInt",
+                &[Value::Str("ai/missing".into())],
+                &signature("ParmGetInt", 0),
+            )
+            .unwrap();
+        assert_eq!(miss, vec![Value::Int(0)]);
+        assert_eq!((host.parm_hits, host.parm_misses), (3, 1));
     }
 }
