@@ -1,0 +1,10 @@
+[package]
+name = "mtr-vm"
+description = "Cooperative bytecode VM for Meet the Robinsons .sx scripts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mtr-formats = { path = "../mtr-formats" }
+thiserror = "2"

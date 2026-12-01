@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mtr-formats", "crates/mtr-tool", "crates/mtr-viewer"]
+members = ["crates/mtr-formats", "crates/mtr-tool", "crates/mtr-viewer", "crates/mtr-vm"]
 
 [workspace.package]
 edition = "2021"
