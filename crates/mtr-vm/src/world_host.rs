@@ -96,6 +96,11 @@ pub enum HostAction {
         caller: u32,
         name: String,
     },
+    SetSfxVolume {
+        name: String,
+        volume: f32,
+    },
+    StopAllSfx,
     PlayCutScene {
         name: String,
     },
@@ -1417,6 +1422,10 @@ impl Host for WorldHost {
                     .push(HostAction::SetWarpPoint { warp_name });
                 Vec::new()
             }
+            "SfxInit" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
             "SfxPlay" | "AieSfxPlay" => {
                 self.record_call(name, ImplKind::Real);
                 let sfx = args.first().map(Value::as_str).unwrap_or_default();
@@ -1424,11 +1433,46 @@ impl Host for WorldHost {
                     .push(HostAction::PlaySfx { caller, name: sfx });
                 Self::default_returns(sig)
             }
-            "SfxStop" => {
+            "SfxPlayOnActor" => {
+                self.record_call(name, ImplKind::Real);
+                let actor = args.first().map(Value::as_handle).unwrap_or(caller);
+                let sfx = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.pending_actions.push(HostAction::PlaySfx {
+                    caller: actor,
+                    name: sfx,
+                });
+                Vec::new()
+            }
+            "SfxStop" | "AieSfxStop" => {
                 self.record_call(name, ImplKind::Real);
                 let sfx = args.first().map(Value::as_str).unwrap_or_default();
                 self.pending_actions
                     .push(HostAction::StopSfx { caller, name: sfx });
+                Self::default_returns(sig)
+            }
+            "SfxStopOnActor" => {
+                self.record_call(name, ImplKind::Real);
+                let actor = args.first().map(Value::as_handle).unwrap_or(caller);
+                let sfx = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.pending_actions.push(HostAction::StopSfx {
+                    caller: actor,
+                    name: sfx,
+                });
+                Vec::new()
+            }
+            "AieSfxStopAll" => {
+                self.record_call(name, ImplKind::Real);
+                self.pending_actions.push(HostAction::StopAllSfx);
+                Vec::new()
+            }
+            "SfxChangeVolume" => {
+                self.record_call(name, ImplKind::Real);
+                let sfx = args.first().map(Value::as_str).unwrap_or_default();
+                let vol = args.get(1).map(Value::as_f32).unwrap_or(1.0);
+                self.pending_actions.push(HostAction::SetSfxVolume {
+                    name: sfx,
+                    volume: vol,
+                });
                 Vec::new()
             }
             "PlayCutScene" => {

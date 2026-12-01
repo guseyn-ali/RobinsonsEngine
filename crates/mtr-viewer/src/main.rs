@@ -21,6 +21,7 @@ mod player;
 mod post;
 mod scene;
 mod scripts;
+mod sfx;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -287,6 +288,22 @@ fn find_clip(scene: &Scene, wanted: &str) -> Option<usize> {
 /// Key time units per second: 10 per frame at 30 frames per second.
 const TICKS_PER_SECOND: f32 = 300.0;
 
+fn drain_sfx(sc: &mut scripts::ScriptRuntime, sfx: &mut sfx::SfxEngine, listener: [f32; 3]) {
+    for ev in sc.pending_sfx.drain(..) {
+        match ev {
+            scripts::PendingSfx::Play { name, pos } => {
+                sfx.play(&name, pos, listener, 1.0);
+            }
+            scripts::PendingSfx::Speak { actor, line, pos } => {
+                sfx.play_speak(&actor, &line, pos, listener);
+            }
+            scripts::PendingSfx::Stop(name) => sfx.stop(&name),
+            scripts::PendingSfx::StopAll => sfx.stop_all(),
+            scripts::PendingSfx::SetVolume(name, vol) => sfx.set_volume(&name, vol),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let dbl =
@@ -427,6 +444,11 @@ fn main() -> Result<()> {
                 .flatten()
         })
     });
+    let sfx = sfx::SfxEngine::load(
+        music::game_root(&cli.file).as_deref(),
+        music::level_name(&cli.file).as_deref(),
+        false,
+    );
     let event_loop = EventLoop::new()?;
     let fly = play.is_none();
     let mut app = App {
@@ -436,6 +458,7 @@ fn main() -> Result<()> {
         state: None,
         music,
         music_name,
+        sfx,
         play,
         fly,
         cast,
@@ -727,7 +750,21 @@ fn screenshot(
             }
         }
         s.sync_scene(&mut r, scene, play.as_mut());
+        let mut sfx = sfx::SfxEngine::load(
+            music::game_root(&cli.file).as_deref(),
+            music::level_name(&cli.file).as_deref(),
+            true,
+        );
+        drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
+        if sfx.resolved_calls + sfx.unresolved_calls > 0 {
+            println!(
+                "sfx: {} resolved, {} unresolved ({} in banks)",
+                sfx.resolved_calls,
+                sfx.unresolved_calls,
+                sfx.loaded_sound_count()
+            );
+        }
     }
     let mover_time = if cli.scripts {
         cli.walk.max(cli.time)
@@ -775,6 +812,7 @@ struct App {
     state: Option<WindowState>,
     music: Option<music::Music>,
     music_name: Option<String>,
+    sfx: sfx::SfxEngine,
     /// Play mode (levels): Wilbur and the collision world.
     play: Option<play::Play>,
     /// Free camera instead of following Wilbur.
@@ -984,6 +1022,12 @@ impl ApplicationHandler for App {
                         if let Some(m) = &self.music {
                             m.toggle_mute();
                         }
+                        let listener = self
+                            .state
+                            .as_ref()
+                            .map(|st| st.camera.pos.to_array())
+                            .unwrap_or([0.0; 3]);
+                        self.sfx.set_muted(!self.sfx.muted, listener);
                     }
                     KeyCode::BracketRight | KeyCode::BracketLeft => {
                         let n = self.scene.clip_names().len();
@@ -1034,6 +1078,16 @@ impl ApplicationHandler for App {
                         }
                     }
                     sc.sync_scene(&mut s.renderer, &self.scene, self.play.as_mut());
+                    let listener = if !self.fly {
+                        self.play
+                            .as_ref()
+                            .map(|p| p.player.pos.to_array())
+                            .unwrap_or_else(|| s.camera.pos.to_array())
+                    } else {
+                        s.camera.pos.to_array()
+                    };
+                    drain_sfx(sc, &mut self.sfx, listener);
+                    self.sfx.update_listener(listener);
                     if let Some((target_level, warp_point)) = sc.pending_warp.take() {
                         if let Some(next_dbl) =
                             scripts::ScriptRuntime::resolve_level_dbl(&self.cli.file, &target_level)
@@ -1069,6 +1123,11 @@ impl ApplicationHandler for App {
                                 self.scripts = nsc;
                                 self.music = start_music(&self.cli);
                                 self.music_name = self.music.as_ref().map(|m| m.track.clone());
+                                self.sfx = sfx::SfxEngine::load(
+                                    music::game_root(&self.cli.file).as_deref(),
+                                    music::level_name(&self.cli.file).as_deref(),
+                                    false,
+                                );
                                 self.collected.clear();
                             }
                         }

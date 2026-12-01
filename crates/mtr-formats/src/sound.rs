@@ -288,6 +288,10 @@ impl DbaBank {
             .find(|s| s.name.eq_ignore_ascii_case(name))
     }
 
+    pub fn find_cue(&self, name: &str) -> Option<&CueEntry> {
+        self.cues.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
     pub fn decode_wave_pcm(&self, data: &[u8], wave_idx: usize) -> Result<Vec<i16>, SoundError> {
         let wave = self
             .waves
@@ -314,14 +318,17 @@ impl DbaBank {
         data: &[u8],
         name: &str,
     ) -> Result<(&WaveEntry, Vec<i16>), SoundError> {
-        let snd = self
-            .find_sound(name)
-            .ok_or_else(|| SoundError::SoundNotFound(name.to_string()))?;
-        let cue_idx = *snd
-            .cue_indices
-            .first()
-            .ok_or_else(|| SoundError::SoundNotFound(name.to_string()))?;
-        let wave_idx = self.cues[cue_idx].wave_index;
+        let wave_idx = if let Some(snd) = self.find_sound(name) {
+            let cue_idx = *snd
+                .cue_indices
+                .first()
+                .ok_or_else(|| SoundError::SoundNotFound(name.to_string()))?;
+            self.cues[cue_idx].wave_index
+        } else if let Some(cue) = self.find_cue(name) {
+            cue.wave_index
+        } else {
+            return Err(SoundError::SoundNotFound(name.to_string()));
+        };
         let samples = self.decode_wave_pcm(data, wave_idx)?;
         Ok((&self.waves[wave_idx], samples))
     }

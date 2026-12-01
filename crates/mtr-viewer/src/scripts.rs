@@ -10,6 +10,22 @@ use mtr_vm::{HostAction, ScriptWorld, Value, WorldHost};
 use crate::{cast, music, scene};
 
 #[derive(Debug, Clone)]
+pub enum PendingSfx {
+    Play {
+        name: String,
+        pos: Option<[f32; 3]>,
+    },
+    Speak {
+        actor: String,
+        line: String,
+        pos: Option<[f32; 3]>,
+    },
+    Stop(String),
+    StopAll,
+    SetVolume(String, f32),
+}
+
+#[derive(Debug, Clone)]
 pub struct TriggerVolume {
     pub handle: u32,
     pub name: String,
@@ -58,6 +74,7 @@ pub struct ScriptRuntime {
     pub pending_respawn_yaw: Option<f32>,
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
+    pub pending_sfx: Vec<PendingSfx>,
     pub pending_cast: Vec<(String, String)>,
     pending_motions: HashMap<String, (String, f32)>,
     last_warp_point: Option<String>,
@@ -329,6 +346,7 @@ impl ScriptRuntime {
             pending_respawn_yaw: None,
             pending_pickups: Vec::new(),
             pending_music: None,
+            pending_sfx: Vec::new(),
             pending_cast: Vec::new(),
             pending_motions: HashMap::new(),
             last_warp_point: None,
@@ -484,14 +502,26 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                HostAction::PlaySfx { name, .. } => {
+                HostAction::PlaySfx { caller, name } => {
+                    let pos = self.host.actors.get(&caller).map(|a| a.position);
+                    self.pending_sfx.push(PendingSfx::Play {
+                        name: name.clone(),
+                        pos,
+                    });
                     self.log_once(format!("sfx:{name}"), format!("scripts: PlaySfx({name:?})"));
                 }
                 HostAction::StopSfx { name, .. } => {
+                    self.pending_sfx.push(PendingSfx::Stop(name.clone()));
                     self.log_once(
                         format!("stopsfx:{name}"),
                         format!("scripts: SfxStop({name:?})"),
                     );
+                }
+                HostAction::SetSfxVolume { name, volume } => {
+                    self.pending_sfx.push(PendingSfx::SetVolume(name, volume));
+                }
+                HostAction::StopAllSfx => {
+                    self.pending_sfx.push(PendingSfx::StopAll);
                 }
                 HostAction::PlayCutScene { name } => {
                     self.log_once(
@@ -500,12 +530,17 @@ impl ScriptRuntime {
                     );
                 }
                 HostAction::Speak { actor, line } => {
-                    let who = self
+                    let (who, pos) = self
                         .host
                         .actors
                         .get(&actor)
-                        .map(|a| a.name.as_str())
-                        .unwrap_or("actor");
+                        .map(|a| (a.name.clone(), Some(a.position)))
+                        .unwrap_or_else(|| ("actor".to_string(), None));
+                    self.pending_sfx.push(PendingSfx::Speak {
+                        actor: who.clone(),
+                        line: line.clone(),
+                        pos,
+                    });
                     self.log_once(
                         format!("speak:{who}:{line}"),
                         format!("scripts: Speak({who}, {line:?})"),
