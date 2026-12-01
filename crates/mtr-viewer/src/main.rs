@@ -109,7 +109,8 @@ struct Cli {
     /// With --fire-warp: enter the nearest warp even if the game would not allow it (Shift+L)
     #[arg(long)]
     force_warp: bool,
-    /// Before --fire-warp: send this message to every object, as if a script had (testing)
+    /// Send this message to every object, as if a script had (testing). Screenshots send it
+    /// after the warm-up, before --fire-warp; the window sends it 1 s after loading.
     #[arg(long)]
     send_msg: Option<String>,
     /// Before --fire-warp: use the nearest enabled interactable (the I key)
@@ -542,6 +543,7 @@ fn main() -> Result<()> {
             }
         }
     }
+    let debug_msg = cli.send_msg.clone().map(|m| (m, 1.0));
     let mut app = App {
         cli,
         scene,
@@ -557,6 +559,7 @@ fn main() -> Result<()> {
         cast_time: 0.0,
         pickups,
         collected: Default::default(),
+        debug_msg,
         scripts,
     };
     event_loop.run_app(&mut app)?;
@@ -1004,6 +1007,9 @@ struct App {
     /// Pickups collected so far, by kind.
     collected: std::collections::BTreeMap<String, u32>,
     scripts: Option<scripts::ScriptRuntime>,
+    /// `--send-msg` in the window: the message and the seconds left before it is sent (the
+    /// scripts get a moment to run their Init first, like the screenshot path's warm-up).
+    debug_msg: Option<(String, f32)>,
 }
 
 impl App {
@@ -1264,6 +1270,14 @@ impl ApplicationHandler for App {
                         Some(s.camera.pos.to_array())
                     };
                     sc.step(dt, ppos, &mut self.cast);
+                    if let Some((msg, left)) = &mut self.debug_msg {
+                        *left -= dt;
+                        if *left <= 0.0 {
+                            println!("debug: sending {msg:?} to all");
+                            sc.send_debug_message(msg);
+                            self.debug_msg = None;
+                        }
+                    }
                     for ev in sc.pending_cam.drain(..) {
                         self.gamecam.handle_event(ev);
                     }

@@ -81,6 +81,7 @@ pub struct ScriptRuntime {
     /// What each `pathfollowercam.sx` camera's Init set up (target actor or point, time),
     /// used when it is activated.
     path_cam_setup: HashMap<u32, PathCamSetup>,
+    last_general_cam: Option<([f32; 3], [f32; 3])>,
     last_warp_point: Option<String>,
     /// Debug key `L`: count Wilbur as standing inside this trigger for the given seconds, so
     /// trigger scripts that poll `TriggerBox_ActorCount` see him there.
@@ -367,6 +368,7 @@ impl ScriptRuntime {
             pending_cast: Vec::new(),
             pending_motions: HashMap::new(),
             path_cam_setup: HashMap::new(),
+            last_general_cam: None,
             last_warp_point: None,
             forced_inside: None,
             logged_once: HashSet::new(),
@@ -808,9 +810,14 @@ impl ScriptRuntime {
                         .push(crate::gamecam::CameraEvent::SetMainCamera { name, node_pose });
                 }
                 HostAction::SetGeneralCam { eye, target } => {
-                    println!(
-                        "cam: SetGeneralCamPositionAndTarget(eye={eye:.2?}, target={target:.2?})"
-                    );
+                    // Some level scripts (a2_prometheus.sx) set it every frame as Wilbur moves;
+                    // log the first call and then only a change of target.
+                    if self.last_general_cam.is_none_or(|(_, t)| t != target) {
+                        self.last_general_cam = Some((eye, target));
+                        println!(
+                            "cam: SetGeneralCamPositionAndTarget(eye={eye:.2?}, target={target:.2?})"
+                        );
+                    }
                     self.pending_cam
                         .push(crate::gamecam::CameraEvent::SetGeneralCam { eye, target });
                 }

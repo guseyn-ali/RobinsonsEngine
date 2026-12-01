@@ -1832,7 +1832,10 @@ impl Host for WorldHost {
                     .unwrap_or([0.0, 0.0, 1.0]);
                 vec![Value::Float(f[0]), Value::Float(f[1]), Value::Float(f[2])]
             }
-            "ActorHide" => {
+            // `InstanceHide(instance, hide)`: the same for a placed level instance (a scene
+            // node, registered as an actor), e.g. a2_prometheus.sx hiding the static
+            // `ANIM_CHAINS_HOT_*` meshes at load.
+            "ActorHide" | "InstanceHide" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let hidden = args.get(1).map(Value::as_bool).unwrap_or(false);
@@ -2147,7 +2150,13 @@ impl Host for WorldHost {
                 }
                 vec![Value::Handle(best.map(|(h, _)| h).unwrap_or(0))]
             }
-            "FindInstanceByName" => {
+            "InstanceGetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(0);
+                let p = self.actors.get(&h).map_or([0.0; 3], |a| a.position);
+                vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
+            }
+            "FindInstanceByName" | "FindInstanceByNameNoAssert" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args
                     .first()
