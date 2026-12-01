@@ -580,6 +580,7 @@ pub struct QueuedMessage {
 pub struct ScriptWorld {
     pub instances: Vec<ScriptInstance>,
     pub queue: VecDeque<QueuedMessage>,
+    pub messages_delivered: usize,
 }
 
 impl ScriptWorld {
@@ -620,14 +621,16 @@ impl ScriptWorld {
         while let Some(m) = self.queue.pop_front() {
             for inst in &mut self.instances {
                 if m.target.is_none_or(|t| t == inst.self_handle) {
-                    if let Err(f) = inst.dispatch_message(
+                    match inst.dispatch_message(
                         &m.msg,
                         m.data.clone(),
                         Value::Handle(m.sender),
                         max_steps,
                         host,
                     ) {
-                        faults.push(f);
+                        Ok(true) => self.messages_delivered += 1,
+                        Ok(false) => {}
+                        Err(f) => faults.push(f),
                     }
                 }
             }

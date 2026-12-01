@@ -247,7 +247,8 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "MiniHamsterHudStartCountDown"
         | "LookUpActorsForAllCollectibles"
         | "UseNavMesh_Init"
-        | "AinmReset" => Some((
+        | "AinmReset"
+        | "DisassemblerCenterBoundingSphere" => Some((
             Some(0),
             0,
             RET_NONE,
