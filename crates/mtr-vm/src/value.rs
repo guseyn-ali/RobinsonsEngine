@@ -41,6 +41,15 @@ impl Value {
         }
     }
 
+    pub fn as_handle(&self) -> u32 {
+        match self {
+            Self::Handle(h) => *h,
+            Self::Int(v) => (*v).max(0) as u32,
+            Self::Float(v) => (*v).max(0.0) as u32,
+            Self::Str(_) | Self::Unknown => 0,
+        }
+    }
+
     pub fn as_str(&self) -> String {
         match self {
             Self::Str(s) => s.clone(),

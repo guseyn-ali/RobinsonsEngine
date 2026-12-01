@@ -2,6 +2,7 @@
 
 pub mod natives;
 pub mod value;
+pub mod world_host;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -11,6 +12,7 @@ use thiserror::Error;
 
 pub use natives::{Host, StubHost};
 pub use value::Value;
+pub use world_host::{ActorState, HostAction, ImplKind, WorldHost};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FaultKind {

@@ -1,17 +1,17 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Subcommand;
 use mtr_formats::sx::SxScript;
-use mtr_vm::natives::{NativeSig, StubHost};
-use mtr_vm::{ExecState, Host, ScriptWorld, Value};
+use mtr_vm::natives::NativeSig;
+use mtr_vm::{ExecState, Host, ScriptWorld, Value, WorldHost};
 
 use crate::common::{collect_ext, read_file};
 
 #[derive(Subcommand)]
 pub enum VmCmd {
-    /// Run one .sx script headlessly with StubHost
+    /// Run one .sx script headlessly with WorldHost
     Run {
         file: PathBuf,
         /// Start at this function name instead of word 0
@@ -28,24 +28,23 @@ pub enum VmCmd {
     Scan { dir: PathBuf },
 }
 
-/// Wraps [`StubHost`] and captures self-routing/messaging calls for delivery in [`ScriptWorld`].
-struct LocalMsgHost {
-    stub: StubHost,
-    pending_routes: Vec<(u32, String, String)>,
-    pending_msgs: VecDeque<(Option<u32>, u32, String, Value)>,
+struct TraceWorldHost {
+    inner: WorldHost,
+    trace: bool,
+    log: Vec<String>,
 }
 
-impl LocalMsgHost {
+impl TraceWorldHost {
     fn new(trace: bool) -> Self {
         Self {
-            stub: StubHost::new(trace),
-            pending_routes: Vec::new(),
-            pending_msgs: VecDeque::new(),
+            inner: WorldHost::new("a1_robinson"),
+            trace,
+            log: Vec::new(),
         }
     }
 }
 
-impl Host for LocalMsgHost {
+impl Host for TraceWorldHost {
     fn call_native(
         &mut self,
         caller: u32,
@@ -53,30 +52,12 @@ impl Host for LocalMsgHost {
         args: &[Value],
         sig: &NativeSig,
     ) -> Result<Vec<Value>, String> {
-        match name {
-            "RouteMessageToFunction" if args.len() >= 2 => {
-                self.pending_routes
-                    .push((caller, args[0].as_str(), args[1].as_str()));
-            }
-            "SendMessageToActor" if args.len() >= 3 => {
-                let target = match args[0] {
-                    Value::Handle(h) => h,
-                    _ => args[0].as_i32().max(0) as u32,
-                };
-                self.pending_msgs.push_back((
-                    Some(target),
-                    caller,
-                    args[1].as_str(),
-                    args[2].clone(),
-                ));
-            }
-            "SendMessageToAll" if args.len() >= 2 => {
-                self.pending_msgs
-                    .push_back((None, caller, args[0].as_str(), args[1].clone()));
-            }
-            _ => {}
+        if self.trace {
+            let arg_list: Vec<String> = args.iter().map(|v| format!("{v}")).collect();
+            self.log
+                .push(format!("[{caller:#x}] {name}({})", arg_list.join(", ")));
         }
-        self.stub.call_native(caller, name, args, sig)
+        self.inner.call_native(caller, name, args, sig)
     }
 }
 
@@ -85,10 +66,11 @@ fn run_script(
     sx: &SxScript,
     start_fn: Option<&str>,
     frames: usize,
-    host: &mut LocalMsgHost,
+    host: &mut TraceWorldHost,
 ) -> (ExecState, Option<mtr_vm::VmFault>, usize, usize) {
     let mut world = ScriptWorld::default();
     let h = world.spawn(name, sx);
+    host.inner.register_actor(h, name, [0.0, 0.0, 0.0]);
     if let Some(fname) = start_fn {
         if let Some(entry) = world.instances[0].function_entry(fname) {
             world.instances[0].start_at(entry, fname, &[]);
@@ -97,18 +79,9 @@ fn run_script(
     let mut first_fault = None;
     for frame in 0..=frames {
         let dt = if frame == 0 { 0.0 } else { 1.0 / 30.0 };
+        host.inner.advance(dt);
         let faults = world.step_all(dt, 50_000, host);
-        for (inst_h, msg, func) in host.pending_routes.drain(..) {
-            if let Some(inst) = world.instances.iter_mut().find(|i| i.self_handle == inst_h) {
-                inst.add_route(msg, func);
-            }
-        }
-        while let Some((target, sender, msg, data)) = host.pending_msgs.pop_front() {
-            match target {
-                Some(t) => world.send_to_actor(t, sender, msg, data),
-                None => world.send_to_all(sender, msg, data),
-            }
-        }
+        let _actions = host.inner.apply_to_world(&mut world);
         if first_fault.is_none() && !faults.is_empty() {
             first_fault = faults.into_iter().next();
             break;
@@ -116,7 +89,6 @@ fn run_script(
         if world.instances[0].state == ExecState::Finished && world.queue.is_empty() {
             break;
         }
-        let _ = h;
     }
     let inst = &world.instances[0];
     (
@@ -137,7 +109,7 @@ pub fn run(cmd: VmCmd) -> Result<()> {
         } => {
             let bytes = read_file(&file)?;
             let sx = SxScript::parse(&bytes)?;
-            let mut host = LocalMsgHost::new(trace);
+            let mut host = TraceWorldHost::new(trace);
             let name = file
                 .file_name()
                 .unwrap_or_default()
@@ -146,14 +118,15 @@ pub fn run(cmd: VmCmd) -> Result<()> {
             let (state, fault, approx, steps) =
                 run_script(&name, &sx, function.as_deref(), frames, &mut host);
             if trace {
-                for line in &host.stub.log {
+                for line in &host.log {
                     println!("  {line}");
                 }
             }
+            let (real, stub, unknown) = host.inner.coverage();
+            let total = real + stub + unknown;
             println!(
-                "{name}: state={state:?}, steps={steps}, native_calls={} ({} distinct), approximate_ops={approx}",
-                host.stub.total_calls,
-                host.stub.calls.len()
+                "{name}: state={state:?}, steps={steps}, native_calls={total} ({} distinct, real={real}, stub={stub}, unknown={unknown}), approximate_ops={approx}",
+                host.inner.calls_by_name.len()
             );
             if let Some(f) = fault {
                 println!("  FAULT: {f}");
@@ -164,7 +137,7 @@ pub fn run(cmd: VmCmd) -> Result<()> {
             collect_ext(&dir, "sx", &mut sx_files)?;
             sx_files.sort();
 
-            let mut host = LocalMsgHost::new(false);
+            let mut host = TraceWorldHost::new(false);
             let (mut finished, mut suspended, mut faulted) = (0usize, 0usize, 0usize);
             let mut approx_total = 0usize;
             let mut fault_kinds: BTreeMap<String, usize> = BTreeMap::new();
@@ -206,10 +179,11 @@ pub fn run(cmd: VmCmd) -> Result<()> {
                 "{} scripts: {clean} clean ({finished} finished, {suspended} running), {faulted} problems",
                 sx_files.len()
             );
+            let (real, stub, unknown) = host.inner.coverage();
+            let total = real + stub + unknown;
             println!(
-                "natives called: {} ({} distinct), approximate_ops: {approx_total}",
-                host.stub.total_calls,
-                host.stub.calls.len()
+                "natives called: {total} ({} distinct; real={real}, stub={stub}, unknown={unknown}), approximate_ops: {approx_total}",
+                host.inner.calls_by_name.len()
             );
             if !fault_kinds.is_empty() {
                 println!(
