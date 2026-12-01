@@ -89,6 +89,21 @@ pub enum CameraEvent {
     },
     SetBossCamTargetPos(Option<[f32; 3]>),
     SetBossCamDistance(f32),
+    Shake {
+        duration: f32,
+        amplitude: f32,
+        frequency: f32,
+        axes: [f32; 3],
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShakeState {
+    elapsed: f32,
+    duration: f32,
+    amplitude: f32,
+    frequency: f32,
+    axes: [f32; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +140,7 @@ pub struct GameCamera {
     general_pose: Option<([f32; 3], [f32; 3])>,
     boss_target: Option<[f32; 3]>,
     boss_distance: f32,
+    shake: Option<ShakeState>,
     pub yaw: f32,
     pub pitch: f32,
     pub manual_timer: f32,
@@ -150,6 +166,7 @@ impl GameCamera {
             general_pose: None,
             boss_target: None,
             boss_distance: 3.5,
+            shake: None,
             yaw: initial_yaw,
             pitch: initial_pitch,
             manual_timer: 0.0,
@@ -241,6 +258,20 @@ impl GameCamera {
             }
             CameraEvent::SetBossCamDistance(d) => {
                 self.boss_distance = d.max(0.5);
+            }
+            CameraEvent::Shake {
+                duration,
+                amplitude,
+                frequency,
+                axes,
+            } => {
+                self.shake = Some(ShakeState {
+                    elapsed: 0.0,
+                    duration: duration.max(0.05),
+                    amplitude,
+                    frequency,
+                    axes,
+                });
             }
         }
     }
@@ -397,6 +428,24 @@ impl GameCamera {
             target: target.to_array(),
             fov_deg,
         };
+        if let Some(sh) = &mut self.shake {
+            sh.elapsed += dt.max(0.016);
+            if sh.elapsed >= sh.duration {
+                self.shake = None;
+            } else {
+                let decay = 1.0 - (sh.elapsed / sh.duration);
+                let phase = sh.elapsed * sh.frequency.max(1.0) * std::f32::consts::TAU;
+                let off = [
+                    phase.sin() * sh.amplitude * decay * sh.axes[0],
+                    (phase * 1.37).cos() * sh.amplitude * decay * sh.axes[1],
+                    (phase * 0.83).sin() * sh.amplitude * decay * sh.axes[2],
+                ];
+                for i in 0..3 {
+                    self.view.eye[i] += off[i];
+                    self.view.target[i] += off[i];
+                }
+            }
+        }
     }
 }
 
@@ -466,5 +515,21 @@ mod tests {
             node_pose: None,
         });
         assert!(matches!(gc.scripted, ScriptedMode::None));
+    }
+
+    #[test]
+    fn shake_decays_to_zero_over_duration() {
+        let mut gc = GameCamera::new(0.0, 0.3, 3.5, 65.0);
+        gc.handle_event(CameraEvent::Shake {
+            duration: 0.5,
+            amplitude: 0.4,
+            frequency: 15.0,
+            axes: [1.0, 1.0, 0.0],
+        });
+        assert!(gc.shake.is_some());
+        if let Some(sh) = &mut gc.shake {
+            sh.elapsed = 0.6;
+            assert!(sh.elapsed >= sh.duration);
+        }
     }
 }

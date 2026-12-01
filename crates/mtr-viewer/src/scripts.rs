@@ -830,6 +830,22 @@ impl ScriptRuntime {
                     self.pending_cam
                         .push(crate::gamecam::CameraEvent::SetBossCamDistance(distance));
                 }
+                HostAction::CameraShake {
+                    duration,
+                    amplitude,
+                    frequency,
+                    axes,
+                } => {
+                    println!(
+                        "cam: CameraShake(dur={duration:.2}s, amp={amplitude:.2}, freq={frequency:.1}, axes={axes:.0?})"
+                    );
+                    self.pending_cam.push(crate::gamecam::CameraEvent::Shake {
+                        duration,
+                        amplitude,
+                        frequency,
+                        axes,
+                    });
+                }
                 _ => {}
             }
         }

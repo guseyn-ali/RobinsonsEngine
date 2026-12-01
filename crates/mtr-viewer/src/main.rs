@@ -768,6 +768,10 @@ fn screenshot(
             }
             if let Some(g) = gc.as_mut() {
                 g.step(1.0 / 60.0, p, r.look.fov);
+                if let Some(s) = scripts.as_mut() {
+                    let v = g.view();
+                    s.host.set_camera_pose(v.eye, v.target);
+                }
             }
         }
         if !pickups.is_empty() {
@@ -1284,6 +1288,10 @@ impl ApplicationHandler for App {
                         self.gamecam.yaw = s.camera.yaw;
                         self.gamecam.pitch = s.camera.pitch;
                         self.gamecam.step(dt, p, s.renderer.look.fov);
+                        if let Some(sc) = &mut self.scripts {
+                            let v = self.gamecam.view();
+                            sc.host.set_camera_pose(v.eye, v.target);
+                        }
                     }
                     _ => s.camera.fly(&s.keys, dt),
                 }

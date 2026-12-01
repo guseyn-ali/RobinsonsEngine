@@ -204,6 +204,12 @@ pub enum HostAction {
     SetBossCamDistance {
         distance: f32,
     },
+    CameraShake {
+        duration: f32,
+        amplitude: f32,
+        frequency: f32,
+        axes: [f32; 3],
+    },
 }
 
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
@@ -243,6 +249,9 @@ pub struct WorldHost {
     teleporter_items: Vec<(i32, bool)>,
     pub paths: Vec<mtr_formats::campath::PathSpline>,
     pub path_followers: BTreeMap<u32, PathFollowerState>,
+    pub camera_eye: [f32; 3],
+    pub camera_target: [f32; 3],
+    pub camera_facing: [f32; 3],
 }
 
 impl Default for WorldHost {
@@ -282,7 +291,24 @@ impl WorldHost {
             teleporter_items: Vec::new(),
             paths: Vec::new(),
             path_followers: BTreeMap::new(),
+            camera_eye: [0.0, 2.0, -3.5],
+            camera_target: [0.0, 1.0, 0.0],
+            camera_facing: [0.0, 0.0, 1.0],
         }
+    }
+
+    pub fn set_camera_pose(&mut self, eye: [f32; 3], target: [f32; 3]) {
+        self.camera_eye = eye;
+        self.camera_target = target;
+        let dx = target[0] - eye[0];
+        let dy = target[1] - eye[1];
+        let dz = target[2] - eye[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        self.camera_facing = if len > 1e-6 {
+            [dx / len, dy / len, dz / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
     }
 
     pub fn load_paths(&mut self, paths: Vec<mtr_formats::campath::PathSpline>) {
@@ -1638,6 +1664,73 @@ impl Host for WorldHost {
                 let target = args.get(1).map(Value::as_handle).unwrap_or(0);
                 self.pending_actions
                     .push(HostAction::SetBossCamTarget { target });
+                Vec::new()
+            }
+            "CameraGetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                vec![
+                    Value::Float(self.camera_eye[0]),
+                    Value::Float(self.camera_eye[1]),
+                    Value::Float(self.camera_eye[2]),
+                ]
+            }
+            "CameraGetFacingVector" => {
+                self.record_call(name, ImplKind::Real);
+                vec![
+                    Value::Float(self.camera_facing[0]),
+                    Value::Float(self.camera_facing[1]),
+                    Value::Float(self.camera_facing[2]),
+                ]
+            }
+            "CameraGetFocalPoint" => {
+                self.record_call(name, ImplKind::Real);
+                vec![
+                    Value::Float(self.camera_target[0]),
+                    Value::Float(self.camera_target[1]),
+                    Value::Float(self.camera_target[2]),
+                ]
+            }
+            "CameraShake" => {
+                self.record_call(name, ImplKind::Real);
+                let duration = args.first().map(Value::as_f32).unwrap_or(0.3).max(0.1);
+                let amplitude = args.get(1).map(Value::as_f32).unwrap_or(0.2);
+                let frequency = args.get(2).map(Value::as_f32).unwrap_or(15.0);
+                let axes = [
+                    if args.get(3).map(Value::as_f32).unwrap_or(1.0) != 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if args.get(4).map(Value::as_f32).unwrap_or(1.0) != 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if args.get(5).map(Value::as_f32).unwrap_or(1.0) != 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ];
+                self.pending_actions.push(HostAction::CameraShake {
+                    duration,
+                    amplitude,
+                    frequency,
+                    axes,
+                });
+                Vec::new()
+            }
+            "CameraShakeSimple" => {
+                self.record_call(name, ImplKind::Real);
+                let duration = args.first().map(Value::as_f32).unwrap_or(0.3).max(0.1);
+                let amplitude = args.get(1).map(Value::as_f32).unwrap_or(0.2);
+                let frequency = args.get(2).map(Value::as_f32).unwrap_or(20.0);
+                self.pending_actions.push(HostAction::CameraShake {
+                    duration,
+                    amplitude,
+                    frequency,
+                    axes: [1.0, 1.0, 1.0],
+                });
                 Vec::new()
             }
             "CameraSetBossCamSourceDistance" => {
@@ -3141,5 +3234,64 @@ mod tests {
             a,
             HostAction::SetMainCamera { name } if name == "General"
         )));
+    }
+
+    #[test]
+    fn camera_queries_and_shake_work() {
+        let mut host = WorldHost::new("test");
+        host.set_camera_pose([1.0, 2.0, 3.0], [1.0, 2.0, 13.0]);
+        let pos = host
+            .call_native(
+                1,
+                "CameraGetPosition",
+                &[],
+                &signature("CameraGetPosition", 3),
+            )
+            .unwrap();
+        assert_eq!(
+            pos,
+            vec![Value::Float(1.0), Value::Float(2.0), Value::Float(3.0)]
+        );
+        let fwd = host
+            .call_native(
+                1,
+                "CameraGetFacingVector",
+                &[],
+                &signature("CameraGetFacingVector", 3),
+            )
+            .unwrap();
+        assert_eq!(
+            fwd,
+            vec![Value::Float(0.0), Value::Float(0.0), Value::Float(1.0)]
+        );
+
+        host.call_native(
+            1,
+            "CameraShake",
+            &[
+                Value::Float(0.3),
+                Value::Float(0.5),
+                Value::Float(12.0),
+                Value::Int(1),
+                Value::Int(0),
+                Value::Int(1),
+            ],
+            &signature("CameraShake", -6),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "CameraShakeSimple",
+            &[Value::Float(0.2), Value::Float(0.4), Value::Float(20.0)],
+            &signature("CameraShakeSimple", -3),
+        )
+        .unwrap();
+        assert_eq!(
+            host.pending_actions
+                .iter()
+                .filter(|a| matches!(a, HostAction::CameraShake { .. }))
+                .count(),
+            2
+        );
     }
 }
