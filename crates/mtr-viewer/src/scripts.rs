@@ -797,6 +797,39 @@ impl ScriptRuntime {
                             });
                     }
                 }
+                HostAction::SetMainCamera { name } => {
+                    println!("cam: SetMainCameraByName({name:?})");
+                    let node_pose = self
+                        .host
+                        .actors
+                        .values()
+                        .find(|a| a.name.eq_ignore_ascii_case(&name))
+                        .map(|a| {
+                            let eye = a.position;
+                            let fwd = a.facing;
+                            (eye, [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]])
+                        });
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetMainCamera { name, node_pose });
+                }
+                HostAction::SetGeneralCam { eye, target } => {
+                    println!(
+                        "cam: SetGeneralCamPositionAndTarget(eye={eye:.2?}, target={target:.2?})"
+                    );
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetGeneralCam { eye, target });
+                }
+                HostAction::SetBossCamTarget { target } => {
+                    let pos = self.host.actors.get(&target).map(|a| a.position);
+                    println!("cam: CameraSetBossCamTarget(handle={target}, pos={pos:.2?})");
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetBossCamTargetPos(pos));
+                }
+                HostAction::SetBossCamDistance { distance } => {
+                    println!("cam: CameraSetBossCamSourceDistance({distance:.2})");
+                    self.pending_cam
+                        .push(crate::gamecam::CameraEvent::SetBossCamDistance(distance));
+                }
                 _ => {}
             }
         }

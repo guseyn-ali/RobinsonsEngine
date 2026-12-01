@@ -79,6 +79,24 @@ pub enum CameraEvent {
     },
     #[allow(dead_code)]
     PathCamClear,
+    SetMainCamera {
+        name: String,
+        node_pose: Option<([f32; 3], [f32; 3])>,
+    },
+    SetGeneralCam {
+        eye: [f32; 3],
+        target: [f32; 3],
+    },
+    SetBossCamTargetPos(Option<[f32; 3]>),
+    SetBossCamDistance(f32),
+}
+
+#[derive(Debug, Clone)]
+enum ScriptedMode {
+    None,
+    General { eye: [f32; 3], target: [f32; 3] },
+    Named { eye: [f32; 3], target: [f32; 3] },
+    Boss,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +121,10 @@ pub struct GameCamera {
     sticky_follow: Option<FollowSettings>,
     active_volumes: Vec<ActiveVolume>,
     path_cam: Option<PathCamState>,
+    scripted: ScriptedMode,
+    general_pose: Option<([f32; 3], [f32; 3])>,
+    boss_target: Option<[f32; 3]>,
+    boss_distance: f32,
     pub yaw: f32,
     pub pitch: f32,
     pub manual_timer: f32,
@@ -124,6 +146,10 @@ impl GameCamera {
             sticky_follow: None,
             active_volumes: Vec::new(),
             path_cam: None,
+            scripted: ScriptedMode::None,
+            general_pose: None,
+            boss_target: None,
+            boss_distance: 3.5,
             yaw: initial_yaw,
             pitch: initial_pitch,
             manual_timer: 0.0,
@@ -189,6 +215,33 @@ impl GameCamera {
             CameraEvent::PathCamClear => {
                 self.path_cam = None;
             }
+            CameraEvent::SetMainCamera { name, node_pose } => {
+                let low = name.to_ascii_lowercase();
+                if low == "tether" || low.is_empty() {
+                    self.scripted = ScriptedMode::None;
+                } else if low == "general" {
+                    let (eye, target) = self
+                        .general_pose
+                        .unwrap_or((self.view.eye, self.view.target));
+                    self.scripted = ScriptedMode::General { eye, target };
+                } else if low == "bosscamera" {
+                    self.scripted = ScriptedMode::Boss;
+                } else if let Some((eye, target)) = node_pose {
+                    self.scripted = ScriptedMode::Named { eye, target };
+                }
+            }
+            CameraEvent::SetGeneralCam { eye, target } => {
+                self.general_pose = Some((eye, target));
+                if matches!(self.scripted, ScriptedMode::General { .. }) {
+                    self.scripted = ScriptedMode::General { eye, target };
+                }
+            }
+            CameraEvent::SetBossCamTargetPos(pos) => {
+                self.boss_target = pos;
+            }
+            CameraEvent::SetBossCamDistance(d) => {
+                self.boss_distance = d.max(0.5);
+            }
         }
     }
 
@@ -241,8 +294,37 @@ impl GameCamera {
         self.manual_timer = 0.0;
     }
 
-    /// Advance the active camera (path camera if active, otherwise follow camera) by `dt` seconds.
+    /// Advance the active camera (path, scripted, or follow) by `dt` seconds.
     pub fn step(&mut self, dt: f32, play: &Play, fov_deg: f32) {
+        match self.scripted {
+            ScriptedMode::General { eye, target } | ScriptedMode::Named { eye, target } => {
+                self.view = CamView {
+                    eye,
+                    target,
+                    fov_deg,
+                };
+                return;
+            }
+            ScriptedMode::Boss => {
+                let focus = play.focus();
+                let target = self.boss_target.map(Vec3::from).unwrap_or(focus);
+                let dir = (target - focus).normalize_or_zero();
+                let back = if dir.length_squared() > 1e-6 {
+                    dir
+                } else {
+                    forward_from_yaw_pitch(self.yaw, 0.0)
+                };
+                let wanted = focus - back * self.boss_distance + Vec3::Y * 1.4;
+                let eye = pull_in_eye(focus, wanted, |a, b| play.world.ray(a, b));
+                self.view = CamView {
+                    eye: eye.to_array(),
+                    target: target.to_array(),
+                    fov_deg,
+                };
+                return;
+            }
+            ScriptedMode::None => {}
+        }
         if let Some(pc) = &mut self.path_cam {
             let target = pc
                 .target_point
@@ -365,5 +447,24 @@ mod tests {
         assert!((gc.yaw - 1.2).abs() < 1e-6);
         assert!((gc.pitch - 0.3).abs() < 1e-6);
         assert_eq!(gc.manual_timer, 0.0);
+    }
+
+    #[test]
+    fn scripted_camera_switches_and_restores_to_tether() {
+        let mut gc = GameCamera::new(0.0, 0.3, 3.5, 65.0);
+        gc.handle_event(CameraEvent::SetGeneralCam {
+            eye: [1.0, 2.0, 3.0],
+            target: [4.0, 5.0, 6.0],
+        });
+        gc.handle_event(CameraEvent::SetMainCamera {
+            name: "General".into(),
+            node_pose: None,
+        });
+        assert!(matches!(gc.scripted, ScriptedMode::General { .. }));
+        gc.handle_event(CameraEvent::SetMainCamera {
+            name: "Tether".into(),
+            node_pose: None,
+        });
+        assert!(matches!(gc.scripted, ScriptedMode::None));
     }
 }

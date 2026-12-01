@@ -191,6 +191,19 @@ pub enum HostAction {
         target_point: Option<[f32; 3]>,
         time_active: Option<f32>,
     },
+    SetMainCamera {
+        name: String,
+    },
+    SetGeneralCam {
+        eye: [f32; 3],
+        target: [f32; 3],
+    },
+    SetBossCamTarget {
+        target: u32,
+    },
+    SetBossCamDistance {
+        distance: f32,
+    },
 }
 
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
@@ -1603,6 +1616,35 @@ impl Host for WorldHost {
             | "SetPathCamTargetingBehavior"
             | "SetPathTextMessage" => {
                 self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
+            "SetMainCameraByName" => {
+                self.record_call(name, ImplKind::Real);
+                let cam_name = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.pending_actions
+                    .push(HostAction::SetMainCamera { name: cam_name });
+                Vec::new()
+            }
+            "SetGeneralCamPositionAndTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let eye = read_vec3(args, 2);
+                let target = read_vec3(args, 5);
+                self.pending_actions
+                    .push(HostAction::SetGeneralCam { eye, target });
+                Vec::new()
+            }
+            "CameraSetBossCamTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let target = args.get(1).map(Value::as_handle).unwrap_or(0);
+                self.pending_actions
+                    .push(HostAction::SetBossCamTarget { target });
+                Vec::new()
+            }
+            "CameraSetBossCamSourceDistance" => {
+                self.record_call(name, ImplKind::Real);
+                let distance = args.get(1).map(Value::as_f32).unwrap_or(3.5);
+                self.pending_actions
+                    .push(HostAction::SetBossCamDistance { distance });
                 Vec::new()
             }
             "MoveToPoint" => {
@@ -3040,5 +3082,64 @@ mod tests {
             .as_f32();
         assert!((d - 3.0).abs() < 0.05);
         assert!((host.actors[&1].position[0] - 3.0).abs() < 0.15);
+    }
+
+    #[test]
+    fn scripted_camera_natives_emit_actions() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "boss", [10.0, 2.0, 3.0]);
+        host.call_native(
+            1,
+            "SetGeneralCamPositionAndTarget",
+            &[
+                Value::Int(0),
+                Value::Str("General".into()),
+                Value::Float(1.0),
+                Value::Float(2.0),
+                Value::Float(3.0),
+                Value::Float(4.0),
+                Value::Float(5.0),
+                Value::Float(6.0),
+            ],
+            &signature("SetGeneralCamPositionAndTarget", -8),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "CameraSetBossCamTarget",
+            &[Value::Int(0), Value::Handle(1)],
+            &signature("CameraSetBossCamTarget", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "CameraSetBossCamSourceDistance",
+            &[Value::Int(0), Value::Float(4.5)],
+            &signature("CameraSetBossCamSourceDistance", -2),
+        )
+        .unwrap();
+        host.call_native(
+            1,
+            "SetMainCameraByName",
+            &[Value::Int(0), Value::Str("General".into())],
+            &signature("SetMainCameraByName", -2),
+        )
+        .unwrap();
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::SetGeneralCam { eye, target } if *eye == [1.0, 2.0, 3.0] && *target == [4.0, 5.0, 6.0]
+        )));
+        assert!(host
+            .pending_actions
+            .iter()
+            .any(|a| matches!(a, HostAction::SetBossCamTarget { target: 1 })));
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::SetBossCamDistance { distance } if (*distance - 4.5).abs() < 1e-6
+        )));
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::SetMainCamera { name } if name == "General"
+        )));
     }
 }
