@@ -40,18 +40,54 @@ pub fn pickup_kind(model: &str) -> Option<String> {
 }
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        })
+}
+
+fn load_pickup_model(root: &Path, model: &str) -> Option<Rc<Scene>> {
+    let rel = model.replace('\\', "/");
+    let (dir, file) = rel.rsplit_once('/').unwrap_or(("", &rel));
+    let file = if file.to_ascii_lowercase().ends_with(".dbl") {
+        file.to_string()
+    } else {
+        format!("{file}.dbl")
+    };
+    let path = find_file(&root.join("data_dx").join(dir), &file);
+    path.and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| Scene::load(&b, None, None).ok())
+        .map(Rc::new)
+}
+
+/// Spawns one dynamic pickup (e.g. from `.AP` `spawnPickups`).
+pub fn spawn_pickup(
+    root: &Path,
+    node: &str,
+    model: &str,
+    pickup_type: &str,
+    pos: [f32; 3],
+    phase: f32,
+) -> Option<Pickup> {
+    let scene = load_pickup_model(root, model)?;
+    let kind = pickup_kind(model).unwrap_or_else(|| pickup_type.to_ascii_lowercase());
+    Some(Pickup {
+        node: node.to_owned(),
+        kind,
+        pos,
+        scene,
+        taken: false,
+        phase,
     })
 }
 
 /// Loads every pickup a level places. Returns the pickups and notes about files that could
 /// not be loaded.
-pub fn load_pickups(
-    root: &Path,
-    placeholders: &[Placeholder],
-) -> (Vec<Pickup>, Vec<String>) {
+pub fn load_pickups(root: &Path, placeholders: &[Placeholder]) -> (Vec<Pickup>, Vec<String>) {
     let mut notes = Vec::new();
     let mut models: BTreeMap<String, Option<Rc<Scene>>> = BTreeMap::new();
     let mut out = Vec::new();
@@ -68,22 +104,11 @@ pub fn load_pickups(
         let scene = models
             .entry(model.to_ascii_lowercase())
             .or_insert_with(|| {
-                let rel = model.replace('\\', "/");
-                let (dir, file) = rel.rsplit_once('/').unwrap_or(("", &rel));
-                let file = if file.to_ascii_lowercase().ends_with(".dbl") {
-                    file.to_string()
-                } else {
-                    format!("{file}.dbl")
-                };
-                let path = find_file(&root.join("data_dx").join(dir), &file);
-                let scene = path
-                    .and_then(|p| std::fs::read(p).ok())
-                    .and_then(|b| Scene::load(&b, None, None).ok())
-                    .map(Rc::new);
-                if scene.is_none() {
+                let s = load_pickup_model(root, model);
+                if s.is_none() {
                     notes.push(format!("{model}: pickup model not found or unreadable"));
                 }
-                scene
+                s
             })
             .clone();
         if let Some(scene) = scene {
@@ -162,9 +187,18 @@ mod tests {
 
     #[test]
     fn kinds_come_from_the_file_name() {
-        assert_eq!(pickup_kind("objects/pickup_battery.dbl").as_deref(), Some("battery"));
-        assert_eq!(pickup_kind("objects/Pickup_ConceptArt").as_deref(), Some("conceptart"));
-        assert_eq!(pickup_kind("objects\\pickup_disassembler.dbl").as_deref(), Some("disassembler"));
+        assert_eq!(
+            pickup_kind("objects/pickup_battery.dbl").as_deref(),
+            Some("battery")
+        );
+        assert_eq!(
+            pickup_kind("objects/Pickup_ConceptArt").as_deref(),
+            Some("conceptart")
+        );
+        assert_eq!(
+            pickup_kind("objects\\pickup_disassembler.dbl").as_deref(),
+            Some("disassembler")
+        );
         assert_eq!(pickup_kind("objects/HavocGloveSeal.dbl"), None);
         assert_eq!(pickup_kind("characters/GrandpaBud_low.dbl"), None);
     }

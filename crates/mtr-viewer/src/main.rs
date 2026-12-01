@@ -632,6 +632,13 @@ fn screenshot(
     r.show_collision = cli.collision;
     r.update_vertices(&scene.posed_vertices(clip, cli.time));
     upload_movers(&mut r, cast, &pickups);
+    if let Some(s) = scripts.as_mut() {
+        if let Some(root) = music::game_root(&cli.file) {
+            if s.take_spawned_pickups(&root, &mut pickups) {
+                upload_movers(&mut r, cast, &pickups);
+            }
+        }
+    }
     let mut cam = Camera::frame(scene, cli);
     if let Some(p) = play.as_mut() {
         // Simulate holding W (and Shift) at 60 Hz, camera behind Wilbur.
@@ -647,7 +654,11 @@ fn screenshot(
         let mut got = 0;
         for _ in 0..steps {
             p.step(1.0 / 60.0, intent_from_keys(&keys, &cam));
-            got += pickups::collect(&mut pickups, p.player.pos).len();
+            let collected = pickups::collect(&mut pickups, p.player.pos);
+            for (kind, node) in &collected {
+                println!("collected pickup: {kind} ({node})");
+            }
+            got += collected.len();
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
                 if let Some(respawn) = s.pending_respawn.take() {
@@ -678,6 +689,11 @@ fn screenshot(
         cam.pos = p.camera_position(cam.forward(), cli.zoom.unwrap_or(ORBIT_DISTANCE));
     }
     if let Some(s) = scripts.as_mut() {
+        if let Some(root) = music::game_root(&cli.file) {
+            if s.take_spawned_pickups(&root, &mut pickups) {
+                upload_movers(&mut r, cast, &pickups);
+            }
+        }
         s.sync_scene(&mut r, scene, play.as_mut());
         println!("{}", s.summary());
     }
@@ -964,6 +980,11 @@ impl ApplicationHandler for App {
                         Some(s.camera.pos.to_array())
                     };
                     sc.step(dt, ppos, &mut self.cast);
+                    if let Some(root) = music::game_root(&self.cli.file) {
+                        if sc.take_spawned_pickups(&root, &mut self.pickups) {
+                            upload_movers(&mut s.renderer, &self.cast, &self.pickups);
+                        }
+                    }
                     sc.sync_scene(&mut s.renderer, &self.scene, self.play.as_mut());
                     if let Some((target_level, warp_point)) = sc.pending_warp.take() {
                         if let Some(next_dbl) =
@@ -1016,7 +1037,8 @@ impl ApplicationHandler for App {
                     Some(p) if !self.fly => {
                         let intent = intent_from_keys(&s.keys, &s.camera);
                         p.step(dt, intent);
-                        for (kind, _) in pickups::collect(&mut self.pickups, p.player.pos) {
+                        for (kind, node) in pickups::collect(&mut self.pickups, p.player.pos) {
+                            println!("collected pickup: {kind} ({node})");
                             let n = self.collected.entry(kind.clone()).or_default();
                             *n += 1;
                             let left = self

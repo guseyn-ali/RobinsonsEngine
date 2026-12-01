@@ -152,6 +152,13 @@ pub enum HostAction {
     SetCheckpoint {
         pos: [f32; 3],
     },
+    SpawnPickups {
+        actor: u32,
+        position: [f32; 3],
+        model: String,
+        pickup_type: String,
+        count: usize,
+    },
 }
 
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
@@ -519,6 +526,44 @@ impl WorldHost {
                 true
             }
             "overrideobb" | "setsurfacetype" => true,
+            "spawnpickups" => {
+                let model = cmd
+                    .str("spawned/model_name")
+                    .or_else(|| cmd.str("spawned/inventoryname"))
+                    .unwrap_or("objects/pickup_battery.dbl")
+                    .to_owned();
+                let pickup_type = cmd
+                    .str("spawned/pickuptype")
+                    .unwrap_or("battery")
+                    .to_owned();
+                let count = cmd.i32("ai/nnumpickups").unwrap_or(1).clamp(1, 16) as usize;
+                let has_offset = cmd.bool("hasoffset").unwrap_or(false);
+                let off = if has_offset {
+                    [
+                        cmd.f32("posx").unwrap_or(0.0),
+                        cmd.f32("posy").unwrap_or(0.0),
+                        cmd.f32("posz").unwrap_or(0.0),
+                    ]
+                } else {
+                    [0.0; 3]
+                };
+                for t in targets {
+                    let base_pos = self.actors.get(&t).map(|a| a.position).unwrap_or([0.0; 3]);
+                    let pos = [
+                        base_pos[0] + off[0],
+                        base_pos[1] + off[1],
+                        base_pos[2] + off[2],
+                    ];
+                    self.pending_actions.push(HostAction::SpawnPickups {
+                        actor: t,
+                        position: pos,
+                        model: model.clone(),
+                        pickup_type: pickup_type.clone(),
+                        count,
+                    });
+                }
+                true
+            }
             "none" => true,
             "sendmsg" => {
                 let msg = cmd.message.clone().unwrap_or_default();
@@ -606,7 +651,7 @@ impl WorldHost {
     }
 
     /// Lets `.AP` components react to a message (interactables + `eventN` `messageEvent`).
-    fn component_message(&mut self, target: Option<u32>, msg: &str) {
+    pub fn component_message(&mut self, target: Option<u32>, msg: &str) {
         self.message_serial += 1;
         self.seen_messages
             .insert(msg.to_ascii_lowercase(), self.message_serial);
@@ -2290,5 +2335,30 @@ mod tests {
         let mut world = ScriptWorld::default();
         let _actions = host.apply_to_world(&mut world);
         assert!(host.actors[&3].hidden);
+    }
+
+    #[test]
+    fn spawn_pickups_command_emits_action() {
+        let mut host = WorldHost::new("a1_subbasement2");
+        host.register_actor(1, "crate_obj", [3.0, 1.0, 4.0]);
+        let p: Vec<(String, String)> = [
+            ("deathcmd/commandType", "spawnPickups"),
+            ("deathcmd/spawned/model_name", "objects/pickup_battery.dbl"),
+            ("deathcmd/spawned/pickupType", "energy"),
+            ("deathcmd/ai/nNumPickups", "3"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(1, &p);
+        assert!(host.run_command_block(1, "deathcmd", 1));
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::SpawnPickups {
+                actor: 1,
+                count: 3,
+                ..
+            }
+        )));
     }
 }

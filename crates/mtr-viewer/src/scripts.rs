@@ -55,6 +55,7 @@ pub struct ScriptRuntime {
     pub checkpoint_pos: Option<[f32; 3]>,
     pub spawn_pos: [f32; 3],
     pub pending_respawn: Option<[f32; 3]>,
+    pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     last_warp_point: Option<String>,
     /// Debug key `L`: count Wilbur as standing inside this trigger for the given seconds, so
     /// trigger scripts that poll `TriggerBox_ActorCount` see him there.
@@ -321,6 +322,7 @@ impl ScriptRuntime {
             checkpoint_pos: None,
             spawn_pos,
             pending_respawn: None,
+            pending_pickups: Vec::new(),
             last_warp_point: None,
             forced_inside: None,
             logged_once: HashSet::new(),
@@ -571,6 +573,22 @@ impl ScriptRuntime {
                     println!("scripts: checkpoint set at {pos:.2?}");
                     self.checkpoint_pos = Some(pos);
                 }
+                HostAction::SpawnPickups {
+                    actor,
+                    position,
+                    model,
+                    pickup_type,
+                    count,
+                } => {
+                    let who = self
+                        .host
+                        .actors
+                        .get(&actor)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "actor".into());
+                    self.pending_pickups
+                        .push((who, model, pickup_type, position, count));
+                }
                 _ => {}
             }
         }
@@ -597,6 +615,48 @@ impl ScriptRuntime {
             a.position = dest;
         }
         self.pending_respawn = Some(dest);
+    }
+
+    pub fn take_spawned_pickups(
+        &mut self,
+        root: &Path,
+        pickups: &mut Vec<crate::pickups::Pickup>,
+    ) -> bool {
+        if self.pending_pickups.is_empty() {
+            return false;
+        }
+        let mut added = false;
+        for (who, model, ptype, pos, count) in self.pending_pickups.drain(..) {
+            let mut spawned = 0usize;
+            for i in 0..count {
+                let angle = (i as f32) * std::f32::consts::TAU / (count.max(1) as f32);
+                let r = if count > 1 { 0.8 } else { 0.0 };
+                let p = [
+                    pos[0] + r * angle.cos(),
+                    pos[1] + 0.5,
+                    pos[2] + r * angle.sin(),
+                ];
+                if let Some(pk) = crate::pickups::spawn_pickup(
+                    root,
+                    &format!("{who}_pickup_{i}"),
+                    &model,
+                    &ptype,
+                    p,
+                    i as f32 * 0.7,
+                ) {
+                    pickups.push(pk);
+                    spawned += 1;
+                    added = true;
+                }
+            }
+            if spawned > 0 {
+                println!(
+                    "scripts: SpawnPickups({who}) -> {spawned}x {ptype} ({model}) at [{:.2}, {:.2}, {:.2}]",
+                    pos[0], pos[1], pos[2]
+                );
+            }
+        }
+        added
     }
 
     pub fn sync_scene(
