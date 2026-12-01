@@ -159,6 +159,14 @@ impl SxFunction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarSymbol {
+    pub name: String,
+    pub kind: u16,
+    pub array_len: u16,
+    pub scope: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeImport {
     pub name: String,
     pub name_hash: u32,
@@ -173,6 +181,7 @@ pub struct SxScript {
     pub sections: Vec<SectionRange>,
     pub bytecode: Vec<u8>,
     pub scopes: Vec<ScopeEntry>,
+    pub vars: Vec<VarSymbol>,
     pub natives: Vec<NativeImport>,
     pub functions: Vec<SxFunction>,
     pub strings: Vec<String>,
@@ -481,6 +490,22 @@ impl SxScript {
             });
         }
 
+        let mut vars = Vec::with_capacity(table_4c_count as usize);
+        for i in 0..table_4c_count as usize {
+            let off = s4c + i * 12;
+            let sp = resolve_ptr(data, off, "var name")?;
+            let (name, _) = read_cstr(data, sp, "var name")?;
+            let kind = read_u16(data, off + 4)?;
+            let array_len = read_u16(data, off + 6)?;
+            let scope = read_u32(data, off + 8)? as i32;
+            vars.push(VarSymbol {
+                name,
+                kind,
+                array_len,
+                scope,
+            });
+        }
+
         let mut natives = Vec::with_capacity(table_54_count as usize);
         for i in 0..table_54_count as usize {
             let off = s54 + i * 16;
@@ -571,6 +596,7 @@ impl SxScript {
             sections,
             bytecode: data[s40..s44].to_vec(),
             scopes,
+            vars,
             natives,
             functions,
             strings,

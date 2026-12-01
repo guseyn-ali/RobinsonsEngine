@@ -134,7 +134,23 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                         .map_or("<oob>", |n| n.name.as_str());
                                     format!("{name} (#{idx})")
                                 }
-                                Operand::Word(w) => format!("{w:#x}"),
+                                Operand::Word(w) => {
+                                    if matches!(
+                                        ins.opcode,
+                                        0x0000 | 0x0001 | 0x0006 | 0x0007 | 0x0008 | 0x002A
+                                    ) {
+                                        let signed = w as i16;
+                                        if signed < 0 {
+                                            format!("slot_{signed}")
+                                        } else if let Some(v) = sx.vars.get(w as usize) {
+                                            format!("{} (#{w})", v.name)
+                                        } else {
+                                            format!("{w:#x} (<oob>)")
+                                        }
+                                    } else {
+                                        format!("{w:#x}")
+                                    }
+                                }
                             };
                             println!(
                                 "  {:<5}  {:<14}  {:<10}  {op_str}",
@@ -234,6 +250,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             let (mut jumps_total, mut jumps_in_fn, mut jumps_in_script) = (0usize, 0usize, 0usize);
             let (mut strs_total, mut strs_ok) = (0usize, 0usize);
             let (mut exts_total, mut exts_ok) = (0usize, 0usize);
+            let (mut vars_total, mut vars_ok, mut vars_neg) = (0usize, 0usize, 0usize);
             let (mut stack_ok, mut stack_total) = (0usize, 0usize);
             let mut native_deltas: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
             let (mut words_total, mut words_once) = (0usize, 0usize);
@@ -312,6 +329,31 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                                         fd.name,
                                                         sx.natives.len()
                                                     )),
+                                                }
+                                            }
+                                            Operand::Word(w)
+                                                if matches!(
+                                                    ins.opcode,
+                                                    0x0000
+                                                        | 0x0001
+                                                        | 0x0006
+                                                        | 0x0007
+                                                        | 0x0008
+                                                        | 0x002A
+                                                ) =>
+                                            {
+                                                vars_total += 1;
+                                                if (w as i16) < 0 {
+                                                    vars_ok += 1;
+                                                    vars_neg += 1;
+                                                } else if (w as usize) < sx.vars.len() {
+                                                    vars_ok += 1;
+                                                } else {
+                                                    problems.push(format!(
+                                                        "{rel} {}: var #{w} >= {}",
+                                                        fd.name,
+                                                        sx.vars.len()
+                                                    ));
                                                 }
                                             }
                                             _ => {}
@@ -410,7 +452,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             );
             let same_arity = native_deltas.values().filter(|s| s.len() == 1).count();
             println!(
-                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({same_arity}/{} natives consistent arity), stack: {stack_ok}/{stack_total} consistent, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
+                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({same_arity}/{} natives consistent arity), vars: {vars_ok}/{vars_total} valid ({vars_neg} negative slots), stack: {stack_ok}/{stack_total} consistent, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
                 native_deltas.len()
             );
             println!(

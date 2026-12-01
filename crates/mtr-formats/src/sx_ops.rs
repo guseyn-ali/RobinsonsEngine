@@ -542,6 +542,7 @@ mod tests {
             sections: vec![],
             bytecode: vec![],
             scopes: vec![],
+            vars: vec![],
             natives: vec![],
             functions: vec![],
             strings: vec![],
