@@ -810,15 +810,9 @@ impl ScriptRuntime {
                         .push(crate::gamecam::CameraEvent::SetMainCamera { name, node_pose });
                 }
                 HostAction::SetGeneralCam { eye, target } => {
-                    // Some level scripts set it every frame as Wilbur moves; log it again only
-                    // once the eye or target has moved more than 1 m since the last line.
-                    let far = |a: [f32; 3], b: [f32; 3]| {
-                        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() > 1.0
-                    };
-                    if self
-                        .last_general_cam
-                        .is_none_or(|(e, t)| far(e, eye) || far(t, target))
-                    {
+                    // Some level scripts (a2_prometheus.sx) set it every frame as Wilbur moves;
+                    // log the first call and then only a change of target.
+                    if self.last_general_cam.is_none_or(|(_, t)| t != target) {
                         self.last_general_cam = Some((eye, target));
                         println!(
                             "cam: SetGeneralCamPositionAndTarget(eye={eye:.2?}, target={target:.2?})"
