@@ -580,6 +580,17 @@ impl ScriptInstance {
                             )
                         })?;
                     self.stack.extend(results);
+                    if nat.name == "CallNamedFunction" {
+                        if let Some(fname) = args.first().map(Value::as_str) {
+                            if let Some(target) = self.function_entry(&fname) {
+                                self.frames.push(CallFrame {
+                                    function: fname,
+                                    return_pc: Some(next_pc),
+                                });
+                                self.pc = target;
+                            }
+                        }
+                    }
                 }
                 0x0029 | 0x002E => {
                     let frame = self.frames.pop();

@@ -615,6 +615,11 @@ impl Renderer {
         self.actor = self.upload_batches(&actor.batches, base);
     }
 
+    /// Clears all uploaded cast/pickup batches before re-uploading.
+    pub fn clear_cast(&mut self) {
+        self.cast.clear();
+    }
+
     /// Adds one level character. Its textures are uploaded unless `image_base` says where
     /// an earlier member using the same model put them; returns that base for reuse.
     pub fn add_cast_member(&mut self, model: &Scene, image_base: Option<usize>) -> usize {

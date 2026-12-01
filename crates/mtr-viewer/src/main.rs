@@ -516,6 +516,7 @@ fn load_level_cast(file: &Path, scene: &Scene) -> Vec<cast::CastMember> {
 
 /// Uploads the cast, sharing textures between members that use the same model.
 fn upload_cast(r: &mut gpu::Renderer, cast: &[cast::CastMember]) {
+    r.clear_cast();
     let mut bases: Vec<(*const Scene, usize)> = Vec::new();
     for m in cast {
         let key = std::rc::Rc::as_ptr(&m.scene);
@@ -627,7 +628,7 @@ fn screenshot(
     clip: Option<usize>,
     out: &PathBuf,
     mut play: Option<play::Play>,
-    cast: &mut [cast::CastMember],
+    cast: &mut Vec<cast::CastMember>,
     pickups: &[pickups::Pickup],
     mut scripts: Option<scripts::ScriptRuntime>,
 ) -> Result<()> {
@@ -642,7 +643,9 @@ fn screenshot(
     upload_movers(&mut r, cast, &pickups);
     if let Some(s) = scripts.as_mut() {
         if let Some(root) = music::game_root(&cli.file) {
-            if s.take_spawned_pickups(&root, &mut pickups) {
+            let mut changed = s.take_new_cast(&root, scene, cast);
+            changed |= s.take_spawned_pickups(&root, &mut pickups);
+            if changed {
                 upload_movers(&mut r, cast, &pickups);
             }
         }
@@ -717,7 +720,9 @@ fn screenshot(
             }
         }
         if let Some(root) = music::game_root(&cli.file) {
-            if s.take_spawned_pickups(&root, &mut pickups) {
+            let mut changed = s.take_new_cast(&root, scene, cast);
+            changed |= s.take_spawned_pickups(&root, &mut pickups);
+            if changed {
                 upload_movers(&mut r, cast, &pickups);
             }
         }
@@ -1022,7 +1027,9 @@ impl ApplicationHandler for App {
                         }
                     }
                     if let Some(root) = music::game_root(&self.cli.file) {
-                        if sc.take_spawned_pickups(&root, &mut self.pickups) {
+                        let mut changed = sc.take_new_cast(&root, &self.scene, &mut self.cast);
+                        changed |= sc.take_spawned_pickups(&root, &mut self.pickups);
+                        if changed {
                             upload_movers(&mut s.renderer, &self.cast, &self.pickups);
                         }
                     }

@@ -58,6 +58,8 @@ pub struct ScriptRuntime {
     pub pending_respawn_yaw: Option<f32>,
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
+    pub pending_cast: Vec<(String, String)>,
+    pending_motions: HashMap<String, (String, f32)>,
     last_warp_point: Option<String>,
     /// Debug key `L`: count Wilbur as standing inside this trigger for the given seconds, so
     /// trigger scripts that poll `TriggerBox_ActorCount` see him there.
@@ -327,6 +329,8 @@ impl ScriptRuntime {
             pending_respawn_yaw: None,
             pending_pickups: Vec::new(),
             pending_music: None,
+            pending_cast: Vec::new(),
+            pending_motions: HashMap::new(),
             last_warp_point: None,
             forced_inside: None,
             logged_once: HashSet::new(),
@@ -514,8 +518,16 @@ impl ScriptRuntime {
                         .get(&actor)
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
+                    let mut applied = false;
                     if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&who)) {
-                        m.set_motion(&action);
+                        if m.set_motion(&action) {
+                            m.start_time = Some(self.host.time);
+                        }
+                        applied = true;
+                    }
+                    if !applied {
+                        self.pending_motions
+                            .insert(who.to_ascii_lowercase(), (action.clone(), self.host.time));
                     }
                     self.log_once(
                         format!("action:{who}:{action}"),
@@ -529,8 +541,28 @@ impl ScriptRuntime {
                         .get(&actor)
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
+                    let mut applied = false;
                     if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&who)) {
-                        m.set_motion(&motion);
+                        if m.set_motion(&motion) {
+                            m.start_time = Some(self.host.time);
+                            let ml = motion.to_ascii_lowercase();
+                            m.looping =
+                                ml.contains("stance") || ml.contains("idle") || ml.contains("loop");
+                        }
+                        applied = true;
+                    }
+                    if !applied {
+                        self.pending_motions
+                            .insert(who.to_ascii_lowercase(), (motion.clone(), self.host.time));
+                    }
+                    let ml = motion.to_ascii_lowercase();
+                    if ml.contains("open") || ml.contains("close") || ml.contains("slam") {
+                        if let Some(&ni) = self.node_index_by_name.get(&who.to_ascii_lowercase()) {
+                            if let Some(slot) = self.node_collision_off.get_mut(ni) {
+                                *slot = ml.contains("open");
+                            }
+                            self.dirty_collision = true;
+                        }
                     }
                     self.log_once(
                         format!("motion:{who}:{motion}"),
@@ -544,6 +576,9 @@ impl ScriptRuntime {
                         .get(&actor)
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
+                    if !cast.iter().any(|m| m.node.eq_ignore_ascii_case(&who)) {
+                        self.pending_cast.push((who.clone(), mdb_path.clone()));
+                    }
                     self.log_once(
                         format!("loadmotion:{who}:{mdb_path}"),
                         format!("scripts: ActorLoadMotion({who}, {mdb_path:?})"),
@@ -636,6 +671,55 @@ impl ScriptRuntime {
             a.position = dest;
         }
         self.pending_respawn = Some(dest);
+    }
+
+    pub fn take_new_cast(
+        &mut self,
+        root: &Path,
+        scene: &scene::Scene,
+        cast: &mut Vec<cast::CastMember>,
+    ) -> bool {
+        if self.pending_cast.is_empty() {
+            return false;
+        }
+        let mut added = false;
+        for (who, mdb_path) in self.pending_cast.drain(..) {
+            if cast.iter().any(|m| m.node.eq_ignore_ascii_case(&who)) {
+                continue;
+            }
+            let Some(ph) = scene
+                .placeholders
+                .iter()
+                .find(|p| p.node.eq_ignore_ascii_case(&who))
+            else {
+                continue;
+            };
+            let facing = scene
+                .node_positions
+                .iter()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&who))
+                .map(|(_, _, f)| *f)
+                .unwrap_or(0.0);
+            if let Some(mut member) =
+                cast::load_prop_member(root, &ph.node, &ph.model, &mdb_path, ph.pos, facing)
+            {
+                if let Some((motion, t0)) = self.pending_motions.remove(&who.to_ascii_lowercase()) {
+                    if member.set_motion(&motion) {
+                        member.start_time = Some(t0);
+                        let ml = motion.to_ascii_lowercase();
+                        member.looping =
+                            ml.contains("stance") || ml.contains("idle") || ml.contains("loop");
+                    }
+                }
+                println!(
+                    "scripts: loaded prop anim {} ({} -> {})",
+                    who, ph.model, mdb_path
+                );
+                cast.push(member);
+                added = true;
+            }
+        }
+        added
     }
 
     pub fn take_spawned_pickups(

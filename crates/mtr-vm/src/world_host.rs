@@ -1764,7 +1764,7 @@ impl Host for WorldHost {
                     Value::Float(pos[2]),
                 ]
             }
-            "Teleporter_SkipIfCloseEnough" => {
+            "Teleporter_SkipIfCloseEnough" | "CallNamedFunction" | "ActorSetForceAnimation" => {
                 self.record_call(name, ImplKind::Real);
                 Vec::new()
             }

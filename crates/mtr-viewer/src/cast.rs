@@ -83,6 +83,8 @@ pub struct CastMember {
     /// Start offset so identical characters don't move in lockstep.
     phase: f32,
     pub hidden: bool,
+    pub looping: bool,
+    pub start_time: Option<f32>,
 }
 
 impl CastMember {
@@ -92,7 +94,12 @@ impl CastMember {
             return vec![Vec::new(); self.scene.batches.len()];
         }
         let end = self.clip.map_or(1.0, |c| self.scene.clip_end(c).max(1.0));
-        let t = (time * TICKS_PER_SECOND + self.phase) % end;
+        let t = match (self.start_time, self.looping) {
+            (Some(t0), true) => ((time - t0).max(0.0) * TICKS_PER_SECOND) % end,
+            (Some(t0), false) => ((time - t0).max(0.0) * TICKS_PER_SECOND).min(end),
+            (None, true) => (time * TICKS_PER_SECOND + self.phase) % end,
+            (None, false) => 0.0,
+        };
         place(
             self.scene.posed_vertices(self.clip, t),
             self.pos,
@@ -357,9 +364,61 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
             clip,
             phase: i as f32 * 37.0,
             hidden: false,
+            looping: true,
+            start_time: None,
         });
     }
     (cast, notes)
+}
+
+fn find_rel_ci(base: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for seg in rel.replace('\\', "/").split('/').filter(|s| !s.is_empty()) {
+        let found = std::fs::read_dir(&cur)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(seg))
+            })?;
+        cur = found;
+    }
+    cur.is_file().then_some(cur)
+}
+
+/// Loads one animated prop (`ActorLoadMotion`) from its placeholder `.dbl` and `.mdb`.
+pub fn load_prop_member(
+    root: &Path,
+    node: &str,
+    model_rel: &str,
+    mdb_rel: &str,
+    pos: [f32; 3],
+    facing: f32,
+) -> Option<CastMember> {
+    let dbl_path = find_rel_ci(&root.join("data_dx"), model_rel)?;
+    let mdb_path = find_rel_ci(&root.join("data"), mdb_rel)?;
+    let dbl_bytes = std::fs::read(&dbl_path).ok()?;
+    let mdb_bytes = std::fs::read(&mdb_path).ok()?;
+    let scene = Rc::new(Scene::load(&dbl_bytes, Some(&mdb_bytes), None).ok()?);
+    let clip = if !scene.clip_names().is_empty() {
+        Some(0)
+    } else {
+        None
+    };
+    Some(CastMember {
+        node: node.to_owned(),
+        model: model_rel.to_owned(),
+        anim_file: mdb_rel.to_owned(),
+        pos,
+        facing,
+        scene,
+        clip,
+        phase: 0.0,
+        hidden: false,
+        looping: false,
+        start_time: None,
+    })
 }
 
 #[cfg(test)]
