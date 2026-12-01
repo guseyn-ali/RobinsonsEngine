@@ -233,7 +233,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** blocked · **Depends:** F12, F14
 
 ### E11: Cutscene player
-- **Status:** open (F11 format done) · **Depends:** F11, F13 (only for Bink movies)
+- **Status:** in progress (E20) · **Depends:** F11, F13 (only for Bink movies)
 - **Goal:** play a `.cut` from `PlayCutScene`: camera from its curves/lens, characters from the
   cut's own animations, sounds and script messages at their times; check the camera curve
   channels (guessed 1–3 position, 4–6 rotation, 30 field of view) by eye.
@@ -290,3 +290,9 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Goal:** Replace the viewer's simple chase camera with the game's camera driven by camera volumes, camera paths (`0x203`/`0x210`), named camera actors, and camera/path natives; fix E18 review loose ends (`.dba` via `Dbl::parse`, magnifier model & empty sound name checks, house-style docs).
 - **Progress:** K1–K12 done (all 4 phases complete: E18 loose ends fixed, `mtr camera survey`, `0x210` B-spline basis verified, `Path_*`/`PathFollower_*` natives, `GameCamera` follow/volumes/path/scripted/queries/shake/controls/`--cam`, docs & final verification)
 - **K13 (Claude, review fixes):** `0x210` periodic flag decoded (43 closed paths had been evaluated with "degree 35"); exact `0x203`↔`0x210` check replaces the basis-comparison table; `PathFollower` loops on closed paths; `pathfollowercam.sx` cameras now start only on `ActorActivatePathFollowerCam`, stationary ones at their own node and path ones on their `path_name` curve (before, every `SetPathCam*` call put the camera on the level's first path); camera shake now applies on every camera mode, not just follow; screenshot mode applies camera events without `--walk`.
+
+### E20: Cutscene player + Prometheus arena camera
+- **Status:** in progress (Antigravity, branch ai/E20-cutscene-player) · **Size:** XL · **Depends:** E19, F11
+- **Touches:** `crates/mtr-viewer/src/{cutscene(new),main,scripts,gamecam,cast,sfx}.rs`, `crates/mtr-formats/src/cut.rs`, `crates/mtr-tool/src/cut.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/*`
+- **Goal:** `PlayCutScene("cutscene\\xxx.cut")` plays `.cut` cutscenes in `mtr-viewer` (camera curves, character `0x0100` animations at tracked positions, sounds and script messages at their times, restoring the game when done), plus fix the `a2_prometheus` General arena camera.
+- **Progress:** claiming card; saving baseline.
