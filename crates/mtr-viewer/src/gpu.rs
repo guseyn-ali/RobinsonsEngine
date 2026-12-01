@@ -119,6 +119,8 @@ pub struct Renderer {
     /// Batch indices in `batches` belonging to each `0x60` node.
     node_batches: Vec<Vec<usize>>,
     collision: Vec<GpuBatch>,
+    /// Trigger volume AABB boxes drawn in collision view (`C`), colour-coded by script type.
+    trigger_batches: Vec<GpuBatch>,
     /// The player model, drawn in both normal and collision views.
     actor: Vec<GpuBatch>,
     /// Level characters, every member's batches one after another.
@@ -333,6 +335,7 @@ impl Renderer {
             hidden_nodes: vec![false; scene.node_positions.len()],
             node_batches: vec![Vec::new(); scene.node_positions.len()],
             collision: Vec::new(),
+            trigger_batches: Vec::new(),
             actor: Vec::new(),
             cast: Vec::new(),
             show_collision: false,
@@ -424,6 +427,55 @@ impl Renderer {
                 node: b.node,
             })
             .collect()
+    }
+
+    pub fn set_trigger_volumes(&mut self, boxes: &[([f32; 3], [f32; 3], [f32; 4])]) {
+        let mut verts = Vec::with_capacity(boxes.len() * 36);
+        for &(lo, hi, color) in boxes {
+            let corners = [
+                [lo[0], lo[1], lo[2]],
+                [hi[0], lo[1], lo[2]],
+                [hi[0], hi[1], lo[2]],
+                [lo[0], hi[1], lo[2]],
+                [lo[0], lo[1], hi[2]],
+                [hi[0], lo[1], hi[2]],
+                [hi[0], hi[1], hi[2]],
+                [lo[0], hi[1], hi[2]],
+            ];
+            let faces: [([usize; 4], [f32; 3]); 6] = [
+                ([0, 1, 2, 3], [0.0, 0.0, -1.0]),
+                ([5, 4, 7, 6], [0.0, 0.0, 1.0]),
+                ([4, 0, 3, 7], [-1.0, 0.0, 0.0]),
+                ([1, 5, 6, 2], [1.0, 0.0, 0.0]),
+                ([3, 2, 6, 7], [0.0, 1.0, 0.0]),
+                ([4, 5, 1, 0], [0.0, -1.0, 0.0]),
+            ];
+            for (idx, normal) in faces {
+                for i in [idx[0], idx[1], idx[2], idx[0], idx[2], idx[3]] {
+                    verts.push(crate::scene::GpuVertex {
+                        position: corners[i],
+                        uv: [0.0, 0.0],
+                        color,
+                        normal,
+                        lit: 1.0,
+                        fog: 1.0,
+                    });
+                }
+            }
+        }
+        if verts.is_empty() {
+            self.trigger_batches.clear();
+            return;
+        }
+        let batch = crate::scene::Batch {
+            vertices: verts,
+            bones: None,
+            image: None,
+            blend: Blend::Alpha,
+            cull: false,
+            node: None,
+        };
+        self.trigger_batches = self.upload_batches(&[batch], 0);
     }
 
     pub fn set_node_hidden(&mut self, node_idx: usize, hidden: bool) {
@@ -599,10 +651,16 @@ impl Renderer {
             } else {
                 &self.batches
             };
+            let extra: &[GpuBatch] = if self.show_collision {
+                &self.trigger_batches
+            } else {
+                &[]
+            };
             // Solid geometry first, then decals, then glass on top of both.
             for blend in [Blend::Opaque, Blend::Alpha, Blend::Additive] {
                 for b in list
                     .iter()
+                    .chain(extra)
                     .chain(&self.actor)
                     .chain(&self.cast)
                     .filter(|b| {

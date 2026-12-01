@@ -55,6 +55,7 @@ pub struct ScriptRuntime {
     pub pending_respawn: Option<[f32; 3]>,
     last_warp_point: Option<String>,
     logged_once: HashSet<String>,
+    triggers_uploaded: bool,
 }
 
 fn find_script_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -257,6 +258,7 @@ impl ScriptRuntime {
             pending_respawn: None,
             last_warp_point: None,
             logged_once: HashSet::new(),
+            triggers_uploaded: false,
         })
     }
 
@@ -521,6 +523,30 @@ impl ScriptRuntime {
         scene: &scene::Scene,
         play: Option<&mut crate::play::Play>,
     ) {
+        if !self.triggers_uploaded {
+            self.triggers_uploaded = true;
+            let boxes: Vec<([f32; 3], [f32; 3], [f32; 4])> = self
+                .trigger_boxes
+                .iter()
+                .map(|t| {
+                    let s = t.script.to_ascii_lowercase();
+                    let n = t.name.to_ascii_lowercase();
+                    let color = if t.is_warp {
+                        [0.0, 0.9, 1.0, 0.30]
+                    } else if s.contains("damagetrigger") || n.contains("death_plane") {
+                        [1.0, 0.15, 0.15, 0.30]
+                    } else if s.contains("checkpoint") {
+                        [0.2, 0.95, 0.25, 0.30]
+                    } else if s.contains("camera") {
+                        [1.0, 0.85, 0.1, 0.30]
+                    } else {
+                        [0.9, 0.2, 0.9, 0.25]
+                    };
+                    (t.min, t.max, color)
+                })
+                .collect();
+            renderer.set_trigger_volumes(&boxes);
+        }
         for ni in self.dirty_hidden_nodes.drain(..) {
             let hidden = self.node_hidden.get(ni).copied().unwrap_or(false);
             renderer.set_node_hidden(ni, hidden);

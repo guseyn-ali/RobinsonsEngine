@@ -746,14 +746,14 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "IsMultiPlayer" | "IsComponentActive" => {
-                self.record_call(name, ImplKind::Real);
+                self.record_call(name, ImplKind::Stub);
                 vec![Value::Int(0)]
             }
             "MoveForwardAllowed"
             | "MoveSideAllowed"
             | "AreBlastersFullyEnergized"
             | "ActorGetNetMaster" => {
-                self.record_call(name, ImplKind::Real);
+                self.record_call(name, ImplKind::Stub);
                 vec![Value::Int(1)]
             }
             "GetFrameSec" => {
@@ -853,7 +853,7 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "AipLastEnemyCollisionTime" => {
-                self.record_call(name, ImplKind::Real);
+                self.record_call(name, ImplKind::Stub);
                 vec![Value::Float(-1.0)]
             }
             "ActorIsHidden" => {
@@ -993,7 +993,7 @@ impl Host for WorldHost {
                 vec![Value::Int(i32::from_le_bytes(fcc))]
             }
             "GetCurrentWorldID" => {
-                self.record_call(name, ImplKind::Real);
+                self.record_call(name, ImplKind::Stub);
                 vec![Value::Int(0)]
             }
             "ActorLoadMotion" => {
@@ -1103,8 +1103,8 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "MotionEnded" => {
-                self.record_call(name, ImplKind::Real);
-                // Report ended=1 so scripts don't spin forever waiting on unrendered motions.
+                self.record_call(name, ImplKind::Stub);
+                // Fixed ended=1 so scripts don't spin waiting on unrendered motions.
                 vec![Value::Int(1)]
             }
             _ => {
