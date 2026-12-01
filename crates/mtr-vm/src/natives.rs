@@ -218,12 +218,107 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "void(msg, fn_name) (delta -2)",
         )),
-        "Players_GetActor" | "Players_GetAvatar" => Some((
+        "Players_GetActor" => Some((
             Some(1),
             1,
             RET_HANDLE,
             Confidence::High,
             "pops index (1), pushes handle (1) (delta 0)",
+        )),
+        "Players_GetAvatar" => Some((
+            Some(0),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "0-arg handle (delta +1)",
+        )),
+        "SfxInit"
+        | "ActorSetShutdownDistanceToMax"
+        | "StartMission"
+        | "HideHud"
+        | "ActorLighting_RequestGroundLighting"
+        | "HoloCharacterCreateCamera"
+        | "AiwResetWeapon"
+        | "RestoreMissionStates"
+        | "MoveStop"
+        | "CBHudStart"
+        | "MiniHamsterCreateCamera"
+        | "MiniHamsterHudCreate"
+        | "MiniHamsterHudStartCountDown"
+        | "LookUpActorsForAllCollectibles"
+        | "UseNavMesh_Init"
+        | "AinmReset" => Some((
+            Some(0),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "0-arg void (delta 0)",
+        )),
+        "GetAction" => Some((
+            Some(1),
+            1,
+            RET_STR,
+            Confidence::High,
+            "pops actor (1), pushes action name (delta 0)",
+        )),
+        "StopMotion"
+        | "ActivateComponent"
+        | "DeactivateComponent"
+        | "SetMessageHandlerRules"
+        | "ActorHide"
+        | "Speak"
+        | "ActorMarkForDeath"
+        | "SetAnimationRate"
+        | "EndGroupActions" => Some((Some(2), 0, RET_NONE, Confidence::High, "void (delta -2)")),
+        "AibSetDeactive"
+        | "InitializeComponents"
+        | "UnsetPersistentGlobalData"
+        | "MoveAllowTurn"
+        | "AimSetAiSpyText"
+        | "MoveAllowForward" => Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)")),
+        "AieSfxPlay" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops name (1), pushes handle/int (delta 0)",
+        )),
+        "ParticleEffectCreate" => Some((Some(4), 0, RET_NONE, Confidence::High, "void (delta -4)")),
+        "ParameterSetString" => Some((Some(3), 0, RET_NONE, Confidence::High, "void (delta -3)")),
+        "ActorGetFacingVector" => Some((
+            Some(1),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops 1 actor, pushes 3 floats (delta +2)",
+        )),
+        "FindActorByInstanceName" => Some((
+            Some(1),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "pops name (1), pushes actor handle (delta 0)",
+        )),
+        "Vector3DotProduct" => Some((
+            Some(6),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "pops two vec3s (6), pushes float (delta -5)",
+        )),
+        "GetMotionFloat" | "GetNamedMotionFloat" => Some((
+            Some(2),
+            1,
+            RET_FLOAT,
+            Confidence::High,
+            "pops 2 args, pushes float (delta -1)",
+        )),
+        "GetInventory" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops 2 args, pushes int (delta -1)",
         )),
         "PlayCutScene" => Some((
             Some(2),
@@ -365,5 +460,38 @@ impl Host for StubHost {
             out.push(val);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_corrected_native_signatures() {
+        let sfx = signature("SfxInit", 0);
+        assert_eq!(sfx.arity, Some(0));
+        assert_eq!(sfx.ret, 0);
+        assert_eq!(sfx.confidence, Confidence::Proven);
+
+        let avatar = signature("Players_GetAvatar", 1);
+        assert_eq!(avatar.arity, Some(0));
+        assert_eq!(avatar.ret, 1);
+        assert_eq!(avatar.ret_types, RET_HANDLE);
+        assert_eq!(avatar.confidence, Confidence::Proven);
+
+        let nav = signature("UseNavMesh_Init", 0);
+        assert_eq!(nav.arity, Some(0));
+        assert_eq!(nav.ret, 0);
+
+        let dot = signature("Vector3DotProduct", -5);
+        assert_eq!(dot.arity, Some(6));
+        assert_eq!(dot.ret, 1);
+        assert_eq!(dot.ret_types, RET_FLOAT);
+
+        let mf = signature("GetMotionFloat", -1);
+        assert_eq!(mf.arity, Some(2));
+        assert_eq!(mf.ret, 1);
+        assert_eq!(mf.ret_types, RET_FLOAT);
     }
 }
