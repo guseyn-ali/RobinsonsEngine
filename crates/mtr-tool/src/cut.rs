@@ -326,6 +326,64 @@ fn check(dir: &Path) -> Result<()> {
     let mut cam_rot_samples: Vec<(String, [f32; 4])> = Vec::new();
     let mut actor_rot_samples: Vec<(String, [f32; 4])> = Vec::new();
 
+    // K3: index all .DBL models under data_dx/{characters,avatars,objects} by lowercase path/stem
+    let data_dx = dir.parent().unwrap_or(dir).join("data_dx");
+    let mut dbl_index: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for sub in ["characters", "avatars", "objects"] {
+        let mut sub_files = Vec::new();
+        let _ = collect_ext(&data_dx.join(sub), "DBL", &mut sub_files);
+        for p in sub_files {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                dbl_index.insert(stem.to_ascii_lowercase(), p.clone());
+            }
+            if let Ok(rel) = p.strip_prefix(&data_dx) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                dbl_index.insert(rel_s.trim_end_matches(".dbl").to_owned(), p);
+            }
+        }
+    }
+    let mut skel_cache: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut load_skel = |model: &str| -> Option<BTreeSet<String>> {
+        let key = model
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .trim_end_matches(".dbl")
+            .trim_end_matches(".mdb")
+            .to_owned();
+        if let Some(cached) = skel_cache.get(&key) {
+            return cached.clone();
+        }
+        let stem = key.rsplit('/').next().unwrap_or(&key);
+        let path = dbl_index.get(&key).or_else(|| dbl_index.get(stem));
+        let mut found = None;
+        if let Some(p) = path {
+            if let Ok(b) = read_file(p) {
+                if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&b) {
+                    for c in &dbl.chunks {
+                        if c.kind == 0x23 {
+                            if let Ok(Some(bones)) = mtr_formats::skeleton::parse_skeleton(c.data) {
+                                found = Some(
+                                    bones.into_iter().map(|bn| bn.name).collect::<BTreeSet<_>>(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        skel_cache.insert(key, found.clone());
+        found
+    };
+
+    let mut actor_rows: Vec<String> = Vec::new();
+    let mut k14_vals: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut k1d_vals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut k21_vals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut k3c_vals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut k10_11_counts: BTreeMap<(String, i32), usize> = BTreeMap::new();
+    let mut missing_models: BTreeSet<String> = BTreeSet::new();
+
     for f in &files {
         let fname = f
             .file_name()
@@ -336,9 +394,82 @@ fn check(dir: &Path) -> Result<()> {
         let cut = CutFile::parse(&bytes)?;
         let tl = Timeline::from_tokens(&parse_timeline(cut.chunk(KIND_TIMELINE).unwrap())?);
         let curves = parse_curves(cut.chunk(KIND_CURVES).unwrap())?;
+        let anims = parse_animations(cut.chunk(KIND_ANIM).unwrap())?;
         let curve_map: BTreeMap<&str, _> = curves.iter().map(|c| (c.name.as_str(), c)).collect();
 
         for tr in &tl.tracks {
+            if let Some(v) = tr.get(0x14) {
+                *k14_vals.entry(v.as_i32()).or_default() += 1;
+            }
+            if tr.name == "MainCharacter" || tr.name == "EnvironmentalActor" {
+                let inst = tr.instance().unwrap_or("-");
+                let model = tr.model_name().unwrap_or("");
+                let lookup = if !model.is_empty() {
+                    model
+                } else if tr.name == "MainCharacter" {
+                    "wilbur_low"
+                } else {
+                    match inst.to_ascii_lowercase().as_str() {
+                        "uncle_art" | "art" => "uncleart_low",
+                        "unclelazlo" => "lazlo_hi",
+                        "unclegaston" => "unclegaston_low",
+                        "auntbilly" => "auntbilly_hi",
+                        "frog_frankie" => "frankie_hi",
+                        "franny" => "franny_hi",
+                        "stanley" => "stanley_adult_hi",
+                        _ => inst,
+                    }
+                };
+                let skel = load_skel(lookup);
+                if skel.is_none() && !model.is_empty() {
+                    missing_models.insert(model.to_owned());
+                }
+                let clips: Vec<&str> = tr
+                    .elements
+                    .iter()
+                    .filter(|e| e.kind == 3)
+                    .filter_map(|e| e.get(0x10).and_then(CutValue::as_str))
+                    .collect();
+                let mut match_str = String::from("-");
+                if let (Some(sk), Some(clip_name)) = (&skel, clips.first()) {
+                    if let Some(anim) = anims.anims.iter().find(|a| a.name == *clip_name) {
+                        let anim_bones: BTreeSet<&str> = anim
+                            .tracks
+                            .iter()
+                            .filter_map(|t| anims.bones.get(t.bone as usize).map(|s| s.name.as_str()))
+                            .collect();
+                        let hits = anim_bones.iter().filter(|b| sk.contains(**b)).count();
+                        let pct = if sk.is_empty() {
+                            0.0
+                        } else {
+                            hits as f32 * 100.0 / sk.len() as f32
+                        };
+                        match_str = format!("{hits}/{} ({pct:.0}%)", sk.len());
+                    }
+                }
+                actor_rows.push(format!(
+                    "  {fname:<20} {:<18} inst={:<20} model={:<22} skel={:<6} clip={:?} bones={match_str}",
+                    tr.name,
+                    inst,
+                    if model.is_empty() { "-" } else { model },
+                    if skel.is_some() { "ok" } else { "MISS" },
+                    clips.first().copied().unwrap_or("-"),
+                ));
+            }
+            for e in &tr.elements {
+                if let Some(v) = e.get(0x1D) {
+                    *k1d_vals.entry(format!("{v:?}")).or_default() += 1;
+                }
+                if let Some(v) = e.get(0x21) {
+                    *k21_vals.entry(format!("{v:?}")).or_default() += 1;
+                }
+                if let Some(v) = e.get(0x3C) {
+                    *k3c_vals.entry(format!("{v:?}")).or_default() += 1;
+                }
+                if e.kind == 10 || e.kind == 11 {
+                    *k10_11_counts.entry((tr.name.clone(), e.kind)).or_default() += 1;
+                }
+            }
             let pos = tr.elements.iter().find(|e| e.kind == 6);
             let rot = tr.elements.iter().find(|e| e.kind == 8);
             let lens = tr.elements.iter().find(|e| e.kind == 12);
@@ -502,5 +633,19 @@ fn check(dir: &Path) -> Result<()> {
     for (f, v) in &actor_rot_samples {
         println!("  {f:<32} {:?}", v);
     }
+    println!("=== Character tracks ({}) ===", actor_rows.len());
+    for r in actor_rows.iter().take(30) {
+        println!("{r}");
+    }
+    if actor_rows.len() > 30 {
+        println!("  ... ({} more)", actor_rows.len() - 30);
+    }
+    println!("=== Missing explicit model_name ({}): {:?} ===", missing_models.len(), missing_models);
+    println!("=== Open keys ===");
+    println!("  0x14 (track): {:?}", k14_vals);
+    println!("  0x1D (kind 3): {:?}", k1d_vals);
+    println!("  0x21 (kind 12): {:?}", k21_vals);
+    println!("  0x3C (kind 3): {:?}", k3c_vals);
+    println!("  kind 10/11 by track type: {:?}", k10_11_counts);
     Ok(())
 }

@@ -383,7 +383,25 @@ always `0x0403`, `0x0092`, `0x0100`, in that order.
 **`0x0100` animation ✅.** Same layout as `.mdb` chunk `0x100`; the existing reader parses all
 47. One animation per animated character (157 in all, 1–3 per file), named `<cut>_<character>`
 or after a motion (`AR_801_Stanley`, `_001_WilburAllB`, `lbur_motion_run`; names keep the last
-15 characters).
+15 characters). All animations in a `.cut` share `set.bones`, while each `Animation` holds only
+that character's `tracks`. Matched against `data_dx/{characters,avatars,objects}/*.DBL` skeletons,
+character clips animate the core skeleton bones (typically 19–31% of a full rig's 125–212 bones,
+since helper/face/cloth bones are omitted).
+
+**Character placement & open keys (proven across 47 `.cut` files):**
+* `MainCharacter` / `EnvironmentalActor` track positions sit directly in **level world coordinates**
+  (e.g. `lz_fly.cut` `unclelazlo` lands at `(19.31, 7.49, -23.39)` next to `A1_robinson` node `(21.00, 8.34, -23.95)`;
+  `gs_can.cut` `unclegaston` stands at `(-38.84, -0.11, 4.02)` near node `(-37.68, 0.47, 8.70)`).
+* `0x0F` `model_name=` resolves to `data_dx/{characters,avatars,objects}/*.DBL` for all shipped
+  cutscenes (only `CutPreview.cut`'s `characters\carl_hi` is absent; `carl_low.DBL` exists). Tracks
+  without `model_name=` use the level actor (`MainCharacter` → `wilbur_low`, `EnvironmentalActor` →
+  `0x0D` instance name).
+* `0x21` (kind 12): `1` in all 44 Euler-radian `Camera` tracks, `2` in all 3 quaternion `Camera` tracks.
+* `0x3C` (kind 3): animation playback speed (`1.0` in 157/192 clips, `0.47..2.40` in 35/192).
+* `0x1D` (kind 3): `0` in 191/192 clips, `1` in 1/192 (loop flag).
+* `0x14` (track): track category/flags (`0`: 54, `3`: 3, `4`: 1, `6`: 19, `7`: 90, `8`: 1, `10`: 40).
+* Kinds `10` / `11`: show/activate (`114`: 71 `EnvironmentalActor`, 42 `MainCharacter`, 1 `ParticleEmitter`)
+  and hide/deactivate (`8`: 6 `EnvironmentalActor`, 1 `MainCharacter`, 1 `ParticleEmitter`).
 
 **`0x0092` curves ✅ (layout), evaluation 🔍.** A `u16` count, `u16` 1, then `u32` offsets
 (`offs[0] = 4 + 4·count`). Each curve is `char[16]` name (last 15 characters of the channel
@@ -427,9 +445,8 @@ Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound f
 * Channels `8–10` = scale `(sx, sy, sz)` (`1.0` in sampled tracks; 17 `EnvironmentalActor`, 24 `MainCharacter`).
 * Channel `12` = camera FOV in degrees (matches kind-12 `0x1E` at `t=0` in 26/26 tracks with `0.000000` max error; channel `30` does not appear).
 
-**Still open:** keys `0x01`, `0x05`, `0x0E`, `0x14`, `0x1D`, `0x21`, `0x22`, `0x27`–`0x2A`,
-`0x2D`–`0x36`, `0x3A`, `0x3C`; Euler rotation order (`YXZ` vs `XYZ`) to be confirmed visually in playback;
-element kinds 10/11; how `0x0100` bone names map onto each character's skeleton; how `.cut` sound names
+**Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`;
+Euler rotation order (`YXZ` vs `XYZ`) to be confirmed visually in playback; how `.cut` sound names
 map to the sound banks (F7).
 
 ## ❓ Binary formats still to decode
