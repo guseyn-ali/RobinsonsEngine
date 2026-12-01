@@ -152,21 +152,41 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             let mut sx_files = Vec::new();
             collect_ext(&dir, "sx", &mut sx_files)?;
             sx_files.sort();
-            let mut stats: BTreeMap<String, (usize, BTreeSet<String>, BTreeSet<i32>)> =
-                BTreeMap::new();
+            struct NativeStat {
+                calls: usize,
+                scripts: BTreeSet<String>,
+                deltas: BTreeSet<i32>,
+                popped: usize,
+                used: usize,
+            }
+            let mut stats: BTreeMap<String, NativeStat> = BTreeMap::new();
             for f in &sx_files {
                 let rel = f.strip_prefix(&dir).unwrap_or(f).display().to_string();
                 let bytes = read_file(f)?;
                 let sx = SxScript::parse(&bytes)?;
                 for fd in disassemble(&sx) {
                     if let Ok(instrs) = fd.result {
-                        for ins in instrs {
+                        for (idx_i, ins) in instrs.iter().enumerate() {
                             if let Operand::ExtCall(idx) = ins.operand {
                                 if let Some(nat) = sx.natives.get(idx as usize) {
-                                    let entry = stats.entry(nat.name.clone()).or_default();
-                                    entry.0 += 1;
-                                    entry.1.insert(rel.clone());
-                                    entry.2.insert(nat.stack_delta);
+                                    let entry =
+                                        stats.entry(nat.name.clone()).or_insert(NativeStat {
+                                            calls: 0,
+                                            scripts: BTreeSet::new(),
+                                            deltas: BTreeSet::new(),
+                                            popped: 0,
+                                            used: 0,
+                                        });
+                                    entry.calls += 1;
+                                    entry.scripts.insert(rel.clone());
+                                    entry.deltas.insert(nat.stack_delta);
+                                    if let Some(next) = instrs.get(idx_i + 1) {
+                                        if next.opcode == 0x0005 {
+                                            entry.popped += 1;
+                                        } else if matches!(next.opcode, 0x0006..=0x0025 | 0x002A) {
+                                            entry.used += 1;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -174,14 +194,30 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 }
             }
             let mut rows: Vec<_> = stats.into_iter().collect();
-            rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
-            println!("{} distinct natives called:", rows.len());
-            for (name, (calls, scripts, deltas)) in rows {
-                let d_str: Vec<String> = deltas.iter().map(|d| format!("{d:+}")).collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.1.calls));
+            let multi = rows.iter().filter(|(_, s)| s.deltas.len() > 1).count();
+            println!(
+                "{} distinct natives called ({multi} with varying stack_delta):",
+                rows.len()
+            );
+            for (name, s) in rows {
+                let delta = *s.deltas.iter().next().unwrap_or(&0);
+                let (arity_str, ret_str) = if delta == 0x1000 {
+                    ("var".to_string(), "1".to_string())
+                } else if delta >= 2 {
+                    // Vector3-returning natives push 3 words (or `delta` if 0-arg).
+                    let ret = if s.used > 0 && delta == 2 { 3 } else { delta };
+                    let arity = ret - delta;
+                    (arity.to_string(), ret.to_string())
+                } else {
+                    let ret = i32::from(s.popped > 0 || s.used > 0 || delta > 0);
+                    let arity = ret - delta;
+                    (arity.to_string(), ret.to_string())
+                };
                 println!(
-                    "  {calls:>5} calls  {:>3} scripts  delta [{}]  {name}",
-                    scripts.len(),
-                    d_str.join(",")
+                    "  {calls:>5} calls  {scripts:>3} scripts  arity {arity_str:>3}  ret {ret_str}  delta {delta:+4}  {name}",
+                    calls = s.calls,
+                    scripts = s.scripts.len(),
                 );
             }
         }
@@ -198,7 +234,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
             let (mut strs_total, mut strs_ok) = (0usize, 0usize);
             let (mut exts_total, mut exts_ok) = (0usize, 0usize);
             let (mut stack_ok, mut stack_total) = (0usize, 0usize);
-            let mut distinct_natives: BTreeSet<String> = BTreeSet::new();
+            let mut native_deltas: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
             let (mut words_total, mut words_once) = (0usize, 0usize);
             let mut op_hist: BTreeMap<u16, (&'static str, usize)> = BTreeMap::new();
             let mut script_strings: BTreeSet<String> = BTreeSet::new();
@@ -265,7 +301,10 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                                 match sx.natives.get(idx as usize) {
                                                     Some(n) if !n.name.is_empty() => {
                                                         exts_ok += 1;
-                                                        distinct_natives.insert(n.name.clone());
+                                                        native_deltas
+                                                            .entry(n.name.clone())
+                                                            .or_default()
+                                                            .insert(n.stack_delta);
                                                     }
                                                     _ => problems.push(format!(
                                                         "{rel} {}: ext #{idx} >= {}",
@@ -368,9 +407,10 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                 script_strings.len(),
                 problems.len()
             );
+            let same_arity = native_deltas.values().filter(|s| s.len() == 1).count();
             println!(
-                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({} distinct natives), stack: {stack_ok}/{stack_total} consistent, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
-                distinct_natives.len()
+                "decode: {fn_ranges_ok}/{fn_ranges_total} ranges, {words_once}/{words_total} words covered once, {strs_ok}/{strs_total} string operands valid, {exts_ok}/{exts_total} call_ext resolved ({same_arity}/{} natives consistent arity), stack: {stack_ok}/{stack_total} consistent, jumps: {jumps_in_script}/{jumps_total} valid in script ({jumps_in_fn} within same function)",
+                native_deltas.len()
             );
             println!(
                 "opcodes ({} distinct): {}",
