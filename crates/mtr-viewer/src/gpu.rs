@@ -7,7 +7,7 @@ use glam::Mat4;
 use wgpu::util::DeviceExt;
 
 use crate::look::Look;
-use crate::post::{Post, HDR_FORMAT};
+use crate::post::{HDR_FORMAT, Post};
 use crate::scene::{Blend, GpuVertex, Scene};
 
 const SHADER: &str = r#"
@@ -96,6 +96,7 @@ struct GpuBatch {
     bind_group: usize,
     blend: Blend,
     cull: bool,
+    node: Option<usize>,
 }
 
 pub struct Renderer {
@@ -113,6 +114,10 @@ pub struct Renderer {
     /// A white 1×1 texture for untextured draws.
     white_bg: usize,
     batches: Vec<GpuBatch>,
+    /// Per-`0x60`-node visibility (`true` = hidden).
+    pub hidden_nodes: Vec<bool>,
+    /// Batch indices in `batches` belonging to each `0x60` node.
+    node_batches: Vec<Vec<usize>>,
     collision: Vec<GpuBatch>,
     /// The player model, drawn in both normal and collision views.
     actor: Vec<GpuBatch>,
@@ -325,6 +330,8 @@ impl Renderer {
             texture_bgs: Vec::new(),
             white_bg: 0,
             batches: Vec::new(),
+            hidden_nodes: vec![false; scene.node_positions.len()],
+            node_batches: vec![Vec::new(); scene.node_positions.len()],
             collision: Vec::new(),
             actor: Vec::new(),
             cast: Vec::new(),
@@ -344,6 +351,13 @@ impl Renderer {
         r.white_bg = r.upload_images(std::slice::from_ref(&white));
         let base = r.upload_images(&scene.images);
         r.batches = r.upload_batches(&scene.batches, base);
+        for (bi, b) in r.batches.iter().enumerate() {
+            if let Some(ni) = b.node {
+                if let Some(slot) = r.node_batches.get_mut(ni) {
+                    slot.push(bi);
+                }
+            }
+        }
         r.collision = r.upload_batches(&scene.collision, base);
         r
     }
@@ -407,8 +421,65 @@ impl Renderer {
                 bind_group: b.image.map_or(self.white_bg, |i| image_base + i),
                 blend: b.blend,
                 cull: b.cull,
+                node: b.node,
             })
             .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_node_hidden(&mut self, node_idx: usize, hidden: bool) {
+        if let Some(slot) = self.hidden_nodes.get_mut(node_idx) {
+            *slot = hidden;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_node_transform(
+        &mut self,
+        node_idx: usize,
+        scene: &Scene,
+        base_pos: [f32; 3],
+        pos: [f32; 3],
+        rot_y: f32,
+    ) {
+        let Some(batch_indices) = self.node_batches.get(node_idx) else {
+            return;
+        };
+        let (s, c) = rot_y.sin_cos();
+        let rotated = rot_y.abs() > 1e-5;
+        let dx = pos[0] - base_pos[0];
+        let dy = pos[1] - base_pos[1];
+        let dz = pos[2] - base_pos[2];
+        for &bi in batch_indices {
+            let Some(src) = scene.batches.get(bi) else {
+                continue;
+            };
+            let Some(dst) = self.batches.get(bi) else {
+                continue;
+            };
+            let transformed: Vec<GpuVertex> = src
+                .vertices
+                .iter()
+                .map(|v| {
+                    let mut p = v.position;
+                    let mut n = v.normal;
+                    if rotated {
+                        let lx = p[0] - base_pos[0];
+                        let lz = p[2] - base_pos[2];
+                        p[0] = base_pos[0] + lx * c + lz * s;
+                        p[2] = base_pos[2] - lx * s + lz * c;
+                        n = [n[0] * c + n[2] * s, n[1], -n[0] * s + n[2] * c];
+                    }
+                    GpuVertex {
+                        position: [p[0] + dx, p[1] + dy, p[2] + dz],
+                        normal: n,
+                        ..*v
+                    }
+                })
+                .collect();
+            self.queue
+                .write_buffer(&dst.buffer, 0, bytemuck::cast_slice(&transformed));
+        }
     }
 
     /// Adds a second model (the player) drawn on top of the level every frame. Its vertices
@@ -536,7 +607,13 @@ impl Renderer {
                     .iter()
                     .chain(&self.actor)
                     .chain(&self.cast)
-                    .filter(|b| b.blend == blend)
+                    .filter(|b| {
+                        b.blend == blend
+                            && (self.show_collision
+                                || b.node.is_none_or(|ni| {
+                                    !self.hidden_nodes.get(ni).copied().unwrap_or(false)
+                                }))
+                    })
                 {
                     pass.set_pipeline(&self.pipelines[blend as usize][b.cull as usize]);
                     pass.set_bind_group(1, &self.texture_bgs[b.bind_group], &[]);
@@ -610,6 +687,30 @@ impl Renderer {
             out.extend_from_slice(&data[(y * padded) as usize..(y * padded + row) as usize]);
         }
         Ok(out)
+    }
+
+    pub fn bench_draw(&mut self, width: u32, height: u32, view_proj: Mat4, frames: usize) -> f64 {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bench"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            self.draw(&view, width, height, view_proj);
+            let _ = self.device.poll(wgpu::PollType::Wait);
+        }
+        start.elapsed().as_secs_f64() * 1000.0 / frames.max(1) as f64
     }
 }
 

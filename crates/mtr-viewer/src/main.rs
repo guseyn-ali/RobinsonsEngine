@@ -104,6 +104,9 @@ struct Cli {
     /// Fire the nearest warp trigger after stepping (for --screenshot tests)
     #[arg(long)]
     fire_warp: bool,
+    /// Benchmark average frame time (ms) over N frames when --screenshot is set
+    #[arg(long, default_value_t = 0)]
+    bench_frames: usize,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -645,6 +648,10 @@ fn screenshot(
     r.update_cast_vertices(&posed_movers(cast, &pickups, mover_time));
     cam.fov = r.look.fov;
     r.eye = cam.pos.to_array();
+    if cli.bench_frames > 0 {
+        let avg_ms = r.bench_draw(w, h, cam.view_proj(w as f32 / h as f32), cli.bench_frames);
+        println!("bench ({} frames): {avg_ms:.3} ms/frame", cli.bench_frames);
+    }
     let rgba = r.screenshot(w, h, cam.view_proj(w as f32 / h as f32))?;
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);

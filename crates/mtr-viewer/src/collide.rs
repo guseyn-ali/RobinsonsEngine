@@ -142,6 +142,58 @@ impl CollisionWorld {
         Self::from_tris(tris)
     }
 
+    /// Level collision plus per-node prop triangles, skipping hidden nodes and applying
+    /// `(node_idx, base_pos, current_pos, rot_y)` transforms for moved nodes.
+    #[allow(dead_code)]
+    pub fn with_node_props(
+        objects: &[CollisionObject],
+        node_props: &[(usize, Vec<[[f32; 3]; 3]>)],
+        hidden: &[bool],
+        moved: &[(usize, [f32; 3], [f32; 3], f32)],
+    ) -> Self {
+        let mut world = Self::new(objects);
+        if node_props.is_empty() {
+            return world;
+        }
+        let mut tris = std::mem::take(&mut world.tris);
+        for (ni, raw_tris) in node_props {
+            if hidden.get(*ni).copied().unwrap_or(false) {
+                continue;
+            }
+            let xform = moved.iter().find(|m| m.0 == *ni);
+            for t in raw_tris {
+                let mut pts = t.map(Vec3::from);
+                if let Some(&(_, base, cur, rot_y)) = xform {
+                    let (s, c) = rot_y.sin_cos();
+                    let rotated = rot_y.abs() > 1e-5;
+                    let delta = Vec3::from(cur) - Vec3::from(base);
+                    for p in &mut pts {
+                        if rotated {
+                            let lx = p.x - base[0];
+                            let lz = p.z - base[2];
+                            p.x = base[0] + lx * c + lz * s;
+                            p.z = base[2] - lx * s + lz * c;
+                        }
+                        *p += delta;
+                    }
+                }
+                let [a, b, c] = pts;
+                let n = (b - a).cross(c - a);
+                if n.length_squared() < 1e-12 {
+                    continue;
+                }
+                let n = n.normalize();
+                tris.push(Tri {
+                    a,
+                    b,
+                    c,
+                    n: if n.y < 0.0 { -n } else { n },
+                });
+            }
+        }
+        Self::from_tris(tris)
+    }
+
     pub fn from_tris(tris: Vec<Tri>) -> Self {
         let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for t in &tris {
@@ -212,7 +264,12 @@ impl CollisionWorld {
             .tris
             .iter()
             .filter(|t| t.walkable())
-            .map(|t| ((t.a + t.b + t.c) / 3.0, (t.b - t.a).cross(t.c - t.a).length() * 0.5))
+            .map(|t| {
+                (
+                    (t.a + t.b + t.c) / 3.0,
+                    (t.b - t.a).cross(t.c - t.a).length() * 0.5,
+                )
+            })
             .filter(|(_, area)| *area > 0.05)
             .collect();
         let total: f32 = floors.iter().map(|f| f.1).sum();
@@ -384,9 +441,10 @@ pub mod tests {
             .ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(10.0, 1.0, 0.0))
             .unwrap();
         assert!((t - 2.0).abs() < 1e-4);
-        assert!(w
-            .ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0))
-            .is_none());
+        assert!(
+            w.ray(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0))
+                .is_none()
+        );
     }
 
     #[test]
@@ -397,10 +455,43 @@ pub mod tests {
             c: Vec3::Z,
             n: Vec3::Y,
         };
-        assert!(t
-            .closest_point(Vec3::new(0.2, 1.0, 0.2))
-            .abs_diff_eq(Vec3::new(0.2, 0.0, 0.2), 1e-6));
+        assert!(
+            t.closest_point(Vec3::new(0.2, 1.0, 0.2))
+                .abs_diff_eq(Vec3::new(0.2, 0.0, 0.2), 1e-6)
+        );
         assert_eq!(t.closest_point(Vec3::new(-1.0, 0.0, -1.0)), Vec3::ZERO);
         assert_eq!(t.closest_point(Vec3::new(2.0, 0.0, -1.0)), Vec3::X);
+    }
+
+    #[test]
+    fn node_props_respect_hidden_and_moved_transforms() {
+        let node_props = vec![(
+            0usize,
+            vec![[[0.0, 1.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 2.0]]],
+        )];
+        let hidden = vec![false];
+        let w = CollisionWorld::with_node_props(&[], &node_props, &hidden, &[]);
+        assert!(w.floor(Vec3::new(0.5, 2.0, 0.5), 2.0, 1.0).is_some());
+
+        let hidden_yes = vec![true];
+        let w_hidden = CollisionWorld::with_node_props(&[], &node_props, &hidden_yes, &[]);
+        assert!(
+            w_hidden
+                .floor(Vec3::new(0.5, 2.0, 0.5), 2.0, 1.0)
+                .is_none()
+        );
+
+        let moved = vec![(0usize, [0.0, 1.0, 0.0], [10.0, 1.0, 0.0], 0.0)];
+        let w_moved = CollisionWorld::with_node_props(&[], &node_props, &hidden, &moved);
+        assert!(
+            w_moved
+                .floor(Vec3::new(0.5, 2.0, 0.5), 2.0, 1.0)
+                .is_none()
+        );
+        assert!(
+            w_moved
+                .floor(Vec3::new(10.5, 2.0, 0.5), 2.0, 1.0)
+                .is_some()
+        );
     }
 }

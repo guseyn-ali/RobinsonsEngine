@@ -50,6 +50,8 @@ pub struct Batch {
     pub blend: Blend,
     /// Back faces are culled (draw-group flag [`GROUP_CULL`]); otherwise two-sided.
     pub cull: bool,
+    /// Index into `Scene::node_positions` when placed by a `0x60` scene node.
+    pub node: Option<usize>,
 }
 
 /// Draw-group flag (group record +0x00) on single-sided geometry.
@@ -94,6 +96,9 @@ pub struct Scene {
     /// level space. The level collision (0x280) leaves them out; the game presumably
     /// collides with their meshes at run time.
     pub prop_triangles: Vec<[[f32; 3]; 3]>,
+    /// Prop triangles grouped by `0x60` scene node index (`node_positions` index).
+    #[allow(dead_code)]
+    pub prop_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
     /// Level nodes that stand in for an object loaded from its own file.
     pub placeholders: Vec<Placeholder>,
 }
@@ -175,6 +180,7 @@ fn collision_batches(objects: &[collision::CollisionObject]) -> Vec<Batch> {
             image: None,
             blend: Blend::Opaque,
             cull: false,
+            node: None,
         })
         .collect()
 }
@@ -246,21 +252,20 @@ impl Scene {
 
         // Levels place every model through scene nodes (chunk 0x60), often several times;
         // other files draw each model once, untransformed.
-        let placements: Vec<(usize, Option<&Node>)> = match &nodes {
+        let placements: Vec<(usize, Option<(usize, &Node)>)> = match &nodes {
             Some(nodes) => nodes
                 .iter()
+                .enumerate()
                 // Spawn markers have their own small models, which the game never draws.
-                .filter(|n| spawn_rank(&n.name).is_none())
+                .filter(|(_, n)| spawn_rank(&n.name).is_none())
                 // The same model placed twice with the same transform (a1_robinsonhouse_ext's
                 // `Stair_base`) would draw its blended layers twice.
-                .enumerate()
                 .filter(|(i, n)| {
                     !nodes[..*i]
                         .iter()
                         .any(|m| m.model == n.model && m.transform == n.transform)
                 })
-                .map(|(_, n)| n)
-                .filter_map(|n| {
+                .filter_map(|(ni, n)| {
                     let m = models.get(n.model as usize)?;
                     let tris = m.parts.first().map_or(0, |p| {
                         p.draws.iter().map(|d| d.triangles(&p.indices).len()).sum()
@@ -270,7 +275,7 @@ impl Scene {
                     // shows them only while something fades in.
                     let fade_in = m.name.to_ascii_lowercase().ends_with("_fadein");
                     (!is_placeholder(&m.name, tris) && !fade_in)
-                        .then_some((n.model as usize, Some(n)))
+                        .then_some((n.model as usize, Some((ni, n))))
                 })
                 .collect(),
             None => (0..models.len()).map(|i| (i, None)).collect(),
@@ -278,8 +283,12 @@ impl Scene {
 
         let mut batches = Vec::new();
         let mut prop_triangles = Vec::new();
+        let mut prop_by_node: std::collections::BTreeMap<usize, Vec<[[f32; 3]; 3]>> =
+            std::collections::BTreeMap::new();
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for (mi, node) in placements {
+        for (mi, node_pair) in placements {
+            let node_idx = node_pair.map(|(ni, _)| ni);
+            let node = node_pair.map(|(_, n)| n);
             let m = &models[mi];
             if filter
                 .is_some_and(|f| !m.name.contains(f) && !node.is_some_and(|n| n.name.contains(f)))
@@ -344,12 +353,17 @@ impl Scene {
                         }
                     }
                 }
-                if node.is_some_and(|n| n.kind as u32 == PROP_KIND) {
-                    prop_triangles.extend(
-                        vertices
+                if let (Some(ni), Some(n)) = (node_idx, node) {
+                    if n.kind as u32 == PROP_KIND {
+                        let tris_iter = vertices
                             .chunks_exact(3)
-                            .map(|t| [t[0].position, t[1].position, t[2].position]),
-                    );
+                            .map(|t| [t[0].position, t[1].position, t[2].position]);
+                        let entry = prop_by_node.entry(ni).or_default();
+                        for tri in tris_iter {
+                            prop_triangles.push(tri);
+                            entry.push(tri);
+                        }
+                    }
                 }
                 if !vertices.is_empty() {
                     let blend = if node.is_some_and(|n| n.flags as u32 & NODE_GLASS != 0) {
@@ -373,6 +387,7 @@ impl Scene {
                         vertices,
                         bones: skinned.then_some(bones),
                         image,
+                        node: node_idx,
                     });
                 }
             }
@@ -434,10 +449,12 @@ impl Scene {
                 })
                 .collect()
         });
+        let prop_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)> = prop_by_node.into_iter().collect();
         let collision = collision_batches(&collision_objects);
         Ok(Scene {
             placeholders,
             prop_triangles,
+            prop_node_tris,
             collision,
             collision_objects,
             actions,
