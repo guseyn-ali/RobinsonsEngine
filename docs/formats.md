@@ -574,7 +574,7 @@ Unresolved definitions (9 / 387):
 ## ❓ Binary formats still to decode
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
-- `.sc`/`.sc7`/`.sct`/`.sdt`, `.fnt`. (`.dba` and `.dct` now have sections.) (`.mdb`, `.var`, `.cut` now have sections above.)
+- `.sc`/`.sc7`/`.sct`/`.sdt`. (`.dba`, `.dct` and `.fnt` now have sections.) (`.mdb`, `.var`, `.cut` now have sections above.)
 
 ## Level characters (viewer, `crates/mtr-viewer/src/cast.rs`)
 
@@ -1075,3 +1075,60 @@ Reader: `crates/mtr-formats/src/lang.rs`; CLI: `mtr lang list|get|scan`. Checked
   `_holodave`, `_holodeep`. 75 of 32,439 `.sx` string constants are IDs (51 distinct).
 - **Not decoded:** `*.gfg` is the localisation tool's XML config (language, build and platform
   lists); `*.bld` holds just a build name (`PC_EU`). The game doesn't need either to show text.
+
+## ✅ Fonts — `data_dx/fonts/*.fnt` (`fnt2`) + atlas `.DBL`
+
+Reader: `crates/mtr-formats/src/font.rs`; CLI: `mtr font list|render|scan`. `mtr font scan`: all
+**15 fonts** (Fiesta, Ash94, Arial "system" × English/French/German/Italian/Spanish), 1,610 glyphs,
+270 button specials, 525 properties, **0 problems**.
+
+- **Header** (0x44): `"fnt2"`, `u32` version 1, `u32` file size (= length in all 15), `u32` =
+  property offset, `u32` metrics offset. Then (offset, count) pairs: strings, a 33-word block,
+  the char map, glyphs (44 B), specials (12 B), properties. Every section ends where the next
+  begins.
+- **Metrics:** 5 × 16.16 fixed. `[0]` = line height, equal to every glyph's `line_height`
+  (Fiesta 43, Ash94 24, Arial 17). `[1..4]` ❓.
+- **Strings:** `fonts/CtrlBtns.DBL` (button atlas), font name, charset, style, source `.chars`
+  path, character spec (`#32-#126,#160-#255` for Arial), and the Windows source face in the 10
+  Fiesta/Ash94 fonts.
+- **Char map:** `i16` per character starting at **U+000E**. `v > 0` → glyph `v − 1`; `0` = none;
+  `v < 0` → special `−v − 1`. Checked: every value in range, every glyph used, every special
+  maps back to its own character. Fiesta and Ash94 map lower case to the upper-case (Fiesta) or
+  small-capital (Ash94) glyphs.
+- **Glyph:** `i32 x0, y0, x1, y1` atlas rectangle (all inside the atlas), then 16.16 `a`, `top`,
+  `b`, `line_height`, `c`, then two words that are 0 in all fonts. `a`/`b`/`c` are Windows ABC
+  widths, so the advance is `a + b + c`. The cell is about 4–5 px wider than `b` (outline +
+  padding), and `top` is the cell's offset below the line top. 🔍 **Checked by eye**:
+  `mtr font render` draws each cell centred on its ink box `[pen + a, pen + a + b]` at
+  `line top + top`. With that, Fiesta, Ash94 and Arial text has even spacing and one shared
+  baseline (lower case included).
+- **Specials** (18 per font): `u32` character (U+000E–U+001F), `u32` texture index in
+  `CtrlBtns.DBL` (18 button pictures: face buttons, shoulders, start/select, sticks, d-pad),
+  16.16 scale (1.0). These are the button glyphs the text embeds as bytes 0x0E–0x1F (see
+  Localisation). Property 19 repeats them as `(char | texture << 16, 0, 1)`.
+- **Properties:** `u16 size, u16 id, values…`, ending exactly at end of file. Ids 7 and 8 equal
+  the atlas width and height (checked on all 15). Id 5 is an RGB triple (255, 255, 255). The
+  rest look like font-tool settings ❓.
+- **Block** (33 × `u32`): word 0 holds the first and last character (`0x0E`, then `0xE9` or `0xFF`)
+  🔍; the other 32 words are `0x00FFFFFF` (except the last in Arial) ❓.
+- **Atlas:** the `.DBL` with the same stem holds one texture (256×256 or 256×128).
+- **Coverage:** the English fonts have glyphs for 101 of the 105 characters in
+  `ENGLISH_WIN32_all.chars`. The other 4 (`’ “ ” …`) aren't in any font (they're outside
+  Latin-1). `font::fallback` draws them as `' " " ...`; what the game does with them is ❓.
+- ❓ **Ash94 line spacing:** its line height (24) is smaller than its cells (~30 px), so stacked
+  lines nearly touch. Whether the game uses `metrics[1]` (35.2) for spacing is unknown.
+
+## 🔍 UI screens — `data/screens/` (survey only)
+
+Not decoded yet; this is what a first look shows (41 screen sets):
+
+- `.h`: C `#define NAME (id)` for every screen and element (IDs start at 256).
+- `.sdt`: plain XML (`<SevenUpDictionaryData>`): 102 `<Screen>`s with 579 `<TextSprite>`s, each
+  with ID, string `Key`, `Font`, position/size/scale/origin (640×480 space 🔍), text height and
+  spacing. 213 of 214 distinct keys resolve with `mtr lang get`. Fonts named: `fiesta` (388),
+  `impact4` (188, which has **no `.fnt`** in the install ❓), `ash94` (3).
+- `.sct`: text list of `#$Key#%` lines (the screen's string keys).
+- `.sc` (41, 1.6 MB): binary, two `5b3c fecd …` headers, then texture paths
+  (`u:\frontend\…\*.tga`). Presumably the full layout: image sprites, menus, animation ❓.
+- `.sc7` (41): binary with the same header, then data that looks like 128×128 textures
+  with palettes ❓.

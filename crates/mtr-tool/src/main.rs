@@ -5,6 +5,7 @@ mod commands;
 mod common;
 mod cut;
 mod dbl;
+mod font;
 mod hog;
 mod lang;
 mod light;
@@ -74,6 +75,11 @@ enum Cmd {
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
+    },
+    /// Work with bitmap fonts (data_dx/fonts/*.fnt + atlas .DBL)
+    Font {
+        #[command(subcommand)]
+        cmd: font::FontCmd,
     },
     /// Work with localisation dictionaries (data/lang/*.dct, *.chars)
     Lang {
@@ -282,6 +288,7 @@ fn main() -> Result<()> {
         Cmd::Cut { cmd } => cut::run(cmd),
         Cmd::Light { cmd } => light::run(cmd),
         Cmd::Lang { cmd } => lang::run(cmd),
+        Cmd::Font { cmd } => font::run(cmd),
         Cmd::Props { cmd } => props::run(cmd),
         Cmd::Sx { cmd } => sx::run(cmd),
         Cmd::Sound { cmd } => sound::run(cmd),

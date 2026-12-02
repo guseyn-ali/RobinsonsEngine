@@ -9,6 +9,7 @@ pub mod campath;
 pub mod collision;
 pub mod cut;
 pub mod dbl;
+pub mod font;
 pub mod hog;
 pub mod lang;
 pub mod light;
