@@ -574,7 +574,7 @@ Unresolved definitions (9 / 387):
 ## ❓ Binary formats still to decode
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
-- `.dba` sound banks, `.sc`/`.sc7`/`.sct`/`.sdt`, `.fnt`. (`.mdb`, `.var`, `.cut` now have sections above.)
+- `.sc`/`.sc7`/`.sct`/`.sdt`, `.fnt`. (`.dba` and `.dct` now have sections.) (`.mdb`, `.var`, `.cut` now have sections above.)
 
 ## Level characters (viewer, `crates/mtr-viewer/src/cast.rs`)
 
@@ -1027,4 +1027,51 @@ Decoded in `crates/mtr-formats/src/tables.rs` and verified across the whole inst
 | `data/playerdb.txt`, `data/trackdb.txt` | Text configs | — | Not used by the port; `trackdb.txt` is a leftover track list. Whether the game reads `playerdb.txt` is ❓ |
 
 * **Cross-reference (`mtr tables scan`):** `.AP` `inventoryName` resolves **0/11** against `inventoryInfo.sca` because `.AP` scripts use free-form progression tokens (`TP_wroom`, `TP_diningroom`, `TP_yard`, `*doorkey`, `skeleton_alloy`, etc.) rather than UI inventory definitions; `.sx` string tables match `inv=42`, `mission=13` table entries.
-* **`.sx` switch tables (`table_60`):** `0x002A` (`switch`) indexes into `table_60` (`align_up(s60, 4)`), stored as `(count, default_word)` followed by `count` `(case_val, target_word)` pairs Checked (K7) on all **365** `0x2A` sites in **85** scripts: 2,372 cases, every target word inside the switch's own function, every record used exactly once, 0 bad. `default_word = 0xFFFF_FFFF` means no default (fall through to the next instruction, which the compiler makes a `jmp` past the case bodies). Case bodies come *before* the switch; the pattern is `cases…; load value; switch #n; jmp end`.
+* **`.sx` switch tables (`table_60`):** `0x002A` (`switch`) indexes into `table_60` (`align_up(s60, 4)`), stored as `(count, default_word)` followed by `count` `(case_val, target_word)` pairs. Checked (K7) on all **365** `0x2A` sites in **85** scripts: 2,372 cases, every target word inside the switch's own function, every record used exactly once, 0 bad. `default_word = 0xFFFF_FFFF` means no default (fall through to the next instruction, which the compiler makes a `jmp` past the case bodies). Case bodies come *before* the switch; the pattern is `cases…; load value; switch #n; jmp end`.
+
+## ✅ Localisation — `data/lang/*.dct` (`DICT`) and `*.chars`
+
+Reader: `crates/mtr-formats/src/lang.rs`; CLI: `mtr lang list|get|scan`. Checked with
+`mtr lang scan`: all 3 `.dct` files (13,308 entries, 1,188 attribute rows) and 4 `.chars` files,
+**0 problems**.
+
+- **Files:** `<LANGUAGE>_<PLATFORM>.dct` holds the text (`ENGLISH_WIN32`, `ENGLISH_UK_WIN32`,
+  byte-identical in this install). `StringIDs_WIN32.dct` has the **same hash table**, but its strings
+  are the IDs (lower case). Joining the two by hash maps an ID to its text, so
+  `LevelName_a1_egypt` (from `WorldDatabase.txt`) resolves case-insensitively. The **hash
+  function is ❓**: CRC-32, FNV-1/1a, djb2, sdbm, ELF, one-at-a-time and ×31/×65599 variants
+  (raw, lower case, upper case) all fail. It isn't needed: `StringIDs` supplies ID → hash.
+- **Pointers** are self-relative: target = field offset + `i32` value + 1.
+- **Header** (0x20): `"DICT"`; `0x04` = 0x2000; `0x08` = 0x2d35bc3a; `0x0C` = 19 (all three ❓,
+  the same in every file); `0x10` slot count (5,324); `0x14` = 1 ❓; `0x18` ptr → first table
+  descriptor; `0x1C` table count (1).
+- **Slots** (12 bytes from 0x20): `u32 hash` (0 = empty; 888 empty), `ptr text`, `ptr link`
+  (0 = none). An entry sits at `hash % slot_count`, or after it by forward linear probing
+  (every entry reachable; max probe distance 66).
+- **Attribute table**, after the slots:
+  - Column records of 8 bytes (`ptr name`, `u32 kind`: 1 = `i32`, 3 = string pointer).
+  - Then 24-byte table descriptors: `ptr name`, `u32 column count`, `ptr columns`, `ptr rows`,
+    `u32 row size`, `u32 row count`.
+  - The only table is `SubTitle`, with columns `key` (string), `sequenceName` (string) and
+    `lineSequenceNum` (int); 12-byte rows, 594 of them.
+- **Link records** (6 bytes, right after the descriptors): `u16` always 1 (🔍 row count?), `u16`
+  always 0 (🔍 table index?), `u16 row`. Each of the 594 linked slots points to its own record,
+  and every row is linked exactly once.
+- **Rows**, then the **string blob**: a leading NUL, then NUL-terminated UTF-8.
+- **Voice lines:** the 594 linked entries are spoken lines. `key` is the line's ID in upper case
+  and names a clip in `data_dx/stream/english.hog`: **593 / 594** `<KEY>.OGG` exist (missing:
+  `BH004_ALT`). `sequenceName` groups lines into conversations (empty for 349 standalone lines),
+  and `lineSequenceNum` orders them (🔍 from the names and values).
+- **`StringIDs` quirk:** link records and rows are left out (594 × 18 bytes), but its pointers
+  into the string blob were not moved, so they all point 10,692 bytes too far. The reader detects
+  this by checking which shift makes every slot pointer land on a string start.
+- **Glyph codes:** bytes 0x0E–0x1F in the text are button/icon glyphs (🔍: they lead the `.chars`
+  lists and sit alone or inline in prompts).
+- **`.chars`:** UTF-16LE BOM + the characters the font needs (105). `_all` and `_default` are
+  identical here. Every character the English text uses (except space and line breaks) is in
+  `ENGLISH_WIN32_all.chars`.
+- **Uses in data:** 51 / 56 `WorldDatabase.txt` `displayname`s are IDs. The 5 that aren't are
+  debug and holo levels: `LevelName_action_figure_viewer`, `_holocharacter`, `_holobri2`,
+  `_holodave`, `_holodeep`. 75 of 32,439 `.sx` string constants are IDs (51 distinct).
+- **Not decoded:** `*.gfg` is the localisation tool's XML config (language, build and platform
+  lists); `*.bld` holds just a build name (`PC_EU`). The game doesn't need either to show text.

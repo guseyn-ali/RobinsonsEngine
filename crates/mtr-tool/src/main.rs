@@ -6,6 +6,7 @@ mod common;
 mod cut;
 mod dbl;
 mod hog;
+mod lang;
 mod light;
 mod mat;
 mod mesh;
@@ -73,6 +74,11 @@ enum Cmd {
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
+    },
+    /// Work with localisation dictionaries (data/lang/*.dct, *.chars)
+    Lang {
+        #[command(subcommand)]
+        cmd: lang::LangCmd,
     },
     /// Work with cutscenes (.cut: timeline, curves, animation)
     Cut {
@@ -275,6 +281,7 @@ fn main() -> Result<()> {
         Cmd::World { cmd } => world::run(cmd),
         Cmd::Cut { cmd } => cut::run(cmd),
         Cmd::Light { cmd } => light::run(cmd),
+        Cmd::Lang { cmd } => lang::run(cmd),
         Cmd::Props { cmd } => props::run(cmd),
         Cmd::Sx { cmd } => sx::run(cmd),
         Cmd::Sound { cmd } => sound::run(cmd),
