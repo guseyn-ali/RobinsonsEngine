@@ -20,6 +20,7 @@ pub mod skeleton;
 pub mod sound;
 pub mod sx;
 pub mod sx_ops;
+pub mod tables;
 pub mod texture;
 pub mod var;
 pub mod worlddb;

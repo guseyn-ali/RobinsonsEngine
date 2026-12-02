@@ -15,6 +15,7 @@ mod render;
 mod skel;
 mod sound;
 mod sx;
+mod tables;
 mod tex;
 mod vm;
 mod world;
@@ -117,6 +118,11 @@ enum Cmd {
     Particle {
         #[command(subcommand)]
         cmd: particle::ParticleCmd,
+    },
+    /// Work with game data tables (.sca, .col, .mission, .tbl, .tbd)
+    Tables {
+        #[command(subcommand)]
+        cmd: tables::TablesCmd,
     },
 }
 
@@ -276,5 +282,6 @@ fn main() -> Result<()> {
         Cmd::Camera { cmd } => camera::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
         Cmd::Particle { cmd } => particle::run(cmd),
+        Cmd::Tables { cmd } => tables::run(cmd),
     }
 }
