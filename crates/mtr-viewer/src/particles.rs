@@ -732,8 +732,8 @@ mod tests {
         body[0x0C..0x0E].copy_from_slice(&0u16.to_le_bytes());
         body[0x0E..0x10].copy_from_slice(&0u16.to_le_bytes());
         body[0x92] = life_frames;
-        body[0x98..0x9A].copy_from_slice(&655u16.to_le_bytes()); // ~1.0 m
-        body[0x9A..0x9C].copy_from_slice(&655u16.to_le_bytes());
+        body[0x98..0x9A].copy_from_slice(&100u16.to_le_bytes()); // 1.0 m
+        body[0x9A..0x9C].copy_from_slice(&100u16.to_le_bytes());
         body[0xB8..0xBC].copy_from_slice(&speed.to_le_bytes());
         body[0xD0..0xD4].copy_from_slice(&gravity.to_le_bytes());
         // Default curves (1.0, 0.25, 0.5, 0.75, 0.5, 1.0)

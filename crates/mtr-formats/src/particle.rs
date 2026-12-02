@@ -214,11 +214,15 @@ impl EmitterRecord {
         self.body[0x93]
     }
 
-    /// Base particle size in meters `(width, height)` (`+0x98`, `+0x9A` / 655.35).
+    /// Base particle size in metres `(width, height)`: `+0x98`, `+0x9A` in centimetres (🔍).
+    ///
+    /// Centimetres fit things of known size (median leaf 11 cm, drip 13 cm, bubble 19 cm,
+    /// flame 1.3 m) and the owner's reference frame of the Egypt fire pot; the earlier
+    /// `/ 655.35` made them 6.5x too small (leaves 1.7 cm, flames 20 cm).
     pub fn size_meters(&self) -> (f32, f32) {
         (
-            self.u16_at(0x98) as f32 / 655.35,
-            self.u16_at(0x9A) as f32 / 655.35,
+            self.u16_at(0x98) as f32 / 100.0,
+            self.u16_at(0x9A) as f32 / 100.0,
         )
     }
 
