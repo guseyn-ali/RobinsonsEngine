@@ -15,6 +15,7 @@ mod collide;
 mod cutscene;
 mod gamecam;
 mod gpu;
+mod input_script;
 mod look;
 mod music;
 mod particles;
@@ -93,6 +94,9 @@ struct Cli {
     /// Show the level's collision mesh instead of its visible geometry (C toggles)
     #[arg(long)]
     collision: bool,
+    /// Colour the collision view by `SurfType.tbl` surface tag instead of axis bucket (T toggles)
+    #[arg(long)]
+    collision_tags: bool,
     /// Open levels with the free camera instead of playing as Wilbur (F toggles)
     #[arg(long)]
     fly: bool,
@@ -102,6 +106,15 @@ struct Cli {
     /// Screenshots in play mode: run (hold Shift) while walking
     #[arg(long)]
     run: bool,
+    /// Headless input script (e.g. "W:0-1.5,Shift:0-1.5,Space@0.6,E@2.0")
+    #[arg(long)]
+    input: Option<String>,
+    /// Write per-frame player state, motion, position and velocity to a plain-text file
+    #[arg(long)]
+    trace_player: Option<PathBuf>,
+    /// Let Wilbur grab ledges and climb on any wall, not only `climbable`-tagged ones
+    #[arg(long)]
+    grab_anywhere: bool,
     /// Run the level's .sx scripts in the cooperative VM
     #[arg(long)]
     scripts: bool,
@@ -172,6 +185,7 @@ fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
         direction: dir.normalize_or_zero(),
         run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
         jump: held(KeyCode::Space),
+        interact: held(KeyCode::KeyE),
     }
 }
 
@@ -471,7 +485,12 @@ fn main() -> Result<()> {
         None
     } else {
         match play::Play::load(&cli.file, &scene) {
-            Ok(p) => p,
+            Ok(mut p) => {
+                if let Some(p) = p.as_mut() {
+                    p.player.grab_any = cli.grab_anywhere;
+                }
+                p
+            }
             Err(e) => {
                 eprintln!("play mode unavailable: {e:#}");
                 None
@@ -688,7 +707,13 @@ fn load_level_bundle(
     let mut play = if cli.fly {
         None
     } else {
-        play::Play::load(&cli.file, &scene).ok().flatten()
+        play::Play::load(&cli.file, &scene)
+            .ok()
+            .flatten()
+            .map(|mut p| {
+                p.player.grab_any = cli.grab_anywhere;
+                p
+            })
     };
     if let (Some(p), Some(at)) = (play.as_mut(), cli.at.as_deref()) {
         if let Some(n) = scene
@@ -996,6 +1021,7 @@ fn screenshot(
     let mut r = gpu::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb, scene);
     r.look = level_look(cli);
     r.show_collision = cli.collision;
+    r.show_collision_tags = cli.collision_tags;
     r.update_vertices(&scene.posed_vertices(clip, cli.time));
     upload_movers(&mut r, cast, &pickups);
     if let Some(s) = scripts.as_mut() {
@@ -1082,20 +1108,58 @@ fn screenshot(
             }
         }
         let start = p.player.pos;
-        let keys: HashSet<KeyCode> = if cli.run {
+        let input_seq = cli
+            .input
+            .as_deref()
+            .map(input_script::InputScript::parse)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("bad --input: {e}"))?;
+        let mut trace = cli
+            .trace_player
+            .as_ref()
+            .map(|_| input_script::PlayerTrace::new());
+        let default_keys: HashSet<KeyCode> = if cli.run {
             [KeyCode::KeyW, KeyCode::ShiftLeft].into()
         } else {
             [KeyCode::KeyW].into()
         };
-        let steps = (cli.walk * 60.0).round() as usize;
+        let duration = input_seq
+            .as_ref()
+            .map_or(cli.walk, |s| s.duration().max(cli.walk));
+        let dt = 1.0 / 60.0;
+        let steps = (duration * 60.0).round() as usize;
         let mut got = 0;
-        for _ in 0..steps {
+        for step_idx in 0..steps {
+            let t = step_idx as f32 * dt;
+            let keys = input_seq
+                .as_ref()
+                .map(|s| s.keys_at(t, dt))
+                .unwrap_or_else(|| default_keys.clone());
+            if input_seq.is_some() && keys.contains(&KeyCode::KeyE) {
+                if let Some(s) = scripts.as_mut() {
+                    s.interact_nearest(p.player.pos.to_array());
+                }
+            }
             let intent = if cut_player.is_some() {
                 player::Intent::default()
             } else {
                 intent_from_keys(&keys, &cam)
             };
-            p.step(1.0 / 60.0, intent);
+            p.step(dt, intent);
+            for (ni, base, cur) in p.moved_nodes.drain(..) {
+                r.set_node_transform(ni, scene, base, cur, [0.0; 3]);
+            }
+            if let Some(tr) = trace.as_mut() {
+                tr.record(
+                    t,
+                    p.player.state_name(),
+                    p.clip_name(),
+                    p.player.pos.to_array(),
+                    p.player.vel_y,
+                    p.player.speed,
+                    p.player.on_ground,
+                );
+            }
             let collected = pickups::collect(&mut pickups, p.player.pos);
             for (kind, node) in &collected {
                 println!("collected pickup: {kind} ({node})");
@@ -1148,24 +1212,26 @@ fn screenshot(
                 }
             }
         }
+        if let (Some(tr), Some(path)) = (trace, &cli.trace_player) {
+            tr.write(path)?;
+            println!("wrote player trace {}", path.display());
+        }
         if !pickups.is_empty() {
             println!("collected {got} of {} pickups", pickups.len());
         }
         // Let the animation settle into the current motion for a moment.
-        p.step(
-            1.0 / 60.0,
-            intent_from_keys(
-                &if steps > 0 && cut_player.is_none() {
-                    keys
-                } else {
-                    HashSet::new()
-                },
-                &cam,
-            ),
-        );
+        let end_keys = if steps > 0 && cut_player.is_none() {
+            input_seq
+                .as_ref()
+                .map(|s| s.keys_at(duration, dt))
+                .unwrap_or(default_keys)
+        } else {
+            HashSet::new()
+        };
+        p.step(1.0 / 60.0, intent_from_keys(&end_keys, &cam));
         println!(
             "after {:.1}s: Wilbur moved {:.2} m to {:.2?}, motion {:?}, on ground {}",
-            cli.walk,
+            duration,
             p.player.pos.distance(start),
             p.player.pos.to_array(),
             p.motion(),
@@ -1453,6 +1519,7 @@ impl ApplicationHandler for App {
         let mut renderer = gpu::Renderer::new(device, queue, config.format, &self.scene);
         renderer.look = level_look(&self.cli);
         renderer.show_collision = self.cli.collision;
+        renderer.show_collision_tags = self.cli.collision_tags;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
         if !self.cli.no_particles {
@@ -1567,6 +1634,9 @@ impl ApplicationHandler for App {
                     }
                     KeyCode::KeyP => s.playing = !s.playing,
                     KeyCode::KeyC => s.renderer.show_collision = !s.renderer.show_collision,
+                    KeyCode::KeyT => {
+                        s.renderer.show_collision_tags = !s.renderer.show_collision_tags;
+                    }
                     KeyCode::KeyL => {
                         if let Some(sc) = self.scripts.as_mut() {
                             let pos = self
@@ -1706,6 +1776,7 @@ impl ApplicationHandler for App {
                                 );
                                 renderer.look = level_look(&self.cli);
                                 renderer.show_collision = s.renderer.show_collision;
+                                renderer.show_collision_tags = s.renderer.show_collision_tags;
                                 upload_movers(&mut renderer, &nc, &npk);
                                 if let Some(p) = &np {
                                     renderer.set_actor(p.actor());
@@ -1795,6 +1866,10 @@ impl ApplicationHandler for App {
                             intent_from_keys(&s.keys, &s.camera)
                         };
                         p.step(dt, intent);
+                        for (ni, base, cur) in p.moved_nodes.drain(..) {
+                            s.renderer
+                                .set_node_transform(ni, &self.scene, base, cur, [0.0; 3]);
+                        }
                         for (kind, node) in pickups::collect(&mut self.pickups, p.player.pos) {
                             println!("collected pickup: {kind} ({node})");
                             let n = self.collected.entry(kind.clone()).or_default();

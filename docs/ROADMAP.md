@@ -128,7 +128,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done:** 29/29 `.dba` banks scan & decode 16-bit PCM (checked by ear by the owner: exported `metal_explode` (A1_SubBasement), `ant_glass_land` and `dahit` (Characters) play the sounds their names describe, at the right speed); 24/24 `0x600` & 21/21 `0x601` chunks scan with 0 problems.
 
 ### F8: Collision extras
-- **Status:** open · **Size:** M
+- **Status:** open (triangle `tag` bitfield decoded in E9a: bits 24–31 axis bucket, bits 16–23 `SurfType.tbl` index, bits 0–15 RGB565 colour; `0x281`, `0x284`, spatial tree still open) · **Size:** M
 - **Touches:** `formats/src/collision.rs`, `tool` (world group)
 - **Goal:** the per-object spatial tree, the triangle tag's surface types (6 values), the
   `0x281` chunk, and the convex hulls in `0x284`.
@@ -226,9 +226,17 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 ### E8: Game camera
 - **Status:** needs owner check (implemented in E19; play feel, camera volumes, and shake need in-window check) · **Depends:** F4 · **Size:** M
 
-### E9: Wilbur's moves: ledge grab, climbing, charge ball, Havoc gloves
-- **Status:** open (animations exist; behaviour needs F2 to match the game) · **Size:** XL
-- **Touches:** `viewer/src/player.rs`, `play.rs`
+### E9a: Wilbur's traversal moves (ledges, ladders, climbs, sidle, push/pull)
+- **Status:** done (Antigravity, branch ai/E9-wilbur-traversal; needs owner in-window check) · **Size:** L
+- **Touches:** `viewer/src/{player,play,collide,input_script(new),scene,gpu,main}.rs`, `formats/src/collision.rs`
+- **Done:** `PlayerState` state machine + `wilbur.mdb` clips (`Ground`, `Air`, `LedgeHang`, `LedgeShimmy`, `LedgePullup`, `Climb{Low,Medium,High}`, `Ladder`, `Sidle`, `PushPull`, `Landing`); headless `--input` & `--trace-player`; `--collision-tags` (`T` toggle); synthetic unit tests for every move.
+- **Review fixes (K11, Claude):** ledge grabs and climbs only on `climbable` (SurfType 7) walls, a **hypothesis** (`--grab-anywhere` turns it off), which stopped Wilbur escaping `a1_sciencefair` over its boundary wall; shimmy holds `LEDGEHANG` (no shimmy clip exists); thin ladders (the sciencefair gate) are climbed over when there is floor beyond, and a ladder jump-off only moves straight back; sidling ignores forward/jump and only steps off onto floor; landings after small and running drops no longer stop him (only `FallRecover` does); pushables move: their model, their collision (moving triangles in `CollisionWorld`; props without any collision get their node's bounding box, guessed), they stop at walls and can't be grabbed through walls; sidle zones and pushables survive the scripts' collision rebuilds.
+- **Verified in real levels (headless traces):** `a1_egypt` climbable ledge near `R1_PressurePlate_2` (ClimbLow onto the step, then LedgeHang → LedgePullup onto the 2.06 m dais; screenshot checked); `a2_oldtown` ClimbMedium; `a1_subbasement` PP_Vase9 pushed/pulled 1.77 m from `Blip2` (screenshot shows the vase moved), `a1_subbasement2` SodaPack1 pushed 2.0 m; `a1_robinson` `SIDLE_ENT2` sidle; sciencefair gate climb; walk-and-jump sweep over 5 levels × 8 headings with no fall out of a level that the level itself doesn't have.
+- **Open:** ladders that are objects (`Ladder1_*`, `Sand_Ladder`, `FireEscape_Ladder*`) aren't climbable yet; the only `ladder`-tagged surfaces are the sciencefair gate and fence strips; is `climbable` really the ledge marker; constants marked `// guessed` in `player.rs`; in-window feel.
+
+### E9b: Wilbur's combat & gadgets (charge ball, Havoc gloves, dodges, variants)
+- **Status:** open (animations exist; behaviour needs `wilbur.sx` / gadget logic) · **Size:** L
+- **Goal:** Charge ball, Havoc gloves, targeting/dodges, hit reactions, hamster ball, transporter cannon, monorail, digDug/mini-hamster variants.
 
 ### E10: Menus and HUD
 - **Status:** blocked · **Depends:** F12, F14

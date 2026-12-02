@@ -192,6 +192,9 @@ pub struct Renderer {
     cast: Vec<GpuBatch>,
     /// Draw the collision mesh instead of the visible geometry.
     pub show_collision: bool,
+    /// Colour the collision mesh by `SurfType.tbl` surface tag (bits 16..23) instead of axis bucket.
+    pub show_collision_tags: bool,
+    collision_tags: Vec<GpuBatch>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     /// Multisampled colour target, resolved into the HDR texture each frame.
     msaa: Option<(wgpu::TextureView, u32, u32)>,
@@ -482,6 +485,8 @@ impl Renderer {
             actor: Vec::new(),
             cast: Vec::new(),
             show_collision: false,
+            show_collision_tags: false,
+            collision_tags: Vec::new(),
             depth: None,
             msaa: None,
             post,
@@ -505,6 +510,7 @@ impl Renderer {
             }
         }
         r.collision = r.upload_batches(&scene.collision, base);
+        r.collision_tags = r.upload_batches(&scene.collision_tags, base);
         let disabled = vec![false; scene.node_positions.len()];
         r.set_prop_collision(&scene.prop_node_tris, &disabled, &[]);
         r
@@ -926,7 +932,11 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.uniform_bg, &[]);
             let list = if self.show_collision {
-                &self.collision
+                if self.show_collision_tags {
+                    &self.collision_tags
+                } else {
+                    &self.collision
+                }
             } else {
                 &self.batches
             };

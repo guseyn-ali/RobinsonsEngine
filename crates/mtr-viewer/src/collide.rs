@@ -14,6 +14,8 @@ pub struct Tri {
     pub b: Vec3,
     pub c: Vec3,
     pub n: Vec3,
+    /// `SurfType.tbl` index (`0` = default, `4` = ladder, `7` = climbable, `10..=12` = damage, `16..=18` = water).
+    pub surface_type: u8,
 }
 
 impl Tri {
@@ -95,6 +97,55 @@ impl Tri {
 /// `(base_pos, current_pos, rot_xyz)` transform for a moved `0x60` node.
 pub type NodeXform = ([f32; 3], [f32; 3], [f32; 3]);
 
+/// Sidle trigger region (from `.AP` `sidletrigger.sx` boxes or `SurfType` `sidle` / `sidlebarrier`).
+#[derive(Clone, Copy, Debug)]
+pub struct SidleZone {
+    pub min: Vec3,
+    pub max: Vec3,
+    /// Outward wall normal (unit XZ).
+    pub wall_normal: Vec3,
+}
+
+impl SidleZone {
+    pub fn contains(&self, p: Vec3) -> bool {
+        p.x >= self.min.x
+            && p.x <= self.max.x
+            && p.y >= self.min.y
+            && p.y <= self.max.y
+            && p.z >= self.min.z
+            && p.z <= self.max.z
+    }
+}
+
+/// Pushable/pullable prop (`propPushPullable=True` in `.AP`).
+#[derive(Clone, Debug)]
+pub struct PushableBox {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    /// Scene node whose model and collision move with the box (`usize::MAX` in tests).
+    pub node: usize,
+    /// The node's position in the level file; the box has moved by `center - start_center`.
+    pub base: Vec3,
+    pub start_center: Vec3,
+    /// This box's triangles inside `CollisionWorld::tris` (the dynamic tail), if any.
+    pub tris: std::ops::Range<usize>,
+}
+
+impl PushableBox {
+    /// A box with no scene node (unit tests).
+    #[cfg(test)]
+    pub fn bare(center: Vec3, half_extents: Vec3) -> Self {
+        PushableBox {
+            center,
+            half_extents,
+            node: usize::MAX,
+            base: center,
+            start_center: center,
+            tris: 0..0,
+        }
+    }
+}
+
 pub struct CollisionWorld {
     pub tris: Vec<Tri>,
     origin: Vec2,
@@ -103,6 +154,11 @@ pub struct CollisionWorld {
     cells: Vec<Vec<u32>>,
     /// Lowest corner of all triangles (falling far below it means "fell out of the level").
     pub min: Vec3,
+    pub sidle_zones: Vec<SidleZone>,
+    pub pushables: Vec<PushableBox>,
+    /// `tris[dynamic_start..]` are moving triangles (pushed props): not in the grid, every
+    /// query checks them.
+    dynamic_start: usize,
 }
 
 impl CollisionWorld {
@@ -115,6 +171,7 @@ impl CollisionWorld {
                 b: Vec3::from(t.vertices[1]),
                 c: Vec3::from(t.vertices[2]),
                 n: Vec3::from(t.normal),
+                surface_type: t.surface_type(),
             })
             .collect();
         Self::from_tris(tris)
@@ -140,6 +197,7 @@ impl CollisionWorld {
                 b,
                 c,
                 n: if n.y < 0.0 { -n } else { n },
+                surface_type: 0,
             })
         }));
         Self::from_tris(tris)
@@ -192,6 +250,7 @@ impl CollisionWorld {
                     b,
                     c,
                     n: if n.y < 0.0 { -n } else { n },
+                    surface_type: 0,
                 });
             }
         }
@@ -220,6 +279,9 @@ impl CollisionWorld {
             nz,
             cells: Vec::new(),
             min,
+            sidle_zones: Vec::new(),
+            pushables: Vec::new(),
+            dynamic_start: tris.len(),
         };
         for (i, t) in tris.iter().enumerate() {
             let lo = Vec2::new(t.a.x.min(t.b.x).min(t.c.x), t.a.z.min(t.b.z).min(t.c.z));
@@ -255,7 +317,57 @@ impl CollisionWorld {
         }
         out.sort_unstable();
         out.dedup();
+        out.extend(self.dynamic_start as u32..self.tris.len() as u32);
         out
+    }
+
+    /// Adds moving triangles (a pushable prop) and returns their range in `tris`.
+    pub fn add_dynamic(&mut self, tris: impl IntoIterator<Item = Tri>) -> std::ops::Range<usize> {
+        let start = self.tris.len();
+        self.tris.extend(tris);
+        start..self.tris.len()
+    }
+
+    /// Moves a range of dynamic triangles by `delta`.
+    pub fn translate_dynamic(&mut self, range: std::ops::Range<usize>, delta: Vec3) {
+        let lo = range.start.max(self.dynamic_start);
+        let hi = range.end.min(self.tris.len());
+        for t in &mut self.tris[lo..hi] {
+            t.a += delta;
+            t.b += delta;
+            t.c += delta;
+        }
+    }
+
+    /// Whether a segment hits a static (non-moving) triangle.
+    pub fn ray_static(&self, from: Vec3, to: Vec3) -> bool {
+        let delta = to - from;
+        let len = delta.length();
+        if len < 1e-6 {
+            return false;
+        }
+        let dir = delta / len;
+        let (lo, hi) = (from.min(to), from.max(to));
+        self.near(Vec2::new(lo.x, lo.z), Vec2::new(hi.x, hi.z))
+            .into_iter()
+            .filter(|&i| (i as usize) < self.dynamic_start)
+            .any(|i| self.tris[i as usize].ray(from, dir, len).is_some())
+    }
+
+    /// Carries the traversal markers and moving props of `old` into a rebuilt world (the
+    /// scripts rebuild collision when doors move; E9 review: zones and boxes were lost).
+    pub fn carry_traversal_from(&mut self, old: &CollisionWorld) {
+        self.sidle_zones = old.sidle_zones.clone();
+        self.pushables = old.pushables.clone();
+        let dynamic = old.tris[old.dynamic_start..].to_vec();
+        let start = self.tris.len();
+        self.tris.extend(dynamic);
+        for b in &mut self.pushables {
+            if b.tris.end > b.tris.start {
+                let off = b.tris.start - old.dynamic_start;
+                b.tris = start + off..start + off + b.tris.len();
+            }
+        }
     }
 
     /// The highest walkable surface under (p.x, p.z) whose height is within
@@ -342,6 +454,10 @@ impl CollisionWorld {
 
     /// Distance to the first triangle hit going from `from` to `to`, if any.
     pub fn ray(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        self.ray_hit(from, to).map(|(t, _)| t)
+    }
+
+    pub fn ray_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, Tri)> {
         let delta = to - from;
         let len = delta.length();
         if len < 1e-6 {
@@ -351,8 +467,11 @@ impl CollisionWorld {
         let (lo, hi) = (from.min(to), from.max(to));
         self.near(Vec2::new(lo.x, lo.z), Vec2::new(hi.x, hi.z))
             .into_iter()
-            .filter_map(|i| self.tris[i as usize].ray(from, dir, len))
-            .min_by(|a, b| a.total_cmp(b))
+            .filter_map(|i| {
+                let tri = self.tris[i as usize];
+                tri.ray(from, dir, len).map(|t| (t, tri))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 }
 
@@ -374,12 +493,14 @@ pub mod tests {
                 b: d,
                 c: b,
                 n: Vec3::Y,
+                surface_type: 0,
             },
             Tri {
                 a: b,
                 b: d,
                 c,
                 n: Vec3::Y,
+                surface_type: 0,
             },
         ]
     }
@@ -398,12 +519,14 @@ pub mod tests {
                 b,
                 c,
                 n: Vec3::NEG_X,
+                surface_type: 0,
             },
             Tri {
                 a,
                 b: c,
                 c: d,
                 n: Vec3::NEG_X,
+                surface_type: 0,
             },
         ]
     }
@@ -457,6 +580,7 @@ pub mod tests {
             b: Vec3::X,
             c: Vec3::Z,
             n: Vec3::Y,
+            surface_type: 0,
         };
         assert!(t
             .closest_point(Vec3::new(0.2, 1.0, 0.2))

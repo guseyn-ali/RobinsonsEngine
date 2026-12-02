@@ -20,22 +20,19 @@ pub struct Play {
     pub player: Player,
     pub world: CollisionWorld,
     actor: Scene,
-    /// Clip index per motion: Idle, Walk, Run, Air.
-    clips: [Option<usize>; 4],
+    /// Clip index per [`Motion`] variant (`Motion::index()`).
+    clips: [Option<usize>; Motion::ALL.len()],
     motion: Motion,
     clip_time: f32,
     pub model_name: String,
     /// The node the player started at, or a note that none was found.
     pub spawn_name: String,
+    /// Pushed props to redraw: `(node, base, current)` positions, drained by the viewer.
+    pub moved_nodes: Vec<(usize, [f32; 3], [f32; 3])>,
 }
 
 fn motion_slot(m: Motion) -> usize {
-    match m {
-        Motion::Idle => 0,
-        Motion::Walk => 1,
-        Motion::Run => 2,
-        Motion::Air => 3,
-    }
+    m.index()
 }
 
 /// Finds `dir/name` ignoring case (the game's file names use mixed case).
@@ -74,7 +71,54 @@ impl Play {
         if level.collision_objects.is_empty() {
             return Ok(None);
         }
-        let world = CollisionWorld::with_props(&level.collision_objects, &level.prop_triangles);
+        let (zones, mut pushables) = load_ap_traversal_markers(level_file, level);
+        // A pushable prop's triangles leave the static grid and become moving triangles.
+        let moving: Vec<&[[[f32; 3]; 3]]> = pushables
+            .iter()
+            .filter_map(|b| {
+                level
+                    .prop_node_tris
+                    .iter()
+                    .find(|(ni, _)| *ni == b.node)
+                    .map(|(_, t)| t.as_slice())
+            })
+            .collect();
+        let static_props: Vec<[[f32; 3]; 3]> = level
+            .prop_triangles
+            .iter()
+            .filter(|t| !moving.iter().any(|m| m.contains(t)))
+            .copied()
+            .collect();
+        let mut world = CollisionWorld::with_props(&level.collision_objects, &static_props);
+        world.sidle_zones = zones;
+        for b in &mut pushables {
+            let Some((_, raw)) = level.prop_node_tris.iter().find(|(ni, _)| *ni == b.node) else {
+                continue;
+            };
+            b.tris = world.add_dynamic(raw.iter().filter_map(|t| {
+                let [a, b2, c] = t.map(Vec3::from);
+                let n = (b2 - a).cross(c - a);
+                (n.length_squared() > 1e-12).then(|| {
+                    let n = n.normalize();
+                    crate::collide::Tri {
+                        a,
+                        b: b2,
+                        c,
+                        n: if n.y < 0.0 { -n } else { n },
+                        surface_type: 0,
+                    }
+                })
+            }));
+        }
+        // Most pushables (the a1_subbasement vases, the a1_subbasement2 soda packs) have no
+        // collision at all, in the level or on their node: give them their node's bounding box
+        // (guessed shape) so they block Wilbur and can be pushed.
+        for b in &mut pushables {
+            if b.tris.is_empty() {
+                b.tris = world.add_dynamic(box_tris(b.center, b.half_extents));
+            }
+        }
+        world.pushables = pushables;
         // A named spawn node, else a spot on the floor near the middle of the level.
         let (spawn_pos, spawn_facing, spawn_name) =
             match crate::scene::find_spawn(&level.node_positions) {
@@ -107,8 +151,10 @@ impl Play {
         let mdb = std::fs::read(&mdb_path)?;
         let actor = Scene::load(&dbl, Some(&mdb), None)?;
 
-        let clip = |action: &str| actor.find_action(action);
-        let clips = [clip("STANCE"), clip("WALK"), clip("RUN"), clip("JUMPSMALL")];
+        let mut clips = [None; Motion::ALL.len()];
+        for m in Motion::ALL {
+            clips[m.index()] = actor.find_action(m.action_name());
+        }
 
         let mut player = Player::new(spawn_pos, spawn_facing);
         player.settle(&world);
@@ -121,6 +167,7 @@ impl Play {
             clip_time: 0.0,
             model_name: model,
             spawn_name,
+            moved_nodes: Vec::new(),
         }))
     }
 
@@ -130,7 +177,18 @@ impl Play {
 
     /// Advances the simulation and the animation clock by `dt` seconds.
     pub fn step(&mut self, dt: f32, intent: Intent) {
-        self.player.update(dt, intent, &self.world);
+        let before: Vec<Vec3> = self.world.pushables.iter().map(|b| b.center).collect();
+        self.player.update_world(dt, intent, &mut self.world);
+        for (i, old) in before.into_iter().enumerate() {
+            let b = self.world.pushables[i].clone();
+            let delta = b.center - old;
+            if delta != Vec3::ZERO {
+                self.world.translate_dynamic(b.tris.clone(), delta);
+                let cur = b.base + (b.center - b.start_center);
+                self.moved_nodes
+                    .push((b.node, b.base.to_array(), cur.to_array()));
+            }
+        }
         let motion = self.player.motion();
         if motion != self.motion {
             self.motion = motion;
@@ -143,15 +201,23 @@ impl Play {
         self.clips[motion_slot(self.motion)].or(self.clips[0])
     }
 
+    /// Action name of the currently active animation clip (e.g. `"STANCE"`).
+    pub fn clip_name(&self) -> &str {
+        self.current_clip()
+            .and_then(|c| self.actor.actions.get(c))
+            .map(String::as_str)
+            .unwrap_or("<none>")
+    }
+
     /// Wilbur's vertices for this frame: posed by the current clip, turned to face his
     /// direction and placed at his position.
     pub fn posed_actor(&self) -> Vec<Vec<GpuVertex>> {
         let clip = self.current_clip();
         let end = clip.map_or(1.0, |c| self.actor.clip_end(c).max(1.0));
-        let time = if self.motion == Motion::Air {
-            self.clip_time.min(end) // hold the airborne pose
-        } else {
+        let time = if self.motion.loops() {
             self.clip_time % end
+        } else {
+            self.clip_time.min(end) // hold the final pose for one-shot motions
         };
         let (s, c) = self.player.facing.sin_cos();
         let pos = self.player.pos;
@@ -195,6 +261,130 @@ impl Play {
     pub fn motion(&self) -> Motion {
         self.motion
     }
+}
+
+/// The four sides and top of an axis-aligned box, normals pointing out.
+fn box_tris(center: Vec3, half: Vec3) -> Vec<crate::collide::Tri> {
+    let c = |sx: f32, sy: f32, sz: f32| center + half * Vec3::new(sx, sy, sz);
+    let quad = |a: Vec3, b: Vec3, cc: Vec3, d: Vec3, n: Vec3| {
+        [
+            crate::collide::Tri {
+                a,
+                b,
+                c: cc,
+                n,
+                surface_type: 0,
+            },
+            crate::collide::Tri {
+                a,
+                b: cc,
+                c: d,
+                n,
+                surface_type: 0,
+            },
+        ]
+    };
+    let mut out = Vec::with_capacity(10);
+    out.extend(quad(
+        c(-1., -1., 1.),
+        c(1., -1., 1.),
+        c(1., 1., 1.),
+        c(-1., 1., 1.),
+        Vec3::Z,
+    ));
+    out.extend(quad(
+        c(1., -1., -1.),
+        c(-1., -1., -1.),
+        c(-1., 1., -1.),
+        c(1., 1., -1.),
+        Vec3::NEG_Z,
+    ));
+    out.extend(quad(
+        c(1., -1., 1.),
+        c(1., -1., -1.),
+        c(1., 1., -1.),
+        c(1., 1., 1.),
+        Vec3::X,
+    ));
+    out.extend(quad(
+        c(-1., -1., -1.),
+        c(-1., -1., 1.),
+        c(-1., 1., 1.),
+        c(-1., 1., -1.),
+        Vec3::NEG_X,
+    ));
+    out.extend(quad(
+        c(-1., 1., 1.),
+        c(1., 1., 1.),
+        c(1., 1., -1.),
+        c(-1., 1., -1.),
+        Vec3::Y,
+    ));
+    out
+}
+
+/// Reads sidle zones (`ai=sidletrigger.sx`) and pushable props (`propPushPullable=True`)
+/// from the level's `.AP` file and `0x60` node bounds.
+fn load_ap_traversal_markers(
+    level_file: &Path,
+    level: &Scene,
+) -> (
+    Vec<crate::collide::SidleZone>,
+    Vec<crate::collide::PushableBox>,
+) {
+    let mut zones = Vec::new();
+    let mut boxes = Vec::new();
+    let ap = level_file
+        .parent()
+        .zip(level_file.file_stem().and_then(|s| s.to_str()))
+        .and_then(|(dir, stem)| find_file(dir, &format!("{stem}.AP")))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| mtr_formats::ap::ApFile::parse(&t).ok());
+    let Some(ap) = ap else {
+        return (zones, boxes);
+    };
+    for sec in &ap.sections {
+        let is_sidle = sec
+            .get("ai")
+            .is_some_and(|v| v.eq_ignore_ascii_case("sidletrigger.sx"));
+        let is_push = sec
+            .get("proppushpullable")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if !is_sidle && !is_push {
+            continue;
+        }
+        if let Some((_, bmin, bmax)) = level
+            .node_bounds
+            .iter()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(&sec.name))
+        {
+            let min = Vec3::from(*bmin);
+            let max = Vec3::from(*bmax);
+            if is_sidle {
+                zones.push(crate::collide::SidleZone {
+                    min,
+                    max,
+                    wall_normal: Vec3::ZERO,
+                });
+            }
+            let node = level
+                .node_positions
+                .iter()
+                .position(|(n, _, _)| n.eq_ignore_ascii_case(&sec.name));
+            if let (true, Some(ni)) = (is_push, node) {
+                let center = (min + max) * 0.5;
+                boxes.push(crate::collide::PushableBox {
+                    center,
+                    half_extents: (max - min) * 0.5,
+                    node: ni,
+                    base: Vec3::from(level.node_positions[ni].1),
+                    start_center: center,
+                    tris: 0..0,
+                });
+            }
+        }
+    }
+    (zones, boxes)
 }
 
 #[cfg(test)]

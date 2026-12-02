@@ -1209,12 +1209,23 @@ impl ScriptRuntime {
             }
             if self.dirty_collision {
                 self.dirty_collision = false;
-                p.world = crate::collide::CollisionWorld::with_node_props(
+                // Pushed props live in the world's moving triangles: keep them out of the
+                // static rebuild and carry them (and the sidle zones) over.
+                let mut disabled = disabled;
+                for b in &p.world.pushables {
+                    if b.node >= disabled.len() {
+                        disabled.resize(b.node + 1, false);
+                    }
+                    disabled[b.node] = true;
+                }
+                let mut world = crate::collide::CollisionWorld::with_node_props(
                     &scene.collision_objects,
                     &self.collision_node_tris,
                     &disabled,
                     &moved_list,
                 );
+                world.carry_traversal_from(&p.world);
+                p.world = world;
             }
         } else {
             self.dirty_collision = false;
