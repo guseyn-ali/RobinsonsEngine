@@ -41,6 +41,12 @@ const CLIMB_LOW_TIME: f32 = 210.0 / 300.0; // data: wilbur.mdb clip 115 end=210 
 const CLIMB_MED_TIME: f32 = 280.0 / 300.0; // data: wilbur.mdb clip 116 end=280 @ 300 ticks/s
 const CLIMB_HIGH_TIME: f32 = 290.0 / 300.0; // data: wilbur.mdb clip 117 end=290 @ 300 ticks/s
 
+// --- Ladder constants ---
+const SURF_LADDER: u8 = 4; // data: SurfType.tbl line index 4 (ladder:static)
+const LADDER_REACH: f32 = RADIUS + 0.45; // guessed
+const LADDER_SPEED: f32 = 2.0; // data: wilbur.mdb clips 41-44 MotionRate=2.0
+const LADDER_STEP_TIME: f32 = 90.0 / 300.0; // data: wilbur.mdb clip 41 end=90 @ 300 ticks/s
+
 /// Height band for obstacle vault/clamber (`ClimbLow`, `ClimbMedium`, `ClimbHigh` in `wilbur.sx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClimbBand {
@@ -269,6 +275,9 @@ pub struct Player {
     drop_cooldown: f32,
     pullup_start: Vec3,
     pullup_end: Vec3,
+    ladder_dir: i8,
+    ladder_phase: bool,
+    ladder_timer: f32,
     spawn: Vec3,
 }
 
@@ -288,6 +297,9 @@ impl Player {
             drop_cooldown: 0.0,
             pullup_start: Vec3::ZERO,
             pullup_end: Vec3::ZERO,
+            ladder_dir: 0,
+            ladder_phase: false,
+            ladder_timer: 0.0,
             spawn,
         }
     }
@@ -324,7 +336,13 @@ impl Player {
             PlayerState::Climb(ClimbBand::Low) => Motion::ClimbLow,
             PlayerState::Climb(ClimbBand::Medium) => Motion::ClimbMedium,
             PlayerState::Climb(ClimbBand::High) => Motion::ClimbHigh,
-            PlayerState::Ladder => Motion::LadderGrab,
+            PlayerState::Ladder => match (self.ladder_dir, self.ladder_phase) {
+                (1, false) => Motion::LadderUpLeft,
+                (1, true) => Motion::LadderUpRight,
+                (-1, false) => Motion::LadderDownLeft,
+                (-1, true) => Motion::LadderDownRight,
+                _ => Motion::LadderStop,
+            },
             PlayerState::Sidle => Motion::SidleStop,
             PlayerState::PushPull => Motion::PushPullStance,
             PlayerState::Landing => Motion::Land,
@@ -347,6 +365,10 @@ impl Player {
             }
             PlayerState::Climb(band) => {
                 self.update_pullup_motion(dt, band.duration());
+                return;
+            }
+            PlayerState::Ladder => {
+                self.update_ladder(dt, intent, world);
                 return;
             }
             _ => {}
@@ -378,6 +400,24 @@ impl Player {
             diff = (diff + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
             self.facing += diff.clamp(-TURN_RATE * dt, TURN_RATE * dt);
+        }
+
+        let dir_n = dir.normalize_or_zero();
+        if self.drop_cooldown <= 0.0 && dir_n.length_squared() > 0.1 {
+            if let Some((lad_pt, lad_n)) = probe_ladder(self.pos, dir_n, world) {
+                self.state = PlayerState::Ladder;
+                self.ledge_normal = lad_n;
+                self.pos.x = lad_pt.x + lad_n.x * (RADIUS + 0.05);
+                self.pos.z = lad_pt.z + lad_n.z * (RADIUS + 0.05);
+                self.facing = (-lad_n.x).atan2(-lad_n.z);
+                self.vel_y = 0.0;
+                self.speed = 0.0;
+                self.on_ground = false;
+                self.ladder_dir = 0;
+                self.ladder_phase = false;
+                self.ladder_timer = 0.0;
+                return;
+            }
         }
 
         // Vertical: jump, climb obstacle, fall, land.
@@ -535,6 +575,66 @@ impl Player {
         }
     }
 
+    fn update_ladder(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
+        let lad_n = self.ledge_normal;
+        let into_ladder = -lad_n;
+        if intent.jump {
+            self.state = PlayerState::Air;
+            self.on_ground = false;
+            self.vel_y = JUMP_SPEED * 0.6; // guessed
+            self.drop_cooldown = LEDGE_DROP_COOLDOWN;
+            self.pos += lad_n * 0.25;
+            return;
+        }
+        let dir = Vec3::new(intent.direction.x, 0.0, intent.direction.z);
+        let fwd_dot = dir.dot(into_ladder);
+        if fwd_dot > 0.3 {
+            self.ladder_dir = 1;
+            self.pos.y += LADDER_SPEED * dt;
+            self.speed = LADDER_SPEED;
+            self.ladder_timer += dt;
+            if self.ladder_timer >= LADDER_STEP_TIME {
+                self.ladder_timer -= LADDER_STEP_TIME;
+                self.ladder_phase = !self.ladder_phase;
+            }
+            // Exit at top if ladder surface ends above chest and there is walkable floor behind it.
+            let still_on_ladder = probe_ladder(self.pos, into_ladder, world).is_some();
+            if !still_on_ladder {
+                let top_probe = self.pos + into_ladder * (RADIUS + 0.45) + Vec3::Y * 0.5;
+                if let Some((top_y, _)) = world.floor(top_probe, 0.5, 1.0) {
+                    self.pos = Vec3::new(top_probe.x, top_y, top_probe.z);
+                    self.vel_y = 0.0;
+                    self.on_ground = true;
+                    self.state = PlayerState::Ground;
+                    self.speed = 0.0;
+                    return;
+                }
+                self.pos.y -= LADDER_SPEED * dt;
+                self.ladder_dir = 0;
+                self.speed = 0.0;
+            }
+        } else if fwd_dot < -0.3 {
+            self.ladder_dir = -1;
+            self.pos.y -= LADDER_SPEED * dt;
+            self.speed = LADDER_SPEED;
+            self.ladder_timer += dt;
+            if self.ladder_timer >= LADDER_STEP_TIME {
+                self.ladder_timer -= LADDER_STEP_TIME;
+                self.ladder_phase = !self.ladder_phase;
+            }
+            if let Some((floor_y, _)) = world.floor(self.pos, 0.1, 0.15) {
+                self.pos.y = floor_y;
+                self.vel_y = 0.0;
+                self.on_ground = true;
+                self.state = PlayerState::Ground;
+                self.speed = 0.0;
+            }
+        } else {
+            self.ladder_dir = 0;
+            self.speed = 0.0;
+        }
+    }
+
     /// Keeps the feet on the floor when walking (stairs, ramps, small drops); starts a
     /// fall when the floor drops away by more than a step.
     fn follow_ground(&mut self, world: &CollisionWorld) {
@@ -639,6 +739,27 @@ fn probe_ledge_range(
         return None;
     }
     Some((wall_pt, wall_n, Vec3::new(top_x, top_y, top_z)))
+}
+
+/// Probes for a climbable ladder wall (`surface_type == SURF_LADDER`) in front of `pos`.
+fn probe_ladder(pos: Vec3, forward: Vec3, world: &CollisionWorld) -> Option<(Vec3, Vec3)> {
+    let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
+    if fwd.length_squared() < 0.5 {
+        return None;
+    }
+    for probe_y in [0.6, 1.2] {
+        let from = pos + Vec3::Y * probe_y;
+        let to = from + fwd * LADDER_REACH;
+        if let Some((t, tri)) = world.ray_hit(from, to) {
+            if tri.surface_type == SURF_LADDER && tri.n.y.abs() < 0.3 {
+                let wn = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
+                if wn.dot(fwd) < -0.5 {
+                    return Some((from + fwd * t, wn));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -948,5 +1069,54 @@ mod tests {
                 p.pos
             );
         }
+    }
+
+    #[test]
+    fn climbs_ladder_up_down_and_exits_top_and_jump_off() {
+        let mut tris = floor(0.0);
+        // Top platform at y = 4.0, z in [2.0, 6.0].
+        let (a, b, c, d) = (
+            Vec3::new(-2.0, 4.0, 2.0),
+            Vec3::new(2.0, 4.0, 2.0),
+            Vec3::new(2.0, 4.0, 6.0),
+            Vec3::new(-2.0, 4.0, 6.0),
+        );
+        tris.push(Tri { a, b: d, c: b, n: Vec3::Y, surface_type: 0 });
+        tris.push(Tri { a: b, b: d, c, n: Vec3::Y, surface_type: 0 });
+        // Ladder wall at z = 2.0, y in [0.0, 4.0], surface_type = SURF_LADDER.
+        let (e, f) = (Vec3::new(-1.0, 0.0, 2.0), Vec3::new(1.0, 0.0, 2.0));
+        let (g, h) = (Vec3::new(-1.0, 4.0, 2.0), Vec3::new(1.0, 4.0, 2.0));
+        tris.push(Tri { a: e, b: g, c: f, n: Vec3::NEG_Z, surface_type: SURF_LADDER });
+        tris.push(Tri { a: f, b: g, c: h, n: Vec3::NEG_Z, surface_type: SURF_LADDER });
+        let w = CollisionWorld::from_tris(tris);
+
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
+        p.settle(&w);
+        // Walk into ladder -> enters Ladder state and climbs partway up.
+        run_for(&mut p, &w, 0.8, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Ladder);
+        let mid_y = p.pos.y;
+        assert!(mid_y > 0.5 && mid_y < 4.0, "climbed to {mid_y}");
+
+        // Stop on ladder.
+        run_for(&mut p, &w, 0.2, Intent::default());
+        assert_eq!(p.state, PlayerState::Ladder);
+        assert_eq!(p.motion(), Motion::LadderStop);
+
+        // Climb down slightly, then back up to the top exit.
+        run_for(&mut p, &w, 0.2, walk(Vec3::NEG_Z));
+        assert!(p.pos.y < mid_y);
+        run_for(&mut p, &w, 2.5, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Ground);
+        assert!(p.on_ground && (p.pos.y - 4.0).abs() < 1e-3 && p.pos.z > 2.0, "top exit: {}", p.pos);
+
+        // Jump off mid-ladder.
+        let mut p2 = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
+        p2.settle(&w);
+        run_for(&mut p2, &w, 0.6, walk(Vec3::Z));
+        assert_eq!(p2.state, PlayerState::Ladder);
+        p2.update(DT, Intent { jump: true, ..Default::default() }, &w);
+        assert_eq!(p2.state, PlayerState::Air);
+        assert!(p2.vel_y > 0.0);
     }
 }
