@@ -285,6 +285,47 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             "pops name (1), pushes handle/int (delta 0)",
         )),
         "ParticleEffectCreate" => Some((Some(4), 0, RET_NONE, Confidence::High, "void (delta -4)")),
+        "ParticleEmitterCreate" => Some((
+            Some(4),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "handle (delta -3)",
+        )),
+        "ParticleEmitterCreateFromActor" => Some((
+            Some(2),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "handle (delta -1)",
+        )),
+        "ParticleEmitterCreateFromActorWithScale" => Some((
+            Some(3),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "handle (delta -2)",
+        )),
+        "ParticleEmitterActivate"
+        | "ParticleEmitterDeactivate"
+        | "ParticleEmitterEnd"
+        | "ParticleEmitterKill"
+        | "ParticleEmitterUseMyMatrix" => {
+            Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)"))
+        }
+        "ParticleEmitterIsActive" => Some((Some(1), 1, RET_INT, Confidence::High, "int (delta 0)")),
+        "ParticleEmitterGetDelay" => {
+            Some((Some(1), 1, RET_FLOAT, Confidence::High, "float (delta 0)"))
+        }
+        "ParticleEmitterSetDelay" | "ParticleEmitterSetPath" => {
+            Some((Some(2), 0, RET_NONE, Confidence::High, "void (delta -2)"))
+        }
+        "ParticleEmitterSetLOD" => {
+            Some((Some(3), 0, RET_NONE, Confidence::High, "void (delta -3)"))
+        }
+        "ParticleEmitterSetPosition" | "ParticleEmitterSetOrientation" => {
+            Some((Some(4), 0, RET_NONE, Confidence::High, "void (delta -4)"))
+        }
         "ParameterSetString" => Some((Some(3), 0, RET_NONE, Confidence::High, "void (delta -3)")),
         "ActorGetFacingVector" => Some((
             Some(1),

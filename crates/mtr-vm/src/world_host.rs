@@ -113,6 +113,27 @@ pub enum HostAction {
     PlayCutScene {
         name: String,
     },
+    ParticleEffectCreate {
+        name: String,
+        pos: [f32; 3],
+    },
+    ParticleEmitterCreate {
+        handle: u32,
+        name: String,
+        pos: [f32; 3],
+        lod_override: Option<f32>,
+    },
+    ParticleEmitterActive {
+        handle: u32,
+        active: bool,
+    },
+    ParticleEmitterSetPosition {
+        handle: u32,
+        pos: [f32; 3],
+    },
+    ParticleEmitterKill {
+        handle: u32,
+    },
     Speak {
         actor: u32,
         line: String,
@@ -261,6 +282,8 @@ pub struct WorldHost {
     pub camera_target: [f32; 3],
     pub camera_facing: [f32; 3],
     pub cutscene_playing: bool,
+    particle_emitters: BTreeMap<u32, (bool, f32)>,
+    next_particle_handle: u32,
 }
 
 impl Default for WorldHost {
@@ -304,6 +327,8 @@ impl WorldHost {
             camera_target: [0.0, 1.0, 0.0],
             camera_facing: [0.0, 0.0, 1.0],
             cutscene_playing: false,
+            particle_emitters: BTreeMap::new(),
+            next_particle_handle: 1,
         }
     }
 
@@ -2013,6 +2038,138 @@ impl Host for WorldHost {
             "IsCutScenePlaying" => {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Int(i32::from(self.cutscene_playing))]
+            }
+            "ParticleEffectCreate" => {
+                self.record_call(name, ImplKind::Real);
+                let fx = args.first().map(Value::as_str).unwrap_or_default();
+                let x = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let y = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let z = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                if !fx.is_empty() {
+                    self.pending_actions.push(HostAction::ParticleEffectCreate {
+                        name: fx,
+                        pos: [x, y, z],
+                    });
+                }
+                Vec::new()
+            }
+            "ParticleEmitterCreate" => {
+                self.record_call(name, ImplKind::Real);
+                let fx = args.first().map(Value::as_str).unwrap_or_default();
+                let x = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let y = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let z = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                let handle = self.next_particle_handle;
+                self.next_particle_handle += 1;
+                self.particle_emitters.insert(handle, (false, 0.0));
+                if !fx.is_empty() {
+                    self.pending_actions
+                        .push(HostAction::ParticleEmitterCreate {
+                            handle,
+                            name: fx,
+                            pos: [x, y, z],
+                            lod_override: None,
+                        });
+                }
+                vec![Value::Handle(handle)]
+            }
+            "ParticleEmitterCreateFromActor" | "ParticleEmitterCreateFromActorWithScale" => {
+                self.record_call(name, ImplKind::Real);
+                let fx = args.first().map(Value::as_str).unwrap_or_default();
+                let actor = args.get(1).map(Value::as_handle).unwrap_or(caller);
+                let pos = self
+                    .actors
+                    .get(&actor)
+                    .map(|a| a.position)
+                    .unwrap_or([0.0; 3]);
+                let handle = self.next_particle_handle;
+                self.next_particle_handle += 1;
+                self.particle_emitters.insert(handle, (false, 0.0));
+                if !fx.is_empty() {
+                    self.pending_actions
+                        .push(HostAction::ParticleEmitterCreate {
+                            handle,
+                            name: fx,
+                            pos,
+                            lod_override: None,
+                        });
+                }
+                vec![Value::Handle(handle)]
+            }
+            "ParticleEmitterActivate" => {
+                self.record_call(name, ImplKind::Real);
+                let handle = args.first().map(Value::as_handle).unwrap_or(0);
+                if let Some(st) = self.particle_emitters.get_mut(&handle) {
+                    st.0 = true;
+                }
+                self.pending_actions
+                    .push(HostAction::ParticleEmitterActive {
+                        handle,
+                        active: true,
+                    });
+                Vec::new()
+            }
+            "ParticleEmitterDeactivate" | "ParticleEmitterEnd" => {
+                self.record_call(name, ImplKind::Real);
+                let handle = args.first().map(Value::as_handle).unwrap_or(0);
+                if let Some(st) = self.particle_emitters.get_mut(&handle) {
+                    st.0 = false;
+                }
+                self.pending_actions
+                    .push(HostAction::ParticleEmitterActive {
+                        handle,
+                        active: false,
+                    });
+                Vec::new()
+            }
+            "ParticleEmitterKill" => {
+                self.record_call(name, ImplKind::Real);
+                let handle = args.first().map(Value::as_handle).unwrap_or(0);
+                self.particle_emitters.remove(&handle);
+                self.pending_actions
+                    .push(HostAction::ParticleEmitterKill { handle });
+                Vec::new()
+            }
+            "ParticleEmitterIsActive" => {
+                self.record_call(name, ImplKind::Real);
+                let handle = args.first().map(Value::as_handle).unwrap_or(0);
+                let active = self.particle_emitters.get(&handle).is_some_and(|st| st.0);
+                vec![Value::Int(i32::from(active))]
+            }
+            "ParticleEmitterSetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                let handle = args.first().map(Value::as_handle).unwrap_or(0);
+                let x = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let y = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let z = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                self.pending_actions
+                    .push(HostAction::ParticleEmitterSetPosition {
+                        handle,
+                        pos: [x, y, z],
+                    });
+                Vec::new()
+            }
+            "ParticleEmitterSetDelay" => {
+                self.record_call(name, ImplKind::Real);
+                let handle = args.first().map(Value::as_handle).unwrap_or(0);
+                let delay = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(st) = self.particle_emitters.get_mut(&handle) {
+                    st.1 = delay;
+                }
+                Vec::new()
+            }
+            "ParticleEmitterGetDelay" => {
+                self.record_call(name, ImplKind::Real);
+                let handle = args.first().map(Value::as_handle).unwrap_or(0);
+                let delay = self.particle_emitters.get(&handle).map_or(0.0, |st| st.1);
+                vec![Value::Float(delay)]
+            }
+            "ParticleEmitterSetLOD"
+            | "ParticleEmitterUseMyMatrix"
+            | "ParticleEmitterSetPath"
+            | "ParticleEmitterSetOrientation" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
             }
             "IsMultiPlayer" | "IsComponentActive" => {
                 self.record_call(name, ImplKind::Stub);

@@ -51,6 +51,7 @@ struct ResolvedEmitter {
 
 struct ActiveEmitter {
     name: String,
+    script_handle: Option<u32>,
     pos: [f32; 3],
     emitters: Vec<ResolvedEmitter>,
     emit_interval: f32,
@@ -355,6 +356,7 @@ impl ParticleSystem {
         let n = emitters.len();
         self.active_emitters.push(ActiveEmitter {
             name: instance_name.to_string(),
+            script_handle: None,
             pos,
             emitters,
             emit_interval,
@@ -379,6 +381,7 @@ impl ParticleSystem {
         let n = emitters.len();
         self.active_emitters.push(ActiveEmitter {
             name: effect_name.to_string(),
+            script_handle: None,
             pos,
             emitters,
             emit_interval,
@@ -391,6 +394,63 @@ impl ParticleSystem {
             sub_fired: vec![false; n],
         });
         true
+    }
+
+    /// Create a script-owned emitter bound to `handle` (starts inactive until `Activate`).
+    pub fn create_script_emitter(
+        &mut self,
+        handle: u32,
+        effect_name: &str,
+        pos: [f32; 3],
+        lod_override: Option<f32>,
+    ) -> bool {
+        let Some((emitters, emit_interval, fade_dist, mut cull_dist)) =
+            self.resolve_effect_emitters(effect_name)
+        else {
+            return false;
+        };
+        if let Some(c) = lod_override {
+            if c > 0.0 {
+                cull_dist = c;
+            }
+        }
+        let n = emitters.len();
+        self.active_emitters.push(ActiveEmitter {
+            name: effect_name.to_string(),
+            script_handle: Some(handle),
+            pos,
+            emitters,
+            emit_interval,
+            fade_dist,
+            cull_dist,
+            timer: emit_interval,
+            elapsed: 0.0,
+            active: false,
+            one_shot: false,
+            sub_fired: vec![false; n],
+        });
+        true
+    }
+
+    pub fn set_script_active(&mut self, handle: u32, active: bool) {
+        for em in &mut self.active_emitters {
+            if em.script_handle == Some(handle) {
+                em.active = active;
+            }
+        }
+    }
+
+    pub fn set_script_pos(&mut self, handle: u32, pos: [f32; 3]) {
+        for em in &mut self.active_emitters {
+            if em.script_handle == Some(handle) {
+                em.pos = pos;
+            }
+        }
+    }
+
+    pub fn kill_script(&mut self, handle: u32) {
+        self.active_emitters
+            .retain(|em| em.script_handle != Some(handle));
     }
 
     /// Toggle an emitter by instance name (case-insensitive).
@@ -666,6 +726,7 @@ mod tests {
         };
         sys.active_emitters.push(ActiveEmitter {
             name: "e".into(),
+            script_handle: None,
             pos: [0.0, 0.0, 0.0],
             emitters: vec![re],
             emit_interval: 0.1,
@@ -707,6 +768,7 @@ mod tests {
         };
         sys.active_emitters.push(ActiveEmitter {
             name: "g".into(),
+            script_handle: None,
             pos: [0.0, 5.0, 0.0],
             emitters: vec![re],
             emit_interval: 10.0,

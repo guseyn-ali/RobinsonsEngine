@@ -371,6 +371,33 @@ fn drain_sfx(sc: &mut scripts::ScriptRuntime, sfx: &mut sfx::SfxEngine, listener
     }
 }
 
+fn drain_particles(sc: &mut scripts::ScriptRuntime, psys: &mut particles::ParticleSystem) {
+    for ev in sc.pending_particles.drain(..) {
+        match ev {
+            scripts::PendingParticle::SpawnEffect { name, pos } => {
+                psys.spawn_effect(&name, pos);
+            }
+            scripts::PendingParticle::CreateEmitter {
+                handle,
+                name,
+                pos,
+                lod_override,
+            } => {
+                psys.create_script_emitter(handle, &name, pos, lod_override);
+            }
+            scripts::PendingParticle::SetActive { handle, active } => {
+                psys.set_script_active(handle, active);
+            }
+            scripts::PendingParticle::SetPosition { handle, pos } => {
+                psys.set_script_pos(handle, pos);
+            }
+            scripts::PendingParticle::Kill { handle } => {
+                psys.kill_script(handle);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let dbl =
@@ -1164,6 +1191,9 @@ fn screenshot(
     if !cli.no_particles {
         let mut psys = particles::ParticleSystem::new(1000);
         psys.load_level(&cli.file, scene, &mut r);
+        if let Some(s) = scripts.as_mut() {
+            drain_particles(s, &mut psys);
+        }
         let sim_t = if cli.time > 0.0 {
             cli.time
         } else if cli.walk > 0.0 {
@@ -1560,6 +1590,9 @@ impl ApplicationHandler for App {
                         s.camera.pos.to_array()
                     };
                     drain_sfx(sc, &mut self.sfx, listener);
+                    if !self.cli.no_particles {
+                        drain_particles(sc, &mut self.particles);
+                    }
                     self.sfx.update_listener(listener);
                     if let Some((target_level, warp_point)) = sc.pending_warp.take() {
                         if let Some(next_dbl) =
