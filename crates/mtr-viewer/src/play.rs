@@ -143,6 +143,14 @@ impl Play {
         self.clips[motion_slot(self.motion)].or(self.clips[0])
     }
 
+    /// Action name of the currently active animation clip (e.g. `"STANCE"`).
+    pub fn clip_name(&self) -> &str {
+        self.current_clip()
+            .and_then(|c| self.actor.actions.get(c))
+            .map(String::as_str)
+            .unwrap_or("<none>")
+    }
+
     /// Wilbur's vertices for this frame: posed by the current clip, turned to face his
     /// direction and placed at his position.
     pub fn posed_actor(&self) -> Vec<Vec<GpuVertex>> {

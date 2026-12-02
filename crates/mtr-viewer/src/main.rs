@@ -15,6 +15,7 @@ mod collide;
 mod cutscene;
 mod gamecam;
 mod gpu;
+mod input_script;
 mod look;
 mod music;
 mod particles;
@@ -105,6 +106,12 @@ struct Cli {
     /// Screenshots in play mode: run (hold Shift) while walking
     #[arg(long)]
     run: bool,
+    /// Headless input script (e.g. "W:0-1.5,Shift:0-1.5,Space@0.6,E@2.0")
+    #[arg(long)]
+    input: Option<String>,
+    /// Write per-frame player state, motion, position and velocity to a plain-text file
+    #[arg(long)]
+    trace_player: Option<PathBuf>,
     /// Run the level's .sx scripts in the cooperative VM
     #[arg(long)]
     scripts: bool,
@@ -1086,20 +1093,55 @@ fn screenshot(
             }
         }
         let start = p.player.pos;
-        let keys: HashSet<KeyCode> = if cli.run {
+        let input_seq = cli
+            .input
+            .as_deref()
+            .map(input_script::InputScript::parse)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("bad --input: {e}"))?;
+        let mut trace = cli
+            .trace_player
+            .as_ref()
+            .map(|_| input_script::PlayerTrace::new());
+        let default_keys: HashSet<KeyCode> = if cli.run {
             [KeyCode::KeyW, KeyCode::ShiftLeft].into()
         } else {
             [KeyCode::KeyW].into()
         };
-        let steps = (cli.walk * 60.0).round() as usize;
+        let duration = input_seq
+            .as_ref()
+            .map_or(cli.walk, |s| s.duration().max(cli.walk));
+        let dt = 1.0 / 60.0;
+        let steps = (duration * 60.0).round() as usize;
         let mut got = 0;
-        for _ in 0..steps {
+        for step_idx in 0..steps {
+            let t = step_idx as f32 * dt;
+            let keys = input_seq
+                .as_ref()
+                .map(|s| s.keys_at(t, dt))
+                .unwrap_or_else(|| default_keys.clone());
+            if input_seq.is_some() && keys.contains(&KeyCode::KeyE) {
+                if let Some(s) = scripts.as_mut() {
+                    s.interact_nearest(p.player.pos.to_array());
+                }
+            }
             let intent = if cut_player.is_some() {
                 player::Intent::default()
             } else {
                 intent_from_keys(&keys, &cam)
             };
-            p.step(1.0 / 60.0, intent);
+            p.step(dt, intent);
+            if let Some(tr) = trace.as_mut() {
+                tr.record(
+                    t,
+                    &format!("{:?}", p.player.motion()),
+                    p.clip_name(),
+                    p.player.pos.to_array(),
+                    p.player.vel_y,
+                    p.player.speed,
+                    p.player.on_ground,
+                );
+            }
             let collected = pickups::collect(&mut pickups, p.player.pos);
             for (kind, node) in &collected {
                 println!("collected pickup: {kind} ({node})");
@@ -1152,24 +1194,26 @@ fn screenshot(
                 }
             }
         }
+        if let (Some(tr), Some(path)) = (trace, &cli.trace_player) {
+            tr.write(path)?;
+            println!("wrote player trace {}", path.display());
+        }
         if !pickups.is_empty() {
             println!("collected {got} of {} pickups", pickups.len());
         }
         // Let the animation settle into the current motion for a moment.
-        p.step(
-            1.0 / 60.0,
-            intent_from_keys(
-                &if steps > 0 && cut_player.is_none() {
-                    keys
-                } else {
-                    HashSet::new()
-                },
-                &cam,
-            ),
-        );
+        let end_keys = if steps > 0 && cut_player.is_none() {
+            input_seq
+                .as_ref()
+                .map(|s| s.keys_at(duration, dt))
+                .unwrap_or(default_keys)
+        } else {
+            HashSet::new()
+        };
+        p.step(1.0 / 60.0, intent_from_keys(&end_keys, &cam));
         println!(
             "after {:.1}s: Wilbur moved {:.2} m to {:.2?}, motion {:?}, on ground {}",
-            cli.walk,
+            duration,
             p.player.pos.distance(start),
             p.player.pos.to_array(),
             p.motion(),
