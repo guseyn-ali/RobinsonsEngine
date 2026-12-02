@@ -142,6 +142,24 @@ impl ScriptInstance {
             .map(|&entry| (entry, name.clone()))
     }
 
+    /// A `jmp` from the main thread's base frame into another function is how compiled
+    /// scripts move to another state (e.g. `damagetrigger.sx` `GoDamage` ends with
+    /// `jmp Idle`). Relabel the base frame so a later "switch to `GoDamage`" is not mistaken
+    /// for "already there". Jumps inside a called helper (deeper frames) are left alone.
+    fn follow_state_jump(&mut self, target: usize) {
+        if self.frames.len() != 1 {
+            return;
+        }
+        let Some((_, name)) = self.func_names.range(..=target).next_back() else {
+            return;
+        };
+        if let Some(base) = self.frames.first_mut() {
+            if base.function != *name {
+                base.function = name.clone();
+            }
+        }
+    }
+
     pub fn stack(&self) -> &[Value] {
         &self.stack
     }
@@ -540,7 +558,9 @@ impl ScriptInstance {
                     }
                 }
                 0x0026 => {
-                    self.jump_to(pc, w1 as usize)?;
+                    let target = w1 as usize;
+                    self.jump_to(pc, target)?;
+                    self.follow_state_jump(target);
                 }
                 0x0027 => {
                     let target = w1 as usize;
@@ -942,6 +962,41 @@ mod tests {
         // The main thread now runs Busy instead of resuming Main.
         vm.step(0.0, 1000, &mut host).unwrap();
         assert_eq!(vm.var(0), Some(&Value::Int(7)));
+    }
+
+    #[test]
+    fn state_left_by_jump_can_be_entered_again() {
+        // Like damagetrigger.sx: Handle_Go returns "Go"; Go does v0 += 1, then `jmp Main`.
+        // The second "Go" must run again even though Go was the last *switched-to* state.
+        let words = [
+            0x0002, 0, 100, 0x002F, 0x0032, 0x0026, 0, 0, // w0 Main: wait(100); yield; jmp w0
+            0x0004, 0, 0x0029, // w8 Handle_Go: push_str "Go"; return
+            0x0000, 0, 0x0002, 0, 1, 0x0012, 0x0006, 0, // w11 Go: v0 = v0 + 1
+            0x0026, 0, // w19: jmp w0 (Main)
+        ];
+        let mut sx = make_script(&words, vec![var("v0")]);
+        sx.strings = vec!["Go".to_owned()];
+        sx.functions = ["Main", "Handle_Go", "Go"]
+            .iter()
+            .zip([0u32, 8, 11])
+            .map(|(n, w)| SxFunction {
+                name: (*n).to_owned(),
+                hash: 0,
+                code_start_word: w,
+                code_end_word: w + 1,
+            })
+            .collect();
+        let mut vm = ScriptInstance::new("reenter.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        vm.step(0.0, 1000, &mut host).unwrap();
+        for expected in 1..=2 {
+            vm.dispatch_message("Go", Value::Int(0), Value::Int(0), 1000, &mut host)
+                .unwrap();
+            vm.step(0.0, 1000, &mut host).unwrap();
+            assert_eq!(vm.var(0), Some(&Value::Int(expected)));
+        }
+        assert_eq!(vm.state_changes, 2);
     }
 
     #[test]

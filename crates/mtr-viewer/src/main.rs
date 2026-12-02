@@ -537,7 +537,8 @@ fn main() -> Result<()> {
             }
             if cli.interact {
                 s.interact_nearest(ppos.unwrap_or([0.0; 3]));
-                for _ in 0..10 {
+                // 2.5 s: long enough for a swinging door (`duration=2`) to finish.
+                for _ in 0..75 {
                     s.step(1.0 / 30.0, ppos, &mut cast);
                 }
             }

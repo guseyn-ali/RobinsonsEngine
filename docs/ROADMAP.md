@@ -8,23 +8,20 @@ Two cards can run at the same time only if their **Touches** lists don't overlap
 `shared` means a hot file: change as little as possible there (one enum variant, one match
 arm, one `pub mod` line).
 
-## Where we are (2026-11-30)
+## Where we are (2026-12-02)
 
 | Area | Status |
 |---|---|
-| Archives `.hog`, bundles `.dbl` / `.mdb` | ✅ decoded, whole install scanned |
-| Textures, animated textures | ✅ |
-| Meshes (static + skinned), materials | ✅ |
-| Skeletons, animations, skinning | ✅ |
-| Level layout (scene nodes), collision | ✅ |
-| Level music, level look (`.var`), `WorldDatabase.txt` | ✅ |
-| Viewer: render levels, play as Wilbur (walk/run/jump), collision, bloom/fog | ✅ working |
-| Viewer: characters standing in levels | 🔍 4 levels, hand-made name table |
-| Viewer: pickups (batteries in 3 levels; spin, bob, collect on touch) | ✅ |
-| Scripts `.sx` (game logic), particles, sound effects, cutscenes, UI, video | ❓ not started |
+| Archives, bundles, textures, meshes, materials, skeletons, animations, level layout, collision | ✅ decoded, whole install scanned |
+| Scripts `.sx` (container, bytecode, `switch`), sound banks, cutscenes, particles, camera paths, data tables, localisation, fonts | ✅ decoded (some fields 🔍, see formats.md) |
+| UI screens `.sc`/`.sc7`, Bink videos | ❓ open (F12 screens, F13) |
+| Viewer: render levels, play as Wilbur (walk/run/jump), game camera, music, sound, bloom/fog | ✅ working |
+| Script VM in levels: triggers, messages, `.AP` commands, level transitions, teleporters, inventory, swinging doors | ✅ working; ~6% of native calls still unknown |
+| Cutscenes, particles | ✅ play (particle timing still off: E21c) |
+| Wilbur's moves (E9), enemy AI/combat, mission logic, menus/HUD (E10), saving, app bundle | ❓ not started |
 
-Without the `.sx` scripts we have levels you can walk around, but no game: no doors,
-triggers, missions, enemies or level transitions. **F1/F2 are the critical path.**
+We have living levels whose scripts run, but not yet a playable game: Wilbur's special moves,
+enemies, menus and mission logic are the critical path.
 
 ## Order of work
 
@@ -224,7 +221,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   list, giving shared objects, particles and sounds.
 
 ### E7: Doors, triggers, level transitions
-- **Status:** open (F2 done) · **Depends:** F2 · **Size:** L
+- **Status:** mostly done through E14/E17/E18/E22/E23: triggers, level transitions, teleporters, sliding/animated doors and swinging doors work; open: door types not yet checked one by one · **Depends:** F2 · **Size:** L
 
 ### E8: Game camera
 - **Status:** needs owner check (implemented in E19; play feel, camera volumes, and shake need in-window check) · **Depends:** F4 · **Size:** M
@@ -316,3 +313,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done:** K1–K6 complete: all K1 tables parsed with 0 problems; `GameState` preserved across level transitions; progression natives + `0x002A` (`switch`) + `SendMessageToActor` order fix + `atoi`; `teleporter_Wilbur` grants `TP_wroom` and teleports to `Context_DiningRoom` (`[-23.99, 0.81, -30.87]`), while `Context_Yard` stays locked; `--give`/`--set-global`/`--mission-complete`/`--dest`/`F7` debug tooling; 17/17 `scan-all.sh` clean, byte-identical baseline screenshot (`bec58ff99ad4898d97098f807b18e5d0`).
 - **K7 (Claude, review fixes):** three native signatures that left a value on the stack fixed (`ActorCheckPersistentDeath`, `GetNearestActorByMissionName`, and E21's `ParticleEmitterSetOrientation`); all 840 now match their import deltas. Mission natives downgraded to logged stubs (they take no arguments; the old version invented mission names). `GetNearestActorByMissionName` implemented from `ai/missionName`. Switch checked on all 365 sites and covered by a unit test; opcode renamed `switch` in the disassembler, and the `sx` scan no longer counts its operand as a variable. New clippy warning fixed (back to 19); unrelated `look.rs` reformat reverted. Trigger "torso point" and screenshot warm-up kept and documented: K5 fails without either. `--give item=count` now works as documented.
 - **Open:** what unlocks locked hub destinations and `teleporter_dinning`; what reads the `TP_*` items; real mission/task logic (`pd:` flags vs `mission.hog` tasks).
+
+### E23: World interaction fixes (state re-entry, swinging doors)
+- **Status:** done (Claude, branch ai/E23-world-interaction; needs owner in-window check) · **Size:** M
+- **Touches:** `crates/mtr-vm/src/{lib,natives,world_host}.rs`, `crates/mtr-viewer/src/{main,scripts}.rs`, `docs/*`
+- **State re-entry:** compiled scripts leave a state with a plain `jmp` into another function (`damagetrigger.sx`: `GoDamage` ends `jmp Idle`). The VM kept the old state name, so a handler returning `"GoDamage"` again counted as "already there" and was dropped: Prometheus lava killed only once. A `jmp` from the main thread's base frame into another function now relabels the frame. Checked: unit test (fails without the fix), and the real `damagetrigger.sx` run in the VM with three `ActorEntered`: `Kill` 1/1/1 before, 1/2/3 after.
+- **Swinging doors** (`swingingDoor.sx`; 48 doors: 10 each in a1/a2/a3_robinson, 18 in a1_sciencefair): new natives `RotateToYVel(actor, yaw, rad/s)`, `ActorGetRotationY`, `AngleDelta`, `NormalAngle`, `Sign`. Placed objects now start with their node's yaw (`ActorState::base_yaw`); cast characters are left at 0. Swinging doors get collision that turns with the door. Use (I) → `.AP` `interactcmd` → Wilbur's `Handle_UseSwingingDoor` → door; locked pairs open on their message (`cannonroom_go`, `musicroom_go`). Checked headless on `a1_robinson` `Door_gen29`/`30`: both turn 90° in 2 s (`openAngle=90`, `duration=2`), and the collision view shows the slab across the doorway closed and turned clear after Use. `--interact` now steps 2.5 s so the swing finishes.
+- **Open / owner check:** whether a door swings *away* from Wilbur (the side test uses his position; headless tests put him on the hinge); door push animation on Wilbur; door sounds (`rotationStartSoundName`).
