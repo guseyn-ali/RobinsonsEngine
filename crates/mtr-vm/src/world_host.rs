@@ -2755,6 +2755,16 @@ impl Host for WorldHost {
                     .unwrap_or([0.0; 3]);
                 vec![Value::Float(pt[0]), Value::Float(pt[1]), Value::Float(pt[2])]
             }
+            "GetMunitionImpactDamage" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let dmg = self
+                    .munition_impacts
+                    .get(&id)
+                    .map(|m| m.damage)
+                    .unwrap_or(0.0);
+                vec![Value::Float(dmg)]
+            }
             "GetHitReactParameters" => {
                 self.record_call(name, ImplKind::Real);
                 let id = args.first().map(Value::as_i32).unwrap_or(0);

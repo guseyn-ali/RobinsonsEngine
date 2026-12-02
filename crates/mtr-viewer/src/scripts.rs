@@ -1610,6 +1610,22 @@ impl ScriptRuntime {
                         "MunitionImpactActor".into(),
                         Value::Int(id),
                     );
+                    if *damage > 0.0 {
+                        if let Some(a) = self.host.actors.get_mut(target) {
+                            if a.invulnerable_timer <= 0.0 && !a.dead {
+                                let was_alive = a.health > 0.0;
+                                a.health = (a.health - *damage).max(0.0);
+                                if was_alive && a.health <= 0.0 {
+                                    self.world.send_to_actor(
+                                        *target,
+                                        avatar,
+                                        "ManDown".into(),
+                                        Value::Handle(avatar),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if !particle.is_empty() {
                         self.pending_particles.push(PendingParticle::SpawnEffect {
                             name: (*particle).to_string(),

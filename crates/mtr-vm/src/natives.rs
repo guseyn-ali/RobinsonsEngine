@@ -622,6 +622,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "pops impact handle (1), pushes vec3 (3) (delta +2)",
         )),
+        "GetMunitionImpactDamage" => Some((
+            Some(1),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "pops impact handle (1), pushes damage float (delta 0)",
+        )),
         "GetHitReactParameters" => Some((
             Some(1),
             6,
