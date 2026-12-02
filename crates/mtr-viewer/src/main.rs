@@ -112,6 +112,9 @@ struct Cli {
     /// Write per-frame player state, motion, position and velocity to a plain-text file
     #[arg(long)]
     trace_player: Option<PathBuf>,
+    /// Let Wilbur grab ledges and climb on any wall, not only `climbable`-tagged ones
+    #[arg(long)]
+    grab_anywhere: bool,
     /// Run the level's .sx scripts in the cooperative VM
     #[arg(long)]
     scripts: bool,
@@ -482,7 +485,12 @@ fn main() -> Result<()> {
         None
     } else {
         match play::Play::load(&cli.file, &scene) {
-            Ok(p) => p,
+            Ok(mut p) => {
+                if let Some(p) = p.as_mut() {
+                    p.player.grab_any = cli.grab_anywhere;
+                }
+                p
+            }
             Err(e) => {
                 eprintln!("play mode unavailable: {e:#}");
                 None
@@ -699,7 +707,13 @@ fn load_level_bundle(
     let mut play = if cli.fly {
         None
     } else {
-        play::Play::load(&cli.file, &scene).ok().flatten()
+        play::Play::load(&cli.file, &scene)
+            .ok()
+            .flatten()
+            .map(|mut p| {
+                p.player.grab_any = cli.grab_anywhere;
+                p
+            })
     };
     if let (Some(p), Some(at)) = (play.as_mut(), cli.at.as_deref()) {
         if let Some(n) = scene
@@ -1132,6 +1146,9 @@ fn screenshot(
                 intent_from_keys(&keys, &cam)
             };
             p.step(dt, intent);
+            for (ni, base, cur) in p.moved_nodes.drain(..) {
+                r.set_node_transform(ni, scene, base, cur, [0.0; 3]);
+            }
             if let Some(tr) = trace.as_mut() {
                 tr.record(
                     t,
@@ -1849,6 +1866,10 @@ impl ApplicationHandler for App {
                             intent_from_keys(&s.keys, &s.camera)
                         };
                         p.step(dt, intent);
+                        for (ni, base, cur) in p.moved_nodes.drain(..) {
+                            s.renderer
+                                .set_node_transform(ni, &self.scene, base, cur, [0.0; 3]);
+                        }
                         for (kind, node) in pickups::collect(&mut self.pickups, p.player.pos) {
                             println!("collected pickup: {kind} ({node})");
                             let n = self.collected.entry(kind.clone()).or_default();

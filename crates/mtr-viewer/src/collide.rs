@@ -118,10 +118,32 @@ impl SidleZone {
 }
 
 /// Pushable/pullable prop (`propPushPullable=True` in `.AP`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PushableBox {
     pub center: Vec3,
     pub half_extents: Vec3,
+    /// Scene node whose model and collision move with the box (`usize::MAX` in tests).
+    pub node: usize,
+    /// The node's position in the level file; the box has moved by `center - start_center`.
+    pub base: Vec3,
+    pub start_center: Vec3,
+    /// This box's triangles inside `CollisionWorld::tris` (the dynamic tail), if any.
+    pub tris: std::ops::Range<usize>,
+}
+
+impl PushableBox {
+    /// A box with no scene node (unit tests).
+    #[cfg(test)]
+    pub fn bare(center: Vec3, half_extents: Vec3) -> Self {
+        PushableBox {
+            center,
+            half_extents,
+            node: usize::MAX,
+            base: center,
+            start_center: center,
+            tris: 0..0,
+        }
+    }
 }
 
 pub struct CollisionWorld {
@@ -134,6 +156,9 @@ pub struct CollisionWorld {
     pub min: Vec3,
     pub sidle_zones: Vec<SidleZone>,
     pub pushables: Vec<PushableBox>,
+    /// `tris[dynamic_start..]` are moving triangles (pushed props): not in the grid, every
+    /// query checks them.
+    dynamic_start: usize,
 }
 
 impl CollisionWorld {
@@ -256,6 +281,7 @@ impl CollisionWorld {
             min,
             sidle_zones: Vec::new(),
             pushables: Vec::new(),
+            dynamic_start: tris.len(),
         };
         for (i, t) in tris.iter().enumerate() {
             let lo = Vec2::new(t.a.x.min(t.b.x).min(t.c.x), t.a.z.min(t.b.z).min(t.c.z));
@@ -291,7 +317,57 @@ impl CollisionWorld {
         }
         out.sort_unstable();
         out.dedup();
+        out.extend(self.dynamic_start as u32..self.tris.len() as u32);
         out
+    }
+
+    /// Adds moving triangles (a pushable prop) and returns their range in `tris`.
+    pub fn add_dynamic(&mut self, tris: impl IntoIterator<Item = Tri>) -> std::ops::Range<usize> {
+        let start = self.tris.len();
+        self.tris.extend(tris);
+        start..self.tris.len()
+    }
+
+    /// Moves a range of dynamic triangles by `delta`.
+    pub fn translate_dynamic(&mut self, range: std::ops::Range<usize>, delta: Vec3) {
+        let lo = range.start.max(self.dynamic_start);
+        let hi = range.end.min(self.tris.len());
+        for t in &mut self.tris[lo..hi] {
+            t.a += delta;
+            t.b += delta;
+            t.c += delta;
+        }
+    }
+
+    /// Whether a segment hits a static (non-moving) triangle.
+    pub fn ray_static(&self, from: Vec3, to: Vec3) -> bool {
+        let delta = to - from;
+        let len = delta.length();
+        if len < 1e-6 {
+            return false;
+        }
+        let dir = delta / len;
+        let (lo, hi) = (from.min(to), from.max(to));
+        self.near(Vec2::new(lo.x, lo.z), Vec2::new(hi.x, hi.z))
+            .into_iter()
+            .filter(|&i| (i as usize) < self.dynamic_start)
+            .any(|i| self.tris[i as usize].ray(from, dir, len).is_some())
+    }
+
+    /// Carries the traversal markers and moving props of `old` into a rebuilt world (the
+    /// scripts rebuild collision when doors move; E9 review: zones and boxes were lost).
+    pub fn carry_traversal_from(&mut self, old: &CollisionWorld) {
+        self.sidle_zones = old.sidle_zones.clone();
+        self.pushables = old.pushables.clone();
+        let dynamic = old.tris[old.dynamic_start..].to_vec();
+        let start = self.tris.len();
+        self.tris.extend(dynamic);
+        for b in &mut self.pushables {
+            if b.tris.end > b.tris.start {
+                let off = b.tris.start - old.dynamic_start;
+                b.tris = start + off..start + off + b.tris.len();
+            }
+        }
     }
 
     /// The highest walkable surface under (p.x, p.z) whose height is within
