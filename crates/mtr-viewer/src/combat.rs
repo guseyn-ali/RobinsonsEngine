@@ -457,4 +457,80 @@ mod tests {
         assert!(sys.projectiles[0].vel.x < 0.0, "reflected velocity");
         assert_eq!(sys.projectiles[0].bounces_left, 3);
     }
+
+    #[test]
+    fn havoc_glove_aoe_hits_nearby_actors_and_ignores_occluded() {
+        let mut tris = floor(0.0);
+        tris.extend(wall(2.0));
+        let world = CollisionWorld::from_tris(tris);
+        let mut sys = CombatSystem::default();
+        sys.fire(
+            GadgetFire {
+                kind: GadgetKind::HavocGlove,
+                origin: Vec3::new(0.5, 1.0, 0.0),
+                dir: Vec3::X,
+                charged: false,
+            },
+            1,
+            false,
+        );
+        let targets = vec![
+            HitTarget {
+                handle: 10,
+                pos: Vec3::new(1.4, 0.0, 0.0),
+                radius: 0.75,
+                bounds: None,
+            },
+            HitTarget {
+                handle: 11,
+                pos: Vec3::new(2.5, 0.0, 0.0), // behind wall at x = 2.0
+                radius: 0.75,
+                bounds: None,
+            },
+        ];
+        let hits = sys.step(0.016, &world, &targets);
+        assert!(hits.iter().any(|h| matches!(
+            h,
+            CombatHit::Actor {
+                target: 10,
+                four_cc: "hg",
+                ..
+            }
+        )));
+        assert!(!hits.iter().any(|h| matches!(
+            h,
+            CombatHit::Actor { target: 11, .. }
+        )));
+    }
+
+    #[test]
+    fn disassembler_sends_disassemble_message_within_range() {
+        let world = CollisionWorld::from_tris(floor(0.0));
+        let mut sys = CombatSystem::default();
+        sys.fire(
+            GadgetFire {
+                kind: GadgetKind::Disassembler,
+                origin: Vec3::new(0.0, 1.0, 0.0),
+                dir: Vec3::X,
+                charged: false,
+            },
+            1,
+            false,
+        );
+        let targets = vec![HitTarget {
+            handle: 77,
+            pos: Vec3::new(1.5, 0.3, 0.0),
+            radius: 0.75,
+            bounds: None,
+        }];
+        let hits = sys.step(0.05, &world, &targets);
+        assert!(matches!(
+            hits.as_slice(),
+            [CombatHit::Message {
+                target: 77,
+                msg: "Disassemble",
+                ..
+            }]
+        ));
+    }
 }

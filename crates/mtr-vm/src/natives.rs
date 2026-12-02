@@ -277,6 +277,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "UseNavMesh_Init"
         | "UseNavMesh_Activate"
         | "AinmReset"
+        | "DisassemblerFXReset"
         | "DisassemblerCenterBoundingSphere" => Some((
             Some(0),
             0,
@@ -305,7 +306,16 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "UnsetPersistentGlobalData"
         | "MoveAllowTurn"
         | "AimSetAiSpyText"
+        | "DisassemblerFXSetAlpha"
+        | "DisassemblerCrateCableHack"
         | "MoveAllowForward" => Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)")),
+        "DisassemblerFXStart" => Some((
+            Some(6),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops 6 FX params, returns none (delta -6)",
+        )),
         "AieSfxPlay" => Some((
             Some(1),
             1,
