@@ -395,7 +395,8 @@ impl Player {
         }
     }
 
-    /// Advances `dt` seconds against a read-only collision world.
+    /// Advances `dt` seconds against a read-only collision world (used by unit tests).
+    #[cfg(test)]
     pub fn update(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
         self.update_inner(dt, intent, world, None);
     }
