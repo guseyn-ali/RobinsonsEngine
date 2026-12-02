@@ -1522,6 +1522,142 @@ impl ScriptRuntime {
             self.actions_logged
         )
     }
+
+    /// Collects active non-avatar actors as projectile/gadget hit targets.
+    pub fn collect_hit_targets(&self, scene: &scene::Scene) -> Vec<crate::combat::HitTarget> {
+        let mut out = Vec::new();
+        for (&handle, actor) in &self.host.actors {
+            if handle == 0 || handle == self.host.avatar_handle || actor.hidden || actor.dead {
+                continue;
+            }
+            let pos = glam::Vec3::from(actor.position);
+            let bounds = scene
+                .node_bounds
+                .iter()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&actor.name))
+                .and_then(|(_, lo, hi)| {
+                    let lo = glam::Vec3::from(*lo);
+                    let hi = glam::Vec3::from(*hi);
+                    let center = (lo + hi) * 0.5;
+                    (center.distance_squared(pos) < 4.0).then_some((lo, hi))
+                });
+            out.push(crate::combat::HitTarget {
+                handle,
+                pos,
+                radius: 0.75,
+                bounds,
+            });
+        }
+        out
+    }
+
+    /// Dispatches combat hits to the VM (`MunitionImpactActor` / gadget messages) and queues VFX/SFX.
+    pub fn apply_combat_hits(&mut self, hits: &[crate::combat::CombatHit]) {
+        let avatar = self.host.avatar_handle;
+        for hit in hits {
+            match hit {
+                crate::combat::CombatHit::Actor {
+                    target,
+                    four_cc,
+                    point,
+                    from_dir,
+                    damage,
+                    hit_reaction,
+                    particle,
+                    sound,
+                } => {
+                    let id = self.host.record_munition_impact(
+                        mtr_vm::world_host::MunitionImpact {
+                            four_cc: (*four_cc).to_string(),
+                            point: point.to_array(),
+                            from_dir: from_dir.to_array(),
+                            damage: *damage,
+                            hit_reaction: *hit_reaction,
+                        },
+                    );
+                    self.world.send_to_actor(
+                        *target,
+                        avatar,
+                        "MunitionImpactActor".into(),
+                        Value::Int(id),
+                    );
+                    if !particle.is_empty() {
+                        self.pending_particles.push(PendingParticle::SpawnEffect {
+                            name: (*particle).to_string(),
+                            pos: point.to_array(),
+                        });
+                    }
+                    if !sound.is_empty() {
+                        self.pending_sfx.push(PendingSfx::Play {
+                            name: (*sound).to_string(),
+                            pos: Some(point.to_array()),
+                        });
+                    }
+                }
+                crate::combat::CombatHit::Timeout {
+                    point,
+                    particle,
+                    sound,
+                } => {
+                    if !particle.is_empty() {
+                        self.pending_particles.push(PendingParticle::SpawnEffect {
+                            name: (*particle).to_string(),
+                            pos: point.to_array(),
+                        });
+                    }
+                    if !sound.is_empty() {
+                        self.pending_sfx.push(PendingSfx::Play {
+                            name: (*sound).to_string(),
+                            pos: Some(point.to_array()),
+                        });
+                    }
+                }
+                crate::combat::CombatHit::Message {
+                    target,
+                    msg,
+                    point,
+                    particle,
+                    sound,
+                } => {
+                    self.world.send_to_actor(
+                        *target,
+                        avatar,
+                        (*msg).to_string(),
+                        Value::Handle(avatar),
+                    );
+                    if !particle.is_empty() {
+                        self.pending_particles.push(PendingParticle::SpawnEffect {
+                            name: (*particle).to_string(),
+                            pos: point.to_array(),
+                        });
+                    }
+                    if !sound.is_empty() {
+                        self.pending_sfx.push(PendingSfx::Play {
+                            name: (*sound).to_string(),
+                            pos: Some(point.to_array()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Syncs owned gadgets, selected weapon FourCC, and target lock state between GameState/WorldHost and Player.
+    pub fn sync_player_gadgets(&mut self, p: &mut crate::player::Player) {
+        let gs = &self.host.game_state;
+        let has_cg = gs.has_gadget("chargeGlove1")
+            || gs.has_gadget("chargeglove")
+            || gs.cball_upgraded;
+        let has_hg = gs.has_gadget("havoc2")
+            || gs.has_gadget("HGloveUppercut")
+            || gs.has_gadget("havoc1")
+            || gs.has_gadget("havocglove");
+        let has_disa = gs.has_gadget("disassembler1") || gs.has_gadget("disassembler");
+        let has_scan = gs.has_gadget("scannerSweep") || gs.has_gadget("scanner");
+        p.sync_owned_gadgets(has_cg, has_hg, has_disa, has_scan);
+        self.host.game_state.selected_gadget = p.active_gadget().map(|g| g.type_cc().to_string());
+        self.host.target_locked = p.target_locked;
+    }
 }
 
 #[cfg(test)]

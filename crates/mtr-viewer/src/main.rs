@@ -12,6 +12,7 @@
 
 mod cast;
 mod collide;
+mod combat;
 mod cutscene;
 mod gamecam;
 mod gpu;
@@ -697,6 +698,7 @@ fn main() -> Result<()> {
         debug_msg,
         scripts,
         cutscene,
+        combat: combat::CombatSystem::default(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -1142,6 +1144,7 @@ fn screenshot(
         let dt = 1.0 / 60.0;
         let steps = (duration * 60.0).round() as usize;
         let mut got = 0;
+        let mut combat = combat::CombatSystem::default();
         for step_idx in 0..steps {
             let t = step_idx as f32 * dt;
             let keys = input_seq
@@ -1153,12 +1156,32 @@ fn screenshot(
                     s.interact_nearest(p.player.pos.to_array());
                 }
             }
+            if let Some(s) = scripts.as_mut() {
+                s.sync_player_gadgets(&mut p.player);
+            }
             let intent = if cut_player.is_some() {
                 player::Intent::default()
             } else {
                 intent_from_keys(&keys, &cam)
             };
             p.step(dt, intent);
+            if let Some(fire) = p.player.take_fired() {
+                let owner = scripts.as_ref().map_or(0, |s| s.host.avatar_handle);
+                let upgraded = scripts
+                    .as_ref()
+                    .is_some_and(|s| s.host.game_state.cball_upgraded);
+                combat.fire(fire, owner, upgraded);
+            }
+            let targets = scripts
+                .as_ref()
+                .map(|s| s.collect_hit_targets(scene))
+                .unwrap_or_default();
+            let hits = combat.step(dt, &p.world, &targets);
+            if !hits.is_empty() {
+                if let Some(s) = scripts.as_mut() {
+                    s.apply_combat_hits(&hits);
+                }
+            }
             for (ni, base, cur) in p.moved_nodes.drain(..) {
                 r.set_node_transform(ni, scene, base, cur, [0.0; 3]);
             }
@@ -1426,6 +1449,7 @@ struct App {
     collected: std::collections::BTreeMap<String, u32>,
     scripts: Option<scripts::ScriptRuntime>,
     cutscene: Option<cutscene::CutscenePlayer>,
+    combat: combat::CombatSystem,
     /// `--send-msg` in the window: the message and the seconds left before it is sent (the
     /// scripts get a moment to run their Init first, like the screenshot path's warm-up).
     debug_msg: Option<(String, f32)>,
@@ -1826,6 +1850,7 @@ impl ApplicationHandler for App {
                                     );
                                 }
                                 self.collected.clear();
+                                self.combat = combat::CombatSystem::default();
                             }
                         }
                     }
@@ -1873,12 +1898,37 @@ impl ApplicationHandler for App {
                 }
                 match self.play.as_mut() {
                     Some(p) if !self.fly => {
+                        if let Some(sc) = self.scripts.as_mut() {
+                            sc.sync_player_gadgets(&mut p.player);
+                        }
                         let intent = if self.cutscene.is_some() {
                             player::Intent::default()
                         } else {
                             intent_from_keys(&s.keys, &s.camera)
                         };
                         p.step(dt, intent);
+                        if let Some(fire) = p.player.take_fired() {
+                            let owner = self
+                                .scripts
+                                .as_ref()
+                                .map_or(0, |sc| sc.host.avatar_handle);
+                            let upgraded = self
+                                .scripts
+                                .as_ref()
+                                .is_some_and(|sc| sc.host.game_state.cball_upgraded);
+                            self.combat.fire(fire, owner, upgraded);
+                        }
+                        let targets = self
+                            .scripts
+                            .as_ref()
+                            .map(|sc| sc.collect_hit_targets(&self.scene))
+                            .unwrap_or_default();
+                        let hits = self.combat.step(dt, &p.world, &targets);
+                        if !hits.is_empty() {
+                            if let Some(sc) = self.scripts.as_mut() {
+                                sc.apply_combat_hits(&hits);
+                            }
+                        }
                         for (ni, base, cur) in p.moved_nodes.drain(..) {
                             s.renderer
                                 .set_node_transform(ni, &self.scene, base, cur, [0.0; 3]);

@@ -88,15 +88,6 @@ impl GadgetKind {
         }
     }
 
-    pub fn inventory_id(self) -> &'static str {
-        match self {
-            GadgetKind::ChargeGlove => "chargeGlove1",
-            GadgetKind::HavocGlove => "havoc2",
-            GadgetKind::Disassembler => "disassembler1",
-            GadgetKind::Scanner => "scannerSweep",
-        }
-    }
-
     pub fn rate_of_fire(self) -> f32 {
         match self {
             GadgetKind::ChargeGlove => 0.2,  // data: weapons.lib weapon0.var rateOfFire=0.2

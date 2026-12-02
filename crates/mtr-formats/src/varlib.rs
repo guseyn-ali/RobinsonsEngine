@@ -387,7 +387,7 @@ impl VarLib {
             let range = proj
                 .and_then(|p| p.get_f32("range"))
                 .or_else(|| spawned_probe.and_then(|sp| sp.get_f32("maxRange")))
-                .unwrap_or_else(|| speed * fuse);
+                .unwrap_or(speed * fuse);
             let damage = proj.and_then(|p| p.get_f32("damage")).unwrap_or(0.0);
             let damage_radius = proj.and_then(|p| p.get_f32("damageRadius")).unwrap_or(0.0);
             let max_bounces = proj.and_then(|p| p.get_i32("maxBounces")).unwrap_or(0);
@@ -463,10 +463,10 @@ mod tests {
         let mut rec = Vec::new();
         rec.extend_from_slice(b"var/weapons/test.var\0");
         // key 0 ("name"), type 4 (cstr)
-        rec.extend_from_slice(&((4u16 << 12) | 0).to_le_bytes());
+        rec.extend_from_slice(&(4u16 << 12).to_le_bytes());
         rec.extend_from_slice(b"cb1\0");
         // key 1 ("damage"), type 0 (u8)
-        rec.extend_from_slice(&((0u16 << 12) | 1).to_le_bytes());
+        rec.extend_from_slice(&1u16.to_le_bytes());
         rec.push(5);
         // key 2 ("speed"), type 3 (f32)
         rec.extend_from_slice(&((3u16 << 12) | 2).to_le_bytes());
