@@ -12,6 +12,8 @@ use crate::common::collect_ext;
 pub enum VarlibCmd {
     /// List records and fields in a VLIB file (e.g. weapons.lib)
     List { file: PathBuf },
+    /// Print typed player gadget/weapon definitions from weapons.lib
+    Weapons { file: PathBuf },
     /// Scan all .lib (VLIB) files in a game install
     Scan { root: PathBuf },
 }
@@ -19,8 +21,25 @@ pub enum VarlibCmd {
 pub fn run(cmd: VarlibCmd) -> Result<()> {
     match cmd {
         VarlibCmd::List { file } => cmd_list(&file),
+        VarlibCmd::Weapons { file } => cmd_weapons(&file),
         VarlibCmd::Scan { root } => cmd_scan(&root),
     }
+}
+
+fn cmd_weapons(path: &Path) -> Result<()> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let lib = VarLib::parse(&data)?;
+    let defs = lib.player_weapons();
+    println!("{} player weapon definitions from {}:", defs.len(), path.display());
+    for w in defs {
+        println!(
+            "  {:<16} ({}) cc={} proj={} rof={:.2}s speed={:.1}m/s fuse={:.2}s range={:.1}m dmg={:.1} rad={:.1}m bounces={} sfx=({},{},{}) fx=({},{}) msg={}",
+            w.id, w.display_name, w.type_cc, w.projectile, w.rate_of_fire, w.speed, w.fuse, w.range,
+            w.damage, w.damage_radius, w.max_bounces, w.fire_sound, w.live_sound, w.impact_sound,
+            w.live_particle, w.impact_particle, w.impact_message
+        );
+    }
+    Ok(())
 }
 
 fn cmd_list(path: &Path) -> Result<()> {

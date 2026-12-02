@@ -342,6 +342,115 @@ impl VarLib {
             bytes_accounted: data.len(),
         })
     }
+
+    /// Finds a record by its `class` and `name` fields (case-insensitive).
+    pub fn find_by_class_name(&self, class: &str, name: &str) -> Option<&VarRecord> {
+        self.records.iter().find(|r| {
+            r.get_str("class")
+                .is_some_and(|c| c.eq_ignore_ascii_case(class))
+                && r.get_str("name")
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// Extracts typed weapon/gadget definitions for Wilbur's gadgets from `weapons.lib`.
+    pub fn player_weapons(&self) -> Vec<WeaponDef> {
+        let specs = [
+            ("chargeglove1", "cb1"),
+            ("chargeglove1alt", "cb2"),
+            ("havoc1", "havoc1"),
+            ("havoc2", "havoc2"),
+            ("disassembler1", "disbeam1"),
+            ("scannerSweep", "scannerSweep"),
+        ];
+        let mut out = Vec::new();
+        for (wname, pname) in specs {
+            let Some(w) = self.find_by_class_name("blaster", wname) else {
+                continue;
+            };
+            let proj_name = w.get_str("projectile").unwrap_or(pname);
+            let proj = self
+                .records
+                .iter()
+                .find(|r| {
+                    r.get_str("name").is_some_and(|n| n.eq_ignore_ascii_case(proj_name))
+                        && r.get_str("class").is_some_and(|c| !c.eq_ignore_ascii_case("blaster") && !c.eq_ignore_ascii_case("expfx"))
+                });
+            let spawned_probe = proj
+                .and_then(|p| p.get_str("spawnProjectile"))
+                .and_then(|sp| self.find_by_class_name("msgprobe", sp));
+
+            let speed = proj.and_then(|p| p.get_f32("launchSpeed")).unwrap_or(0.0);
+            let fuse = proj
+                .and_then(|p| p.get_f32("fuse").or_else(|| p.get_f32("duration")))
+                .unwrap_or(0.0);
+            let range = proj
+                .and_then(|p| p.get_f32("range"))
+                .or_else(|| spawned_probe.and_then(|sp| sp.get_f32("maxRange")))
+                .unwrap_or_else(|| speed * fuse);
+            let damage = proj.and_then(|p| p.get_f32("damage")).unwrap_or(0.0);
+            let damage_radius = proj.and_then(|p| p.get_f32("damageRadius")).unwrap_or(0.0);
+            let max_bounces = proj.and_then(|p| p.get_i32("maxBounces")).unwrap_or(0);
+
+            out.push(WeaponDef {
+                id: wname.to_owned(),
+                display_name: w.get_str("displayName").unwrap_or(wname).to_owned(),
+                type_cc: w.get_str("typeCC").unwrap_or("").to_owned(),
+                projectile: proj_name.to_owned(),
+                rate_of_fire: w.get_f32("rateOfFire").unwrap_or(0.5),
+                speed,
+                fuse,
+                range,
+                damage,
+                damage_radius,
+                max_bounces,
+                fire_sound: w.get_str("fireSound").unwrap_or("").to_owned(),
+                live_sound: proj
+                    .and_then(|p| p.get_str("liveSound"))
+                    .unwrap_or("")
+                    .to_owned(),
+                impact_sound: proj
+                    .and_then(|p| p.get_str("collideOverrideSound"))
+                    .unwrap_or("")
+                    .to_owned(),
+                live_particle: proj
+                    .and_then(|p| p.get_str("liveParticleEmitter"))
+                    .unwrap_or("")
+                    .to_owned(),
+                impact_particle: proj
+                    .and_then(|p| p.get_str("collideOverrideParticle"))
+                    .unwrap_or("")
+                    .to_owned(),
+                impact_message: spawned_probe
+                    .and_then(|sp| sp.get_str("message"))
+                    .unwrap_or("")
+                    .to_owned(),
+            });
+        }
+        out
+    }
+}
+
+/// Typed player gadget/weapon definition extracted from `weapons.lib`.
+#[derive(Debug, Clone)]
+pub struct WeaponDef {
+    pub id: String,
+    pub display_name: String,
+    pub type_cc: String,
+    pub projectile: String,
+    pub rate_of_fire: f32,
+    pub speed: f32,
+    pub fuse: f32,
+    pub range: f32,
+    pub damage: f32,
+    pub damage_radius: f32,
+    pub max_bounces: i32,
+    pub fire_sound: String,
+    pub live_sound: String,
+    pub impact_sound: String,
+    pub live_particle: String,
+    pub impact_particle: String,
+    pub impact_message: String,
 }
 
 #[cfg(test)]
