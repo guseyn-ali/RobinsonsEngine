@@ -1390,34 +1390,17 @@ impl Host for WorldHost {
                 let item = args.get(1).map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(self.game_state.get_inventory(&item))]
             }
-            "StartMission" => {
-                self.record_call(name, ImplKind::Real);
-                let actor_name = self
-                    .actors
-                    .get(&caller)
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| self.world_name.clone());
-                self.game_state.start_mission(&actor_name);
-                Vec::new()
-            }
-            "MissionTaskComplete" => {
-                self.record_call(name, ImplKind::Real);
-                let actor_name = self
-                    .actors
-                    .get(&caller)
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| self.world_name.clone());
-                self.game_state.complete_task(&actor_name);
-                Vec::new()
-            }
-            "RestoreMissionStates" => {
-                self.record_call(name, ImplKind::Real);
-                let world = self.world_name.clone();
-                self.game_state.start_mission(&world);
+            // ❓ All three take no arguments. Scripts call `MissionTaskComplete()` right after
+            // `SetPersistentGlobalData("pd:<task>", 1)`, so it looks like "re-check task
+            // conditions", not "complete task X". Until the mission tables are wired to the
+            // `pd:` flags these are logged stubs and record nothing.
+            "StartMission" | "MissionTaskComplete" | "RestoreMissionStates" => {
+                self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
             "GetMissionState" => {
-                self.record_call(name, ImplKind::Real);
+                // Only `--mission-complete` can set a state until missions are decoded.
+                self.record_call(name, ImplKind::Stub);
                 let m = args.first().map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(self.game_state.mission_state(&m))]
             }
@@ -1433,8 +1416,27 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "GetNearestActorByMissionName" => {
-                self.record_call(name, ImplKind::Stub);
-                vec![Value::Handle(0)]
+                self.record_call(name, ImplKind::Real);
+                let from = args.first().map(Value::as_handle).unwrap_or(caller);
+                let wanted = args.get(1).map(Value::as_str).unwrap_or_default();
+                let origin = self.actors.get(&from).map_or([0.0; 3], |a| a.position);
+                let nearest = self
+                    .actors
+                    .iter()
+                    .filter(|(h, a)| {
+                        **h != from
+                            && !a.dead
+                            && a.params
+                                .get("ai/missionname")
+                                .is_some_and(|v| v.as_str().eq_ignore_ascii_case(&wanted))
+                    })
+                    .map(|(h, a)| {
+                        let d: f32 = (0..3).map(|i| (a.position[i] - origin[i]).powi(2)).sum();
+                        (*h, d)
+                    })
+                    .min_by(|x, y| x.1.total_cmp(&y.1))
+                    .map_or(0, |(h, _)| h);
+                vec![Value::Handle(nearest)]
             }
             "GetCollectibleStateByName" => {
                 self.record_call(name, ImplKind::Real);
@@ -1451,18 +1453,20 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "ActorCheckPersistentDeath" => {
-                self.record_call(name, ImplKind::Real);
+                // Records the death so a later visit could skip the actor. 🔍 Nothing reads it
+                // yet (spawning doesn't check it), hence Stub.
+                self.record_call(name, ImplKind::Stub);
                 let actor = args.first().map(Value::as_handle).unwrap_or(caller);
-                let aname = self
-                    .actors
-                    .get(&actor)
-                    .map(|a| a.name.clone())
-                    .unwrap_or_default();
-                let dead = self
-                    .game_state
-                    .get_world_data(&self.world_name, "persistent_death", &aname)
-                    .is_some_and(Value::as_bool);
-                vec![Value::Int(i32::from(dead))]
+                if let Some(aname) = self.actors.get(&actor).map(|a| a.name.clone()) {
+                    let world = self.world_name.clone();
+                    self.game_state.set_world_data(
+                        &world,
+                        "persistent_death",
+                        &aname,
+                        Value::Int(1),
+                    );
+                }
+                Vec::new()
             }
             "ParameterSetString" | "ParmSetString" => {
                 self.record_call(name, ImplKind::Real);
@@ -2557,7 +2561,9 @@ impl Host for WorldHost {
                         let t = sub.trim_start();
                         let end = t
                             .char_indices()
-                            .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+')))
+                            .take_while(|&(i, c)| {
+                                c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+'))
+                            })
                             .last()
                             .map_or(0, |(i, c)| i + c.len_utf8());
                         t[..end].parse::<i32>().unwrap_or(0)

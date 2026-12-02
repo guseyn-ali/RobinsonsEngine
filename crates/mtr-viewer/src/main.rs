@@ -133,13 +133,14 @@ struct Cli {
     /// Teleporter destination override (Context_name, e.g. Context_DiningRoom)
     #[arg(long)]
     dest: Option<String>,
-    /// Grant an inventory item on startup (repeatable)
+    /// Grant an inventory item on startup: `item` or `item=count` (repeatable)
     #[arg(long)]
     give: Vec<String>,
     /// Set a persistent global key=value on startup (repeatable)
     #[arg(long = "set-global")]
     set_global: Vec<String>,
-    /// Mark a mission task complete on startup (repeatable)
+    /// Mark a mission/task name completed for `GetMissionState` (repeatable; the mission
+    /// natives are stubs, so nothing else reads it yet)
     #[arg(long = "mission-complete")]
     mission_complete: Vec<String>,
 }
@@ -414,7 +415,11 @@ fn drain_particles(sc: &mut scripts::ScriptRuntime, psys: &mut particles::Partic
 fn apply_cli_game_state(cli: &Cli, sc: &mut scripts::ScriptRuntime) {
     sc.host.teleporter_dest_override = cli.dest.clone();
     for item in &cli.give {
-        sc.host.game_state.add_inventory(item, 1);
+        let (name, count) = match item.split_once('=') {
+            Some((n, c)) => (n.trim(), c.trim().parse().unwrap_or(1)),
+            None => (item.trim(), 1),
+        };
+        sc.host.game_state.add_inventory(name, count);
     }
     for kv in &cli.set_global {
         if let Some((k, v)) = kv.split_once('=') {
@@ -517,6 +522,9 @@ fn main() -> Result<()> {
             let frames = (cli.time.max(1.0) * 30.0).round() as usize;
             let ppos = play.as_ref().map(|p| p.player.pos.to_array());
             for f in 0..=frames {
+                // `--at` can start Wilbur inside a trigger (the game never does). Keep him out of
+                // the trigger test for 0.5 s so scripts finish `Initialize` (TeleporterHubStation
+                // waits 0.5 s) before `ActorEntered` arrives.
                 let pos_arg = if f < 15 { None } else { ppos };
                 s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, pos_arg, &mut cast);
             }
@@ -703,7 +711,7 @@ fn load_level_bundle(
         None
     };
     if let Some(s) = scripts.as_mut() {
-        apply_cli_game_state(&cli, s);
+        apply_cli_game_state(cli, s);
     }
     if let (Some(prev), Some(next)) = (prev_scripts, scripts.as_mut()) {
         next.transfer_persistent_state(prev);

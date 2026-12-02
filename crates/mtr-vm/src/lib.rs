@@ -845,6 +845,32 @@ mod tests {
     }
 
     #[test]
+    fn switch_opcode_jumps_to_case_or_default() {
+        // w0 push_i32 X; w3 switch #0; w5 v0 = 9 (fall-through); w11 v0 = 1; w17 v0 = 2.
+        let run = |x: i32, records: Vec<(u32, u32)>| {
+            let words = [
+                0x0002, 0, x as u16, 0x002A, 0, // switch (X) on table #0
+                0x0002, 0, 9, 0x0006, 0, 0x002E, // w5: no case matched
+                0x0002, 0, 1, 0x0006, 0, 0x002E, // w11
+                0x0002, 0, 2, 0x0006, 0, 0x002E, // w17
+            ];
+            let mut sx = make_script(&words, vec![var("v0")]);
+            sx.switch_records = records;
+            let mut vm = ScriptInstance::new("switch.sx", &sx, 1);
+            let mut host = StubHost::default();
+            vm.start_at(0, "Main", &[]);
+            assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+            vm.var(0).unwrap().as_i32()
+        };
+        // Header (case count, default word or u32::MAX), then (value, target word) per case.
+        let no_default = vec![(2, u32::MAX), (10, 11), (20, 17)];
+        assert_eq!(run(10, no_default.clone()), 1);
+        assert_eq!(run(20, no_default.clone()), 2);
+        assert_eq!(run(5, no_default), 9);
+        assert_eq!(run(5, vec![(1, 17), (10, 11)]), 2);
+    }
+
+    #[test]
     fn comparison_and_chain_end_opcodes() {
         // 0x0D is `<=`, 0x0E is `>`; 0x1B / 0x1C only normalise to 0/1 (no negation).
         let words = [

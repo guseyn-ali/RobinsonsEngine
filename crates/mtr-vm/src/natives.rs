@@ -324,9 +324,17 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         "ParticleEmitterSetLOD" => {
             Some((Some(3), 0, RET_NONE, Confidence::High, "void (delta -3)"))
         }
-        "ParticleEmitterSetPosition" | "ParticleEmitterSetOrientation" => {
+        "ParticleEmitterSetPosition" => {
             Some((Some(4), 0, RET_NONE, Confidence::High, "void (delta -4)"))
         }
+        // Prometheus.sx pushes the emitter handle and nine `orient` floats (a 3x3 matrix).
+        "ParticleEmitterSetOrientation" => Some((
+            Some(10),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (emitter, 3x3 matrix) (10), void (delta -10)",
+        )),
         "ParameterSetString" => Some((Some(3), 0, RET_NONE, Confidence::High, "void (delta -3)")),
         "ActorGetFacingVector" => Some((
             Some(1),
@@ -408,7 +416,16 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         "MissionTaskComplete" | "ClearActorsForAllCollectibles" | "ViewUnlock" => {
             Some((Some(0), 0, RET_NONE, Confidence::High, "void (delta 0)"))
         }
-        "GetMissionState" | "GetCollectibleStateByName" | "ActorCheckPersistentDeath" => Some((
+        // DisassemblerTarget.sx: `push_self; ActorCheckPersistentDeath` right after
+        // `ActorMarkForDeathForced`, nothing consumed: it records the death, it doesn't query it.
+        "ActorCheckPersistentDeath" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops actor (1), void (delta -1)",
+        )),
+        "GetMissionState" | "GetCollectibleStateByName" => Some((
             Some(1),
             1,
             RET_INT,
@@ -422,12 +439,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "returns mission sayext string (delta +1)",
         )),
+        // spike.sx: `push_self; push_str "dimitri"; call; store_var dimitri; jz`.
         "GetNearestActorByMissionName" => Some((
-            Some(1),
+            Some(2),
             1,
             RET_HANDLE,
             Confidence::High,
-            "pops mission name (1), pushes actor handle (delta 0)",
+            "pops (actor, ai/missionName) (2), pushes nearest actor handle (delta -1)",
         )),
         "RewardCollectibleByName"
         | "RewardCollectiblesForBeatingChargeBallOpponent"

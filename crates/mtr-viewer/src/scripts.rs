@@ -420,6 +420,9 @@ impl ScriptRuntime {
                 }
             }
             for t in &mut self.trigger_boxes {
+                // 🔍 The game presumably tests Wilbur's body, not his feet: some volumes float
+                // above the floor (a1_robinson `teleporter_Wilbur` node at y 1.05, feet at
+                // 0.16), so a feet-only test never fires them. Also test a point 0.8 m up.
                 let torso = [pos[0], pos[1] + 0.8, pos[2]];
                 let now_inside = t.contains(pos) || t.contains(torso) || forced == Some(t.handle);
                 if now_inside {
