@@ -96,7 +96,7 @@ Chunk = 0x40-byte header + data
 | 0x0203 / 0x0210 | ~24 | — | camera paths (`MR_campath`) |
 | 0x0209 | ~25 | 0.9 | per-model key/value properties (`instance_index`, `texture_transform_uvel`: scrolling textures) |
 | 0x0600 / 0x0601 | ~24 | — | world sound emitters? (`fire_loop`) |
-| 0x0064–0x006D, 0x0084–0x008C | ≤39 | 2 | particle systems |
+| `0x0064–0x006D, 0x0084–0x008C` | ≤39 | 2.5 | ✅ particle systems (`data_dx/particles/*.dbl`, below) |
 
 Run `mtr dbl scan <game dir>` for the full table.
 
@@ -475,12 +475,17 @@ Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound f
 (Euler `YXZ` with `+Z` forward chosen by eye from `gs_can.cut`, `lz_002.cut`, `fk_001.cut`,
 `ar_sphere.cut`, `st_101.cut`, `or_001.cut`, and since back-face culling `lz_fly.cut`.)
 
-## Particle systems — `data_dx/particles/*.dbl` (K1 survey)
+## 🔍 Particle systems — `data_dx/particles/*.dbl` (container ✅, semantics ✅/🔍/❓)
 
 39 `.dbl` files under `data_dx/particles/` (23 level-named, 16 effect/character-named).
 All particle-specific chunks have chunk version `0x0A` (10); every file also contains a `0x0082`
 texture set (version `0x0E`, 14). Every particle chunk begins with a `u16 count`, `u16 table_type`
 (`1` = `u32` offset table of `count` entries; `2` = `u32` fixed record stride).
+`mtr particle scan "$MTR_GAME/data_dx/particles"` parses all **39 / 39 files** (`264` chunks,
+`2,502,432 / 2,502,432` bytes accounted for: `51,372` header, `2,436,694` records, `14,366` `0xEE`
+padding, `0` unexplained, **0 problems**). Visuals checked by eye in `mtr-viewer` across 6 levels
+(`a1_robinson`, `a1_egypt`, `a1_robinsonhouse_ext`, `a1_sciencefair`, `a2_altfuture`, `a2_magma`) and
+`a1_subbasement_boss` against `--no-particles` twins.
 
 | Kind | Name table | Files | Records | Bytes | Table type / stride |
 |---|---|---:|---:|---:|---|
