@@ -247,6 +247,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "MiniHamsterHudStartCountDown"
         | "LookUpActorsForAllCollectibles"
         | "UseNavMesh_Init"
+        | "UseNavMesh_Activate"
         | "AinmReset"
         | "DisassemblerCenterBoundingSphere" => Some((
             Some(0),
@@ -323,9 +324,17 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         "ParticleEmitterSetLOD" => {
             Some((Some(3), 0, RET_NONE, Confidence::High, "void (delta -3)"))
         }
-        "ParticleEmitterSetPosition" | "ParticleEmitterSetOrientation" => {
+        "ParticleEmitterSetPosition" => {
             Some((Some(4), 0, RET_NONE, Confidence::High, "void (delta -4)"))
         }
+        // Prometheus.sx pushes the emitter handle and nine `orient` floats (a 3x3 matrix).
+        "ParticleEmitterSetOrientation" => Some((
+            Some(10),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (emitter, 3x3 matrix) (10), void (delta -10)",
+        )),
         "ParameterSetString" => Some((Some(3), 0, RET_NONE, Confidence::High, "void (delta -3)")),
         "ActorGetFacingVector" => Some((
             Some(1),
@@ -360,7 +369,92 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             1,
             RET_INT,
             Confidence::High,
-            "pops 2 args, pushes int (delta -1)",
+            "pops (actor, item) (2), pushes count/bool (delta -1)",
+        )),
+        "AddInventory" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (actor, item, count) (3), void (delta -3)",
+        )),
+        "IsSetPersistentGlobalData" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops key (1), pushes bool (delta 0)",
+        )),
+        "SetPersistentWorldData" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (category, key, val) (3), void (delta -3)",
+        )),
+        "GetPersistentWorldData" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops (category, key) (2), pushes int (delta -1)",
+        )),
+        "SetPersistentWorldSpecificData" => Some((
+            Some(4),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (cat, key, idx, val) (4), void (delta -4)",
+        )),
+        "GetPersistentWorldSpecificData" => Some((
+            Some(3),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops (cat, key, idx) (3), pushes int (delta -2)",
+        )),
+        "MissionTaskComplete" | "ClearActorsForAllCollectibles" | "ViewUnlock" => {
+            Some((Some(0), 0, RET_NONE, Confidence::High, "void (delta 0)"))
+        }
+        // DisassemblerTarget.sx: `push_self; ActorCheckPersistentDeath` right after
+        // `ActorMarkForDeathForced`, nothing consumed: it records the death, it doesn't query it.
+        "ActorCheckPersistentDeath" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops actor (1), void (delta -1)",
+        )),
+        "GetMissionState" | "GetCollectibleStateByName" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops 1 arg, pushes int (delta 0)",
+        )),
+        "GetMissionSayExt" => Some((
+            Some(0),
+            1,
+            RET_STR,
+            Confidence::High,
+            "returns mission sayext string (delta +1)",
+        )),
+        // spike.sx: `push_self; push_str "dimitri"; call; store_var dimitri; jz`.
+        "GetNearestActorByMissionName" => Some((
+            Some(2),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "pops (actor, ai/missionName) (2), pushes nearest actor handle (delta -1)",
+        )),
+        "RewardCollectibleByName"
+        | "RewardCollectiblesForBeatingChargeBallOpponent"
+        | "ShowMissionMessage" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops 1 arg, void (delta -1)",
         )),
         "TriggerBox_ActorCount" => Some((
             Some(1),
@@ -462,6 +556,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             RET_INT,
             Confidence::High,
             "pops 1 arg, pushes int/bool (delta 0)",
+        )),
+        "atoi" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops (str, offset) (2), pushes i32 (delta -1)",
         )),
         "FindClosestActor" | "FindInstanceByName" => Some((
             Some(1),

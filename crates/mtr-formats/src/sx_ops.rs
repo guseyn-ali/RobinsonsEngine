@@ -110,7 +110,8 @@ pub fn opcode_info(op: u16) -> Option<OpcodeInfo> {
         0x0027 => ("call", 2, Call, 0, 0),
         0x0028 => ("call_ext", 2, ExtCall, 0, 0),
         0x0029 => ("return", 1, None, 0, 0),
-        0x002A => ("op_0x2a", 2, Word, 1, 0),
+        // Proven (E22): pops a value, operand = header index in `SxScript::switch_records`.
+        0x002A => ("switch", 2, Word, 1, 0),
         0x002B => ("jcc_2b", 2, Jump, 0, 0),
         0x002C => ("op_0x2c", 1, None, 0, 0),
         0x002D => ("op_0x2d", 1, None, 0, 0),
@@ -777,7 +778,10 @@ pub fn pretty_function(
                     continue;
                 };
                 let val = pop_arg(&mut stack, &mut clean);
-                lines.push(format!("  op_0x2a({}, {val});", var_label(script, w)));
+                lines.push(format!(
+                    "  switch ({val}) /* table #{w}, {} cases */;",
+                    script.switch_records.get(w as usize).map_or(0, |r| r.0)
+                ));
             }
             0x002B => {
                 let Operand::Jump(t) = ins.operand else {
@@ -886,6 +890,7 @@ mod tests {
             natives: vec![],
             functions: vec![],
             strings: vec![],
+            switch_records: vec![],
             bytes_accounted: 0,
         };
         // Balanced: push_i32 1; jz 8; push_i32 2; store_var 0; ret
@@ -969,6 +974,7 @@ mod tests {
                 code_end_word: words.len() as u32,
             }],
             strings: vec!["SWIM".to_owned()],
+            switch_records: vec![],
             bytes_accounted: 0,
         };
         let st = analyze_stack(&sx);

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::commands::{self, CmdTarget, Command, EventBlock, Interactable};
+use crate::game_state::GameState;
 use crate::natives::{Confidence, Host, NativeSig, RetType};
 use crate::{ScriptWorld, Value};
 
@@ -252,7 +253,7 @@ pub struct WorldHost {
     rng_state: u64,
     pub world_name: String,
     pub avatar_handle: u32,
-    pub globals: BTreeMap<String, Value>,
+    pub game_state: GameState,
     pub params: BTreeMap<String, Value>,
     pub actors: BTreeMap<u32, ActorState>,
     pub name_to_handle: BTreeMap<String, u32>,
@@ -277,7 +278,9 @@ pub struct WorldHost {
     message_serial: u64,
     teleporter_actor: Option<u32>,
     teleporter_selected: i32,
-    teleporter_items: Vec<(i32, bool)>,
+    teleporter_items: Vec<(String, i32, bool)>,
+    pub teleporter_dest_override: Option<String>,
+    active_screen: Option<(String, u8)>,
     pub paths: Vec<mtr_formats::campath::PathSpline>,
     pub path_followers: BTreeMap<u32, PathFollowerState>,
     pub camera_eye: [f32; 3],
@@ -302,7 +305,7 @@ impl WorldHost {
             rng_state: 0x9E37_79B9_7F4A_7C15,
             world_name: world_name.into(),
             avatar_handle: 0,
-            globals: BTreeMap::new(),
+            game_state: GameState::new(),
             params: BTreeMap::new(),
             actors: BTreeMap::new(),
             name_to_handle: BTreeMap::new(),
@@ -323,6 +326,8 @@ impl WorldHost {
             teleporter_actor: None,
             teleporter_selected: 0,
             teleporter_items: Vec::new(),
+            teleporter_dest_override: None,
+            active_screen: None,
             paths: Vec::new(),
             path_followers: BTreeMap::new(),
             camera_eye: [0.0, 2.0, -3.5],
@@ -373,6 +378,9 @@ impl WorldHost {
         for (k, v) in entries {
             a.params
                 .insert(normalize_param_key(k), Value::Str(v.clone()));
+        }
+        if a.params.get("startactive").is_some_and(|v| !v.as_bool()) {
+            a.active = false;
         }
         if let Some(i) = Interactable::from_params(&a.params) {
             self.interactables.insert(handle, i);
@@ -648,6 +656,13 @@ impl WorldHost {
                 true
             }
             "overrideobb" | "setsurfacetype" => true,
+            "addinventory" => {
+                if let Some(item) = cmd.str("inventoryname") {
+                    let amount = cmd.i32("inventoryamount").unwrap_or(1);
+                    self.game_state.add_inventory(item, amount);
+                }
+                true
+            }
             "spawnpickups" => {
                 let model = cmd
                     .str("spawned/model_name")
@@ -843,6 +858,12 @@ impl WorldHost {
             self.last_dt = dt;
         }
         self.time += dt;
+        if let Some((_, ref mut frames)) = self.active_screen {
+            *frames = frames.saturating_sub(1);
+            if *frames == 0 {
+                self.active_screen = None;
+            }
+        }
         if dt <= 0.0 {
             return;
         }
@@ -1114,6 +1135,26 @@ impl WorldHost {
                     msg,
                     data,
                 } => {
+                    if msg == "Teleport" && target == self.avatar_handle {
+                        if let Value::Handle(dest_h) = data {
+                            if let Some((pos, yaw)) =
+                                self.actors.get(&dest_h).map(|a| (a.position, a.rot[1]))
+                            {
+                                if let Some(a) = self.actors.get_mut(&target) {
+                                    a.position = pos;
+                                    a.rot[1] = yaw;
+                                    a.facing = [yaw.sin(), 0.0, yaw.cos()];
+                                }
+                                external.push(HostAction::TeleportAvatar { pos, yaw });
+                                world.send_to_actor(
+                                    sender,
+                                    target,
+                                    "TeleportComplete".to_owned(),
+                                    Value::Int(0),
+                                );
+                            }
+                        }
+                    }
                     world.send_to_actor(target, sender, msg, data);
                 }
                 HostAction::SendToAll { sender, msg, data } => {
@@ -1291,18 +1332,140 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
                 let val = args.get(1).cloned().unwrap_or(Value::Int(0));
-                self.globals.insert(key, val);
+                self.game_state.persistent_global.insert(key, val);
                 Vec::new()
             }
             "GetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
-                vec![self.globals.get(&key).cloned().unwrap_or(Value::Int(0))]
+                vec![self
+                    .game_state
+                    .persistent_global
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or(Value::Int(0))]
             }
             "UnsetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
-                self.globals.remove(&key);
+                self.game_state.persistent_global.remove(&key);
+                Vec::new()
+            }
+            "IsSetPersistentGlobalData" => {
+                self.record_call(name, ImplKind::Real);
+                let key = args.first().map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(i32::from(
+                    self.game_state.persistent_global.contains_key(&key),
+                ))]
+            }
+            "SetPersistentWorldData" => {
+                self.record_call(name, ImplKind::Real);
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let val = args.get(2).cloned().unwrap_or(Value::Int(0));
+                let world = self.world_name.clone();
+                self.game_state.set_world_data(&world, &cat, &key, val);
+                Vec::new()
+            }
+            "GetPersistentWorldData" => {
+                self.record_call(name, ImplKind::Real);
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let val = self
+                    .game_state
+                    .get_world_data(&self.world_name, &cat, &key)
+                    .cloned()
+                    .unwrap_or(Value::Int(0));
+                vec![val]
+            }
+            "AddInventory" => {
+                self.record_call(name, ImplKind::Real);
+                let item = args.get(1).map(Value::as_str).unwrap_or_default();
+                let count = args.get(2).map(Value::as_i32).unwrap_or(1);
+                self.game_state.add_inventory(&item, count);
+                Vec::new()
+            }
+            "GetInventory" => {
+                self.record_call(name, ImplKind::Real);
+                let item = args.get(1).map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(self.game_state.get_inventory(&item))]
+            }
+            // ❓ All three take no arguments. Scripts call `MissionTaskComplete()` right after
+            // `SetPersistentGlobalData("pd:<task>", 1)`, so it looks like "re-check task
+            // conditions", not "complete task X". Until the mission tables are wired to the
+            // `pd:` flags these are logged stubs and record nothing.
+            "StartMission" | "MissionTaskComplete" | "RestoreMissionStates" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "GetMissionState" => {
+                // Only `--mission-complete` can set a state until missions are decoded.
+                self.record_call(name, ImplKind::Stub);
+                let m = args.first().map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(self.game_state.mission_state(&m))]
+            }
+            "GetMissionSayExt" => {
+                self.record_call(name, ImplKind::Stub);
+                vec![Value::Str(String::new())]
+            }
+            "ShowMissionMessage"
+            | "ViewUnlock"
+            | "ClearActorsForAllCollectibles"
+            | "LookUpActorsForAllCollectibles" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "GetNearestActorByMissionName" => {
+                self.record_call(name, ImplKind::Real);
+                let from = args.first().map(Value::as_handle).unwrap_or(caller);
+                let wanted = args.get(1).map(Value::as_str).unwrap_or_default();
+                let origin = self.actors.get(&from).map_or([0.0; 3], |a| a.position);
+                let nearest = self
+                    .actors
+                    .iter()
+                    .filter(|(h, a)| {
+                        **h != from
+                            && !a.dead
+                            && a.params
+                                .get("ai/missionname")
+                                .is_some_and(|v| v.as_str().eq_ignore_ascii_case(&wanted))
+                    })
+                    .map(|(h, a)| {
+                        let d: f32 = (0..3).map(|i| (a.position[i] - origin[i]).powi(2)).sum();
+                        (*h, d)
+                    })
+                    .min_by(|x, y| x.1.total_cmp(&y.1))
+                    .map_or(0, |(h, _)| h);
+                vec![Value::Handle(nearest)]
+            }
+            "GetCollectibleStateByName" => {
+                self.record_call(name, ImplKind::Real);
+                let cname = args.first().map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(i32::from(
+                    self.game_state.is_collectible_collected(&cname),
+                ))]
+            }
+            "RewardCollectibleByName" | "RewardCollectiblesForBeatingChargeBallOpponent" => {
+                self.record_call(name, ImplKind::Real);
+                let cname = args.first().map(Value::as_str).unwrap_or_default();
+                let world = self.world_name.clone();
+                self.game_state.reward_collectible(&world, &cname);
+                Vec::new()
+            }
+            "ActorCheckPersistentDeath" => {
+                // Records the death so a later visit could skip the actor. 🔍 Nothing reads it
+                // yet (spawning doesn't check it), hence Stub.
+                self.record_call(name, ImplKind::Stub);
+                let actor = args.first().map(Value::as_handle).unwrap_or(caller);
+                if let Some(aname) = self.actors.get(&actor).map(|a| a.name.clone()) {
+                    let world = self.world_name.clone();
+                    self.game_state.set_world_data(
+                        &world,
+                        "persistent_death",
+                        &aname,
+                        Value::Int(1),
+                    );
+                }
                 Vec::new()
             }
             "ParameterSetString" | "ParmSetString" => {
@@ -1921,9 +2084,9 @@ impl Host for WorldHost {
             }
             "SendMessageToActor" => {
                 self.record_call(name, ImplKind::Real);
-                let target = args.first().map(Value::as_handle).unwrap_or(0);
-                let msg = args.get(1).map(Value::as_str).unwrap_or_default();
-                let data = args.get(2).cloned().unwrap_or(Value::Int(0));
+                let msg = args.first().map(Value::as_str).unwrap_or_default();
+                let data = args.get(1).cloned().unwrap_or(Value::Int(0));
+                let target = args.get(2).map(Value::as_handle).unwrap_or(0);
                 self.pending_actions.push(HostAction::SendToActor {
                     target,
                     sender: caller,
@@ -2362,29 +2525,51 @@ impl Host for WorldHost {
             }
             "GetPersistentWorldSpecificData" => {
                 self.record_call(name, ImplKind::Real);
-                let key = format!(
-                    "world:{}:{}",
-                    self.world_name,
-                    args.first().map(Value::as_str).unwrap_or_default()
-                );
-                let _ = self.globals.get(&key);
-                Self::default_returns(sig)
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let idx = args.get(2).map(Value::as_i32).unwrap_or(0);
+                let val = self
+                    .game_state
+                    .get_world_specific(&self.world_name, &cat, &key, idx)
+                    .cloned()
+                    .unwrap_or(Value::Int(0));
+                vec![val]
             }
             "SetPersistentWorldSpecificData" => {
                 self.record_call(name, ImplKind::Real);
-                let key = format!(
-                    "world:{}:{}",
-                    self.world_name,
-                    args.first().map(Value::as_str).unwrap_or_default()
-                );
-                let val = args.get(1).cloned().unwrap_or(Value::Int(0));
-                self.globals.insert(key, val);
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let idx = args.get(2).map(Value::as_i32).unwrap_or(0);
+                let val = args.get(3).cloned().unwrap_or(Value::Int(0));
+                let world = self.world_name.clone();
+                self.game_state
+                    .set_world_specific(&world, &cat, &key, idx, val);
                 Vec::new()
             }
             "IsStringNull" => {
                 self.record_call(name, ImplKind::Real);
                 let s = args.first().map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(i32::from(s.is_empty()))]
+            }
+            "atoi" => {
+                self.record_call(name, ImplKind::Real);
+                let s = args.first().map(Value::as_str).unwrap_or_default();
+                let off = args.get(1).map(Value::as_i32).unwrap_or(0).max(0) as usize;
+                let n = s
+                    .get(off..)
+                    .map(|sub| {
+                        let t = sub.trim_start();
+                        let end = t
+                            .char_indices()
+                            .take_while(|&(i, c)| {
+                                c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+'))
+                            })
+                            .last()
+                            .map_or(0, |(i, c)| i + c.len_utf8());
+                        t[..end].parse::<i32>().unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                vec![Value::Int(n)]
             }
             "ParmExists" => {
                 self.record_call(name, ImplKind::Real);
@@ -2541,9 +2726,10 @@ impl Host for WorldHost {
             }
             "TeleporterMenu_AddItem" => {
                 self.record_call(name, ImplKind::Real);
+                let label = args.get(1).map(Value::as_str).unwrap_or_default();
                 let id = args.get(2).map(Value::as_i32).unwrap_or(1);
                 let enabled = args.get(4).is_none_or(Value::as_bool);
-                self.teleporter_items.push((id, enabled));
+                self.teleporter_items.push((label, id, enabled));
                 Vec::new()
             }
             "TeleporterMenu_SelectItem" => {
@@ -2563,22 +2749,50 @@ impl Host for WorldHost {
                     || screen.to_ascii_lowercase().contains("teleport"))
                     && !self.teleporter_items.is_empty()
                 {
-                    let pick_id = self
-                        .teleporter_items
-                        .iter()
-                        .find(|(_, en)| *en)
-                        .or_else(|| self.teleporter_items.first())
-                        .map(|(id, _)| *id)
-                        .unwrap_or(1);
-                    let target = self.teleporter_actor.unwrap_or(caller);
-                    self.pending_actions.push(HostAction::SendToActor {
-                        target,
-                        sender: caller,
-                        msg: "TeleporterMenuFinished".to_owned(),
-                        data: Value::Int(pick_id),
-                    });
+                    let pick = if let Some(ref wanted) = self.teleporter_dest_override {
+                        if let Some((_, id, en)) = self
+                            .teleporter_items
+                            .iter()
+                            .find(|(lbl, _, _)| lbl.eq_ignore_ascii_case(wanted))
+                        {
+                            if *en {
+                                Some(*id)
+                            } else {
+                                eprintln!("teleporter: destination {wanted:?} is locked");
+                                None
+                            }
+                        } else {
+                            eprintln!("teleporter: destination {wanted:?} not in menu");
+                            None
+                        }
+                    } else {
+                        self.teleporter_items
+                            .iter()
+                            .find(|(_, _, en)| *en)
+                            .or_else(|| self.teleporter_items.first())
+                            .map(|(_, id, _)| *id)
+                    };
+                    if let Some(pick_id) = pick {
+                        let target = self.teleporter_actor.unwrap_or(caller);
+                        self.active_screen = Some((screen, 2));
+                        self.pending_actions.push(HostAction::SendToActor {
+                            target,
+                            sender: caller,
+                            msg: "TeleporterMenuFinished".to_owned(),
+                            data: Value::Int(pick_id),
+                        });
+                    }
                 }
                 Vec::new()
+            }
+            "FrontEnd_IsScreenActiveScreen" => {
+                self.record_call(name, ImplKind::Real);
+                let screen = args.first().map(Value::as_str).unwrap_or_default();
+                let active = self
+                    .active_screen
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.eq_ignore_ascii_case(&screen));
+                vec![Value::Int(i32::from(active))]
             }
             "Speak" => {
                 self.record_call(name, ImplKind::Real);

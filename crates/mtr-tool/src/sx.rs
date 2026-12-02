@@ -155,10 +155,14 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                         .map_or("<oob>", |n| n.name.as_str());
                                     format!("{name} (#{idx})")
                                 }
+                                Operand::Word(w) if ins.opcode == 0x002A => {
+                                    let n = sx.switch_records.get(w as usize).map_or(0, |r| r.0);
+                                    format!("table #{w} ({n} cases)")
+                                }
                                 Operand::Word(w) => {
                                     if matches!(
                                         ins.opcode,
-                                        0x0000 | 0x0001 | 0x0006 | 0x0007 | 0x0008 | 0x002A
+                                        0x0000 | 0x0001 | 0x0006 | 0x0007 | 0x0008
                                     ) {
                                         let signed = w as i16;
                                         if signed < 0 {
@@ -425,12 +429,7 @@ pub fn run(cmd: SxCmd) -> Result<()> {
                                             Operand::Word(w)
                                                 if matches!(
                                                     ins.opcode,
-                                                    0x0000
-                                                        | 0x0001
-                                                        | 0x0006
-                                                        | 0x0007
-                                                        | 0x0008
-                                                        | 0x002A
+                                                    0x0000 | 0x0001 | 0x0006 | 0x0007 | 0x0008
                                                 ) =>
                                             {
                                                 vars_total += 1;

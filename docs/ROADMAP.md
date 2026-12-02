@@ -181,10 +181,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   (`LevelName_a1_egypt`).
 
 ### F15: Game data tables
-- **Status:** open · **Size:** M
-- **Touches:** new modules, `tool`
+- **Status:** done (Antigravity, branch ai/E22-game-state) · **Size:** M
+- **Touches:** `crates/mtr-formats/src/tables.rs`, `crates/mtr-tool/src/tables.rs`, `scripts/scan-all.sh`
 - **Inputs:** `data/inventoryInfo`, `scannerMissionInfo`, `transmogrifierInfo`, `collect.hog`,
-  `mission.hog`, `scanner.hog`, `data/tables`, `playerdb.txt`.
+  `mission.hog`, `scanner.hog`, `data/tables`, `playerdb.txt`, `WorldDatabase.txt`, `trackdb.txt`.
 
 ---
 
@@ -306,3 +306,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Goal:** Decode `data_dx/particles/*.dbl` (`0x64`–`0x6D`, `0x84`–`0x8C`), document field semantics and level placement, and render instanced billboard particles in `mtr-viewer` (level emitters, VM script natives, cutscene `ParticleEmitter` tracks).
 - **Done:** K1–K12 complete: 39/39 particle `.dbl`s (2,502,432/2,502,432 bytes, 0 problems), 387/387 level positions & 378/387 definitions resolved, instanced billboard pass + `--no-particles` (byte-identical baseline `bec58ff99ad4898d97098f807b18e5d0`), `Particle*` VM natives, cutscene `ParticleEmitter` show/hide, 16/16 `scan-all.sh` passes, 0 new clippy warnings.
 - **K13 (Claude, review fixes):** level emitters with `ai/initialState = Off` (169 / 395 `.AP` emitter sections) now start off; the old `active=false` check matched no section. In `--scripts`, `ParticleEmitterCreateFromActor` binds to the existing level emitter instead of spawning a duplicate. Cutscene `ParticleEmitter` show events reuse their emitter instead of adding one per show. `Curve4` keeps its three unknown fields (`head`, `extra`, `tail`). K3 claims downgraded from ✅ to 🔍 where the falsification test couldn't fail (spread has 616 values above 2π; lifetime/size scales are guesses; colour order is untested). With `initialState` respected, the K10 shots at `a2_magma` `FX_Sparks3` and `a1_subbasement_boss` `ParticleEffect1` (both `Off` in their `.AP`) now match their `--no-particles` twins. So does every boss arena shot (`a1_subbasement_boss`, `a2_lizzy_boss`, `a2_prometheus`): boss effects come only from scripts during the fight, and no screenshot shows them yet.
+
+### E22: Game state & progression (F15)
+- **Status:** done (Antigravity, branch ai/E22-game-state; K7 review fixes by Claude) · **Size:** L · **Depends:** F15, E18
+- **Touches:** `crates/mtr-formats/src/{tables(new),sx,sx_ops}.rs`, `crates/mtr-tool/src/tables.rs` (new), `crates/mtr-vm/src/{game_state(new),lib,natives,world_host}.rs`, `crates/mtr-viewer/src/{main,scripts}.rs`, `scripts/scan-all.sh`, `docs/*`
+- **Goal:** Add a persistent cross-level `GameState` layer, decode F15 data tables, wire inventory/mission/persistent/collectible VM natives and `.AP` commands (`startActive=False`, `addInventory`), and verify `a1_robinson` hub teleporter gating end-to-end.
+- **Done:** K1–K6 complete: all K1 tables parsed with 0 problems; `GameState` preserved across level transitions; progression natives + `0x002A` (`switch`) + `SendMessageToActor` order fix + `atoi`; `teleporter_Wilbur` grants `TP_wroom` and teleports to `Context_DiningRoom` (`[-23.99, 0.81, -30.87]`), while `Context_Yard` stays locked; `--give`/`--set-global`/`--mission-complete`/`--dest`/`F7` debug tooling; 17/17 `scan-all.sh` clean, byte-identical baseline screenshot (`bec58ff99ad4898d97098f807b18e5d0`).
+- **K7 (Claude, review fixes):** three native signatures that left a value on the stack fixed (`ActorCheckPersistentDeath`, `GetNearestActorByMissionName`, and E21's `ParticleEmitterSetOrientation`); all 840 now match their import deltas. Mission natives downgraded to logged stubs (they take no arguments; the old version invented mission names). `GetNearestActorByMissionName` implemented from `ai/missionName`. Switch checked on all 365 sites and covered by a unit test; opcode renamed `switch` in the disassembler, and the `sx` scan no longer counts its operand as a variable. New clippy warning fixed (back to 19); unrelated `look.rs` reformat reverted. Trigger "torso point" and screenshot warm-up kept and documented: K5 fails without either. `--give item=count` now works as documented.
+- **Open:** what unlocks locked hub destinations and `teleporter_dinning`; what reads the `TP_*` items; real mission/task logic (`pd:` flags vs `mission.hog` tasks).

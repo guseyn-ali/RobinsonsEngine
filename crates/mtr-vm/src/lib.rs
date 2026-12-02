@@ -1,6 +1,7 @@
 //! Cooperative bytecode VM for Meet the Robinsons `.sx` (`SLNG`) scripts.
 
 pub mod commands;
+pub mod game_state;
 pub mod natives;
 pub mod value;
 pub mod world_host;
@@ -12,6 +13,7 @@ use mtr_formats::sx_ops::{code_words, opcode_info};
 use thiserror::Error;
 
 pub use commands::{CmdTarget, Command, Interactable};
+pub use game_state::GameState;
 pub use natives::{Host, StubHost};
 pub use value::Value;
 pub use world_host::{ActorState, HostAction, ImplKind, WorldHost};
@@ -61,6 +63,7 @@ pub struct ScriptInstance {
     words: Vec<u16>,
     strings: Vec<String>,
     natives: Vec<NativeImport>,
+    switch_records: Vec<(u32, u32)>,
     func_names: BTreeMap<usize, String>,
     func_by_name: BTreeMap<String, usize>,
     pub routes: BTreeMap<String, String>,
@@ -104,6 +107,7 @@ impl ScriptInstance {
             words,
             strings: script.strings.clone(),
             natives: script.natives.clone(),
+            switch_records: script.switch_records.clone(),
             func_names,
             func_by_name,
             routes: BTreeMap::new(),
@@ -610,8 +614,26 @@ impl ScriptInstance {
                     }
                 }
                 0x002A => {
-                    self.approximate_ops += 1;
-                    let _ = self.pop(pc)?;
+                    let val = self.pop(pc)?.as_i32();
+                    let idx = w1 as usize;
+                    if let Some(&(count, default_word)) = self.switch_records.get(idx) {
+                        let start = idx + 1;
+                        let end = (start + count as usize).min(self.switch_records.len());
+                        let mut target = if default_word != u32::MAX {
+                            Some(default_word as usize)
+                        } else {
+                            None
+                        };
+                        for &(case_val, case_word) in &self.switch_records[start..end] {
+                            if case_val as i32 == val {
+                                target = Some(case_word as usize);
+                                break;
+                            }
+                        }
+                        if let Some(t) = target {
+                            self.jump_to(pc, t)?;
+                        }
+                    }
                 }
                 0x002B | 0x002C | 0x002D | 0x0031 => {
                     self.approximate_ops += 1;
@@ -808,6 +830,7 @@ mod tests {
                 code_end_word: words.len() as u32,
             }],
             strings: vec![],
+            switch_records: vec![],
             bytes_accounted: 0,
         }
     }
@@ -819,6 +842,32 @@ mod tests {
             array_len: 1,
             scope: 1,
         }
+    }
+
+    #[test]
+    fn switch_opcode_jumps_to_case_or_default() {
+        // w0 push_i32 X; w3 switch #0; w5 v0 = 9 (fall-through); w11 v0 = 1; w17 v0 = 2.
+        let run = |x: i32, records: Vec<(u32, u32)>| {
+            let words = [
+                0x0002, 0, x as u16, 0x002A, 0, // switch (X) on table #0
+                0x0002, 0, 9, 0x0006, 0, 0x002E, // w5: no case matched
+                0x0002, 0, 1, 0x0006, 0, 0x002E, // w11
+                0x0002, 0, 2, 0x0006, 0, 0x002E, // w17
+            ];
+            let mut sx = make_script(&words, vec![var("v0")]);
+            sx.switch_records = records;
+            let mut vm = ScriptInstance::new("switch.sx", &sx, 1);
+            let mut host = StubHost::default();
+            vm.start_at(0, "Main", &[]);
+            assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+            vm.var(0).unwrap().as_i32()
+        };
+        // Header (case count, default word or u32::MAX), then (value, target word) per case.
+        let no_default = vec![(2, u32::MAX), (10, 11), (20, 17)];
+        assert_eq!(run(10, no_default.clone()), 1);
+        assert_eq!(run(20, no_default.clone()), 2);
+        assert_eq!(run(5, no_default), 9);
+        assert_eq!(run(5, vec![(1, 17), (10, 11)]), 2);
     }
 
     #[test]

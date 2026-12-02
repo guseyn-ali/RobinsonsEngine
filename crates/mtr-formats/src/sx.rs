@@ -185,6 +185,7 @@ pub struct SxScript {
     pub natives: Vec<NativeImport>,
     pub functions: Vec<SxFunction>,
     pub strings: Vec<String>,
+    pub switch_records: Vec<(u32, u32)>,
     pub bytes_accounted: usize,
 }
 
@@ -566,6 +567,23 @@ impl SxScript {
             functions[i].code_end_word = functions[i + 1].code_start_word;
         }
 
+        let mut switch_records = Vec::with_capacity(table_60_count as usize);
+        if table_60_count > 0 {
+            let t60_aligned = (s60 + 3) & !3;
+            let t60_end = t60_aligned + table_60_count as usize * 8;
+            if t60_end > s64 {
+                return Err(SxError::OutOfBounds {
+                    what: "table_60",
+                    offset: t60_end,
+                    len: s64,
+                });
+            }
+            for i in 0..table_60_count as usize {
+                let off = t60_aligned + i * 8;
+                switch_records.push((read_u32(data, off)?, read_u32(data, off + 4)?));
+            }
+        }
+
         let bytes_accounted: usize = sections.iter().map(|s| s.len()).sum();
         if bytes_accounted != data.len() {
             return Err(SxError::SectionMismatch {
@@ -600,6 +618,7 @@ impl SxScript {
             natives,
             functions,
             strings,
+            switch_records,
             bytes_accounted,
         })
     }

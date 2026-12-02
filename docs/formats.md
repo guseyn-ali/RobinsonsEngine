@@ -847,7 +847,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | `0x27` | 2 | callee | `word` | 7,911 | `call` (proven: targets `0x5C` function entries) |
 | `0x28` | 2 | `0x54` | `u16` | 25,194 | `call_ext` (proven: `< table_54_count`) |
 | `0x29` | 1 | `0/0` | — | 7,392 | `return` (high confidence: ends a path, leaves the return value) |
-| `0x2A` | 2 | `-1/+0` | `var` | 365 | `op_0x2a` (pops 1, indexes `0x4C`; exact semantics open) |
+| `0x2A` | 2 | `-1/+0` | `word` | 365 | `switch` (proven, E22: pops a value; operand = header index in `table_60`, see below) |
 | `0x2B..0x2D` | 2/1/1 | `0/0` | `word`/— | 366 | guess: `try_begin`/`catch`/`try_end` (122 each, always 1:1:1); unproven |
 | `0x2E` | 1 | `0/0` | — | 346 | `ret` (script/function epilogue, `(0,0)` in `0x44`) |
 | `0x2F`, `0x32` | 1 | `-1/+0`, `0/0` | — | 4,632 | `wait(t)` + `yield` (always adjacent, 2,316 pairs) |
@@ -1007,3 +1007,24 @@ Surveyed across all 27 levels via `mtr camera survey`:
   ❓ How `path_accel` / `path_decel` shape the speed (ignored for now).
 - **Path references:** **243 / 317** `0x203`/`0x210` paths are referenced by name in `.AP` parameters (e.g. `ai/path_name`, `st1/path_name`, `st1/orien_path`).
 - **Camera & path natives:** **63+** distinct `Camera*`/`Cam*`/`Path*` natives in `.sx` scripts, including `SetMainCameraByName` (6 calls, `delta=-2`), `SetGeneralCamPositionAndTarget` (4 calls, `delta=-8`), `CameraSetBossCamTarget` / `CameraSetBossCamSourceDistance` (2 calls each, `delta=-2`), `CameraGetPosition` / `CameraGetFacingVector` (`delta=+3`), `CameraShake` (`delta=-6`), `CameraShakeSimple` (`delta=-3`), `SetPathCamTarget` / `SetPathCamProperties`, `Path_GetPathByName`, `Path_Length`, `Path_PointFromT`, `Path_PointFromDistance`, `Path_NearestDistance`, `Path_TangentFromT`, and `PathFollower_*`.
+
+---
+
+## ✅ Game data tables (`crates/mtr-formats/src/tables.rs`, F15)
+
+Decoded in `crates/mtr-formats/src/tables.rs` and verified across the whole install via `mtr tables scan` (**0 problems**):
+
+| File / Archive | Format | Count | Notes |
+|---|---|---|---|
+| `data/inventoryInfo/inventoryInfo.sca` | Plain text `[Item]` blocks | `23` items | UI inventory definitions (`icon`, `displayName`, etc.) |
+| `data/scannerMissionInfo/scannerMissionInfo.sca` | Plain text `[Mission]` blocks | `21` missions | Scanner mission metadata |
+| `data/transmogrifierInfo/transmogrifierInfo.sca` | Plain text `[Blueprint]` blocks | `44` blueprints | Transmogrifier recipes |
+| `data/collect.hog` (`COLLECTIBLES.COL`) | Plain text table | `143` / `5000` slots | Collectible definitions |
+| `data/mission.hog` (`*.MISSION`) | Plain text mission/task files | `6` missions (`77` tasks) | Mission & task progression tables |
+| `data/scanner.hog` (`SCANNER.SCA`) | Plain text table | `148` / `5000` slots | Scannable object entries |
+| `data/tables/SurfType.tbl`, `SurfSurf.tbd` | Plain text tables | `64` + `315` entries | Surface types and interaction pairs |
+| `data/WorldDatabase.txt` | Plain text `[World]` blocks | `57` entries | Level music, `maxparticles`, `particlesN` |
+| `data/playerdb.txt`, `data/trackdb.txt` | Text configs | — | Not used by the port; `trackdb.txt` is a leftover track list. Whether the game reads `playerdb.txt` is ❓ |
+
+* **Cross-reference (`mtr tables scan`):** `.AP` `inventoryName` resolves **0/11** against `inventoryInfo.sca` because `.AP` scripts use free-form progression tokens (`TP_wroom`, `TP_diningroom`, `TP_yard`, `*doorkey`, `skeleton_alloy`, etc.) rather than UI inventory definitions; `.sx` string tables match `inv=42`, `mission=13` table entries.
+* **`.sx` switch tables (`table_60`):** `0x002A` (`switch`) indexes into `table_60` (`align_up(s60, 4)`), stored as `(count, default_word)` followed by `count` `(case_val, target_word)` pairs Checked (K7) on all **365** `0x2A` sites in **85** scripts: 2,372 cases, every target word inside the switch's own function, every record used exactly once, 0 bad. `default_word = 0xFFFF_FFFF` means no default (fall through to the next instruction, which the compiler makes a `jmp` past the case bodies). Case bodies come *before* the switch; the pattern is `cases…; load value; switch #n; jmp end`.
