@@ -578,12 +578,46 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "pops 1 arg, pushes float (delta 0)",
         )),
-        "GetFourCCIntFromString" | "ParmExists" | "IsStringNull" | "ActorIsHidden" => Some((
+        "GetFourCCIntFromString"
+        | "ParmExists"
+        | "IsStringNull"
+        | "ActorIsHidden"
+        | "TargetSelectActive"
+        | "TargetRelativeModeActive"
+        | "GetMunitionImpactFourCCInt" => Some((
             Some(1),
             1,
             RET_INT,
             Confidence::High,
             "pops 1 arg, pushes int/bool (delta 0)",
+        )),
+        "ActorIsWeaponSelectedAndVisible" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops (actor, weapon_cc) (2), pushes bool (delta -1)",
+        )),
+        "SetInvulnerable" => Some((
+            Some(4),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (enable, dur, flags, sfx) (4) (delta -4)",
+        )),
+        "GetMunitionImpactIntersection" => Some((
+            Some(1),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops impact handle (1), pushes vec3 (3) (delta +2)",
+        )),
+        "GetHitReactParameters" => Some((
+            Some(1),
+            6,
+            RET_NONE,
+            Confidence::Proven,
+            "pops impact handle (1), pushes 6 hit-react parameters (delta +5)",
         )),
         "atoi" => Some((
             Some(2),

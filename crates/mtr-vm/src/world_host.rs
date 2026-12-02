@@ -55,6 +55,16 @@ pub struct ActorState {
     pub slave_to: Option<SlaveLink>,
     pub health: f32,
     pub max_health: f32,
+    pub invulnerable_timer: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MunitionImpact {
+    pub four_cc: String,
+    pub point: [f32; 3],
+    pub from_dir: [f32; 3],
+    pub damage: f32,
+    pub hit_reaction: i32,
 }
 
 impl ActorState {
@@ -81,6 +91,7 @@ impl ActorState {
             slave_to: None,
             health: 100.0,
             max_health: 100.0,
+            invulnerable_timer: 0.0,
         }
     }
 }
@@ -294,6 +305,20 @@ pub struct WorldHost {
     pub cutscene_playing: bool,
     particle_emitters: BTreeMap<u32, (bool, f32)>,
     next_particle_handle: u32,
+    pub target_locked: bool,
+    munition_impacts: BTreeMap<i32, MunitionImpact>,
+    next_impact_id: i32,
+}
+
+pub fn four_cc_int(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut fcc = [0u8; 4];
+    for (i, dst) in fcc.iter_mut().enumerate() {
+        if let Some(&ch) = b.get(i) {
+            *dst = ch;
+        }
+    }
+    i32::from_le_bytes(fcc)
 }
 
 impl Default for WorldHost {
@@ -341,7 +366,17 @@ impl WorldHost {
             cutscene_playing: false,
             particle_emitters: BTreeMap::new(),
             next_particle_handle: 1,
+            target_locked: false,
+            munition_impacts: BTreeMap::new(),
+            next_impact_id: 1,
         }
+    }
+
+    pub fn record_munition_impact(&mut self, impact: MunitionImpact) -> i32 {
+        let id = self.next_impact_id;
+        self.next_impact_id = self.next_impact_id.wrapping_add(1).max(1);
+        self.munition_impacts.insert(id, impact);
+        id
     }
 
     pub fn set_camera_pose(&mut self, eye: [f32; 3], target: [f32; 3]) {
@@ -871,6 +906,11 @@ impl WorldHost {
         }
         if dt <= 0.0 {
             return;
+        }
+        for a in self.actors.values_mut() {
+            if a.invulnerable_timer > 0.0 {
+                a.invulnerable_timer = (a.invulnerable_timer - dt).max(0.0);
+            }
         }
         if !self.delayed_commands.is_empty() {
             let mut due = Vec::new();
@@ -2667,14 +2707,67 @@ impl Host for WorldHost {
             "GetFourCCIntFromString" => {
                 self.record_call(name, ImplKind::Real);
                 let s = args.first().map(Value::as_str).unwrap_or_default();
-                let b = s.as_bytes();
-                let mut fcc = [0u8; 4];
-                for (i, dst) in fcc.iter_mut().enumerate() {
-                    if let Some(&ch) = b.get(i) {
-                        *dst = ch;
-                    }
+                vec![Value::Int(four_cc_int(&s))]
+            }
+            "ActorIsWeaponSelectedAndVisible" => {
+                self.record_call(name, ImplKind::Real);
+                let wanted = args.get(1).map(Value::as_str).unwrap_or_default();
+                let selected = self
+                    .game_state
+                    .selected_gadget
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&wanted));
+                vec![Value::Int(i32::from(selected))]
+            }
+            "TargetSelectActive" | "TargetRelativeModeActive" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(i32::from(self.target_locked))]
+            }
+            "SetInvulnerable" => {
+                self.record_call(name, ImplKind::Real);
+                let enable = args.first().map(Value::as_i32).unwrap_or(0) != 0;
+                let dur = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.invulnerable_timer = if enable { dur.max(0.1) } else { 0.0 };
                 }
-                vec![Value::Int(i32::from_le_bytes(fcc))]
+                Vec::new()
+            }
+            "GetMunitionImpactFourCCInt" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let fcc = self
+                    .munition_impacts
+                    .get(&id)
+                    .map(|m| four_cc_int(&m.four_cc))
+                    .unwrap_or(0);
+                vec![Value::Int(fcc)]
+            }
+            "GetMunitionImpactIntersection" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let pt = self
+                    .munition_impacts
+                    .get(&id)
+                    .map(|m| m.point)
+                    .unwrap_or([0.0; 3]);
+                vec![Value::Float(pt[0]), Value::Float(pt[1]), Value::Float(pt[2])]
+            }
+            "GetHitReactParameters" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let (dmg, kind, dir) = self
+                    .munition_impacts
+                    .get(&id)
+                    .map(|m| (m.damage, m.hit_reaction, m.from_dir))
+                    .unwrap_or((10.0, 0, [0.0, 0.0, 1.0]));
+                vec![
+                    Value::Float(dmg),
+                    Value::Int(kind),
+                    Value::Float(dir[0]),
+                    Value::Float(dir[1]),
+                    Value::Float(dir[2]),
+                    Value::Int(0),
+                ]
             }
             "GetCurrentWorldID" => {
                 self.record_call(name, ImplKind::Stub);

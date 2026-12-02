@@ -65,6 +65,56 @@ const LAND_SMALL_TIME: f32 = 160.0 / 300.0; // data: wilbur.mdb clip 18 otion_la
 const LAND_RUN_TIME: f32 = 130.0 / 300.0; // data: wilbur.mdb clip 19 _motion_landrun end=130 @ 300 ticks/s
 const LAND_RECOVER_TIME: f32 = 250.0 / 300.0; // data: wilbur.mdb clip 17 _motion_landbig end=250 @ 300 ticks/s
 
+// --- Gadget & combat constants ---
+const CHARGE_HOLD_THRESHOLD: f32 = 0.45; // guessed: hold fire >= 0.45s for charged shot
+const FIRE_ANIM_TIME: f32 = 0.35; // guessed: duration of throw/clap/fire pose
+const DEFAULT_MAX_HEALTH: f32 = 100.0; // data: WorldHost ActorState default max_health = 100.0
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GadgetKind {
+    ChargeGlove,
+    HavocGlove,
+    Disassembler,
+    Scanner,
+}
+
+impl GadgetKind {
+    pub fn type_cc(self) -> &'static str {
+        match self {
+            GadgetKind::ChargeGlove => "cg",
+            GadgetKind::HavocGlove => "hg",
+            GadgetKind::Disassembler => "disa",
+            GadgetKind::Scanner => "scan",
+        }
+    }
+
+    pub fn inventory_id(self) -> &'static str {
+        match self {
+            GadgetKind::ChargeGlove => "chargeGlove1",
+            GadgetKind::HavocGlove => "havoc2",
+            GadgetKind::Disassembler => "disassembler1",
+            GadgetKind::Scanner => "scannerSweep",
+        }
+    }
+
+    pub fn rate_of_fire(self) -> f32 {
+        match self {
+            GadgetKind::ChargeGlove => 0.2,  // data: weapons.lib weapon0.var rateOfFire=0.2
+            GadgetKind::HavocGlove => 1.0,   // data: weapons.lib weapon8.var rateOfFire=1.0
+            GadgetKind::Disassembler => 1.0, // data: weapons.lib weapon2.var rateOfFire=1.0
+            GadgetKind::Scanner => 0.85,     // data: weapons.lib weapon10.var rateOfFire=0.85
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GadgetFire {
+    pub kind: GadgetKind,
+    pub origin: Vec3,
+    pub dir: Vec3,
+    pub charged: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LandingKind {
     Small,
@@ -178,10 +228,22 @@ pub enum Motion {
     PushPullStance,
     PushPullPush,
     PushPullPull,
+    ChargeBallPowerup,
+    ChargeBallStance,
+    ChargeBallThrow,
+    HavocStance,
+    HavocClap,
+    DisassemblerStance,
+    DisassemblerFire,
+    ScannerStart,
+    ReactHit,
+    ReactHitBack,
+    ReactShock,
+    ReactDie,
 }
 
 impl Motion {
-    pub const ALL: [Motion; 29] = [
+    pub const ALL: [Motion; 41] = [
         Motion::Idle,
         Motion::Walk,
         Motion::Run,
@@ -211,6 +273,18 @@ impl Motion {
         Motion::PushPullStance,
         Motion::PushPullPush,
         Motion::PushPullPull,
+        Motion::ChargeBallPowerup,
+        Motion::ChargeBallStance,
+        Motion::ChargeBallThrow,
+        Motion::HavocStance,
+        Motion::HavocClap,
+        Motion::DisassemblerStance,
+        Motion::DisassemblerFire,
+        Motion::ScannerStart,
+        Motion::ReactHit,
+        Motion::ReactHitBack,
+        Motion::ReactShock,
+        Motion::ReactDie,
     ];
 
     pub fn index(self) -> usize {
@@ -250,6 +324,18 @@ impl Motion {
             Motion::PushPullStance => "PUSHPULL_STANCE",
             Motion::PushPullPush => "PUSHPULL_PUSH",
             Motion::PushPullPull => "PUSHPULL_PULL",
+            Motion::ChargeBallPowerup => "CHARGEBALL_POWERUP",
+            Motion::ChargeBallStance => "CHARGEBALL_STANCE",
+            Motion::ChargeBallThrow => "CHARGEBALL_THROWC",
+            Motion::HavocStance => "HAVOC_STANCE_GROUP",
+            Motion::HavocClap => "HAVOC_CLAP",
+            Motion::DisassemblerStance => "DISASSEMBLER_STANCE",
+            Motion::DisassemblerFire => "DISASSEMBLER_FIRE",
+            Motion::ScannerStart => "SCANNER_START",
+            Motion::ReactHit => "REACT_HIT",
+            Motion::ReactHitBack => "REACT_HIT_BACK",
+            Motion::ReactShock => "REACT_SHOCK",
+            Motion::ReactDie => "REACT_DIE",
         }
     }
 
@@ -271,6 +357,10 @@ impl Motion {
                 | Motion::PushPullStance
                 | Motion::PushPullPush
                 | Motion::PushPullPull
+                | Motion::ChargeBallPowerup
+                | Motion::ChargeBallStance
+                | Motion::HavocStance
+                | Motion::DisassemblerStance
         )
     }
 }
@@ -283,9 +373,12 @@ pub struct Intent {
     pub run: bool,
     pub jump: bool,
     pub interact: bool,
+    pub fire: bool,
+    pub cycle_gadget: bool,
+    pub target_lock: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Player {
     /// Feet position, level space.
     pub pos: Vec3,
@@ -298,6 +391,23 @@ pub struct Player {
     pub state: PlayerState,
     /// Grab ledges and climb on any wall, not only `climbable` ones (testing aid).
     pub grab_any: bool,
+    pub owned_gadgets: Vec<GadgetKind>,
+    pub selected_gadget: usize,
+    pub charging: bool,
+    pub charge_time: f32,
+    pub gadget_cooldown: f32,
+    pub fire_anim_timer: f32,
+    pub last_fired_kind: Option<GadgetKind>,
+    pub pending_fire: Option<GadgetFire>,
+    pub target_locked: bool,
+    pub health: f32,
+    pub max_health: f32,
+    pub invuln_timer: f32,
+    pub react_timer: f32,
+    pub react_motion: Option<Motion>,
+    prev_fire: bool,
+    prev_cycle: bool,
+    prev_lock: bool,
     /// After jumping off a ladder: for `away_time` seconds he can only move straight away
     /// from it (E9 review: jumping off the sciencefair gate top carried him out of the level).
     away_normal: Vec3,
@@ -329,6 +439,23 @@ impl Player {
             speed: 0.0,
             state: PlayerState::Air,
             grab_any: false,
+            owned_gadgets: Vec::new(),
+            selected_gadget: 0,
+            charging: false,
+            charge_time: 0.0,
+            gadget_cooldown: 0.0,
+            fire_anim_timer: 0.0,
+            last_fired_kind: None,
+            pending_fire: None,
+            target_locked: false,
+            health: DEFAULT_MAX_HEALTH,
+            max_health: DEFAULT_MAX_HEALTH,
+            invuln_timer: 0.0,
+            react_timer: 0.0,
+            react_motion: None,
+            prev_fire: false,
+            prev_cycle: false,
+            prev_lock: false,
             away_normal: Vec3::ZERO,
             away_time: 0.0,
             ledge_normal: Vec3::Z,
@@ -358,8 +485,25 @@ impl Player {
     }
 
     pub fn motion(&self) -> Motion {
+        if self.react_timer > 0.0 {
+            if let Some(m) = self.react_motion {
+                return m;
+            }
+        }
         match self.state {
             PlayerState::Ground => {
+                if self.fire_anim_timer > 0.0 {
+                    match self.last_fired_kind {
+                        Some(GadgetKind::ChargeGlove) => return Motion::ChargeBallThrow,
+                        Some(GadgetKind::HavocGlove) => return Motion::HavocClap,
+                        Some(GadgetKind::Disassembler) => return Motion::DisassemblerFire,
+                        Some(GadgetKind::Scanner) => return Motion::ScannerStart,
+                        None => {}
+                    }
+                }
+                if self.charging && self.active_gadget() == Some(GadgetKind::ChargeGlove) {
+                    return Motion::ChargeBallPowerup;
+                }
                 if self.speed < 0.1 {
                     Motion::Idle
                 } else if self.speed < (WALK_SPEED + RUN_SPEED) * 0.5 {
@@ -433,6 +577,7 @@ impl Player {
         if self.drop_cooldown > 0.0 {
             self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
         }
+        self.update_gadgets(dt, intent);
         match self.state {
             PlayerState::LedgeHang | PlayerState::LedgeShimmy => {
                 self.update_ledge_hang(dt, intent, world);
@@ -963,6 +1108,115 @@ impl Player {
             self.on_ground = true;
             self.state = PlayerState::Ground;
         }
+    }
+
+    pub fn active_gadget(&self) -> Option<GadgetKind> {
+        self.owned_gadgets.get(self.selected_gadget).copied()
+    }
+
+    pub fn give_gadget(&mut self, kind: GadgetKind) {
+        if !self.owned_gadgets.contains(&kind) {
+            self.owned_gadgets.push(kind);
+        }
+    }
+
+    pub fn sync_owned_gadgets(&mut self, has_cg: bool, has_hg: bool, has_disa: bool, has_scan: bool) {
+        let mut next = Vec::new();
+        if has_cg {
+            next.push(GadgetKind::ChargeGlove);
+        }
+        if has_hg {
+            next.push(GadgetKind::HavocGlove);
+        }
+        if has_disa {
+            next.push(GadgetKind::Disassembler);
+        }
+        if has_scan {
+            next.push(GadgetKind::Scanner);
+        }
+        let prev = self.active_gadget();
+        self.owned_gadgets = next;
+        if let Some(p) = prev {
+            if let Some(idx) = self.owned_gadgets.iter().position(|&g| g == p) {
+                self.selected_gadget = idx;
+                return;
+            }
+        }
+        if self.selected_gadget >= self.owned_gadgets.len() {
+            self.selected_gadget = 0;
+        }
+    }
+
+    pub fn take_fired(&mut self) -> Option<GadgetFire> {
+        self.pending_fire.take()
+    }
+
+    fn update_gadgets(&mut self, dt: f32, intent: Intent) {
+        if self.gadget_cooldown > 0.0 {
+            self.gadget_cooldown = (self.gadget_cooldown - dt).max(0.0);
+        }
+        if self.fire_anim_timer > 0.0 {
+            self.fire_anim_timer = (self.fire_anim_timer - dt).max(0.0);
+        }
+        if self.invuln_timer > 0.0 {
+            self.invuln_timer = (self.invuln_timer - dt).max(0.0);
+        }
+        if self.react_timer > 0.0 {
+            self.react_timer = (self.react_timer - dt).max(0.0);
+            if self.react_timer == 0.0 {
+                self.react_motion = None;
+            }
+        }
+
+        if intent.cycle_gadget && !self.prev_cycle && !self.owned_gadgets.is_empty() {
+            self.selected_gadget = (self.selected_gadget + 1) % self.owned_gadgets.len();
+            self.charging = false;
+            self.charge_time = 0.0;
+        }
+        if intent.target_lock && !self.prev_lock {
+            self.target_locked = !self.target_locked;
+        }
+
+        let can_fire = matches!(self.state, PlayerState::Ground | PlayerState::Air | PlayerState::Landing);
+        if can_fire {
+            if let Some(kind) = self.active_gadget() {
+                if kind == GadgetKind::ChargeGlove {
+                    if intent.fire {
+                        self.charging = true;
+                        self.charge_time += dt;
+                    } else if self.charging {
+                        let charged = self.charge_time >= CHARGE_HOLD_THRESHOLD;
+                        self.charging = false;
+                        self.charge_time = 0.0;
+                        if self.gadget_cooldown <= 0.0 {
+                            self.emit_fire(kind, charged);
+                        }
+                    }
+                } else if intent.fire && !self.prev_fire && self.gadget_cooldown <= 0.0 {
+                    self.emit_fire(kind, false);
+                }
+            }
+        } else {
+            self.charging = false;
+            self.charge_time = 0.0;
+        }
+
+        self.prev_fire = intent.fire;
+        self.prev_cycle = intent.cycle_gadget;
+        self.prev_lock = intent.target_lock;
+    }
+
+    fn emit_fire(&mut self, kind: GadgetKind, charged: bool) {
+        let origin = self.pos + Vec3::Y * 1.05 + self.forward() * 0.4;
+        self.pending_fire = Some(GadgetFire {
+            kind,
+            origin,
+            dir: self.forward(),
+            charged,
+        });
+        self.last_fired_kind = Some(kind);
+        self.fire_anim_timer = FIRE_ANIM_TIME;
+        self.gadget_cooldown = kind.rate_of_fire();
     }
 }
 
@@ -1923,5 +2177,34 @@ mod tests {
             "respawned at spawn: {}",
             p.pos
         );
+    }
+
+    #[test]
+    fn owns_cycles_charges_and_fires_gadgets() {
+        let w = CollisionWorld::from_tris(floor(0.0));
+        let mut p = Player::new(Vec3::ZERO, 0.0);
+        p.settle(&w);
+        assert_eq!(p.active_gadget(), None);
+        p.sync_owned_gadgets(true, true, false, false);
+        assert_eq!(p.active_gadget(), Some(GadgetKind::ChargeGlove));
+
+        // Hold fire for 0.5s -> charges, then release -> fires charged ChargeGlove.
+        run_for(&mut p, &w, 0.5, Intent { fire: true, ..Default::default() });
+        assert!(p.charging);
+        assert_eq!(p.motion(), Motion::ChargeBallPowerup);
+        p.update(DT, Intent::default(), &w);
+        let fired = p.take_fired().expect("should fire on release");
+        assert_eq!(fired.kind, GadgetKind::ChargeGlove);
+        assert!(fired.charged);
+        assert_eq!(p.motion(), Motion::ChargeBallThrow);
+
+        // Cycle to HavocGlove and fire.
+        p.update(DT, Intent { cycle_gadget: true, ..Default::default() }, &w);
+        assert_eq!(p.active_gadget(), Some(GadgetKind::HavocGlove));
+        run_for(&mut p, &w, 0.25, Intent::default());
+        p.update(DT, Intent { fire: true, ..Default::default() }, &w);
+        let fired2 = p.take_fired().expect("havoc fires on press");
+        assert_eq!(fired2.kind, GadgetKind::HavocGlove);
+        assert_eq!(p.motion(), Motion::HavocClap);
     }
 }

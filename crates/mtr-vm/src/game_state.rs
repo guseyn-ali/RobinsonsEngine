@@ -35,6 +35,10 @@ pub struct GameState {
     pub item_defs: BTreeMap<String, InventoryEntry>,
     /// Mission definitions loaded from `mission.hog` (lowercase world name).
     pub mission_defs: BTreeMap<String, MissionFile>,
+    /// Currently selected gadget `typeCC` ("cg", "hg", "disa", "scan") or inventory id.
+    pub selected_gadget: Option<String>,
+    /// True once `CBallUpgrade` has been unlocked (`cb1` -> `cb2`).
+    pub cball_upgraded: bool,
 }
 
 impl GameState {
@@ -88,6 +92,10 @@ impl GameState {
 
     pub fn has_inventory(&self, item: &str) -> bool {
         self.get_inventory(item) > 0
+    }
+
+    pub fn has_gadget(&self, id: &str) -> bool {
+        self.has_inventory(id) || self.has_inventory(&format!("weapon:{id}"))
     }
 
     pub fn list_inventory(&self) -> Vec<(&str, i32)> {

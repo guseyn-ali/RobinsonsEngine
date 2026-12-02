@@ -186,6 +186,9 @@ fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
         run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
         jump: held(KeyCode::Space),
         interact: held(KeyCode::KeyE),
+        fire: held(KeyCode::KeyJ),
+        cycle_gadget: held(KeyCode::KeyK),
+        target_lock: held(KeyCode::Tab),
     }
 }
 
@@ -511,7 +514,17 @@ fn main() -> Result<()> {
             None => eprintln!("no node named {at}"),
         }
     }
-    if let Some(p) = &play {
+    if let Some(p) = play.as_mut() {
+        for spec in &cli.give {
+            let item = spec.split_once('=').map(|(k, _)| k).unwrap_or(spec).trim();
+            match item.to_ascii_lowercase().as_str() {
+                "chargeglove1" | "weapon:chargeglove1" => p.player.give_gadget(player::GadgetKind::ChargeGlove),
+                "havoc2" | "havoc1" | "weapon:havoc2" => p.player.give_gadget(player::GadgetKind::HavocGlove),
+                "disassembler1" | "weapon:disassembler1" => p.player.give_gadget(player::GadgetKind::Disassembler),
+                "scannersweep" | "weapon:scannersweep" => p.player.give_gadget(player::GadgetKind::Scanner),
+                _ => {}
+            }
+        }
         println!(
             "playing as {} at {:.2?} ({}); {} collision triangles",
             p.model_name,
