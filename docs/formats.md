@@ -1007,3 +1007,24 @@ Surveyed across all 27 levels via `mtr camera survey`:
   ❓ How `path_accel` / `path_decel` shape the speed (ignored for now).
 - **Path references:** **243 / 317** `0x203`/`0x210` paths are referenced by name in `.AP` parameters (e.g. `ai/path_name`, `st1/path_name`, `st1/orien_path`).
 - **Camera & path natives:** **63+** distinct `Camera*`/`Cam*`/`Path*` natives in `.sx` scripts, including `SetMainCameraByName` (6 calls, `delta=-2`), `SetGeneralCamPositionAndTarget` (4 calls, `delta=-8`), `CameraSetBossCamTarget` / `CameraSetBossCamSourceDistance` (2 calls each, `delta=-2`), `CameraGetPosition` / `CameraGetFacingVector` (`delta=+3`), `CameraShake` (`delta=-6`), `CameraShakeSimple` (`delta=-3`), `SetPathCamTarget` / `SetPathCamProperties`, `Path_GetPathByName`, `Path_Length`, `Path_PointFromT`, `Path_PointFromDistance`, `Path_NearestDistance`, `Path_TangentFromT`, and `PathFollower_*`.
+
+---
+
+## ✅ Game data tables (`crates/mtr-formats/src/tables.rs`, F15)
+
+Decoded in `crates/mtr-formats/src/tables.rs` and verified across the whole install via `mtr tables scan` (**0 problems**):
+
+| File / Archive | Format | Count | Notes |
+|---|---|---|---|
+| `data/inventoryInfo/inventoryInfo.sca` | Plain text `[Item]` blocks | `23` items | UI inventory definitions (`icon`, `displayName`, etc.) |
+| `data/scannerMissionInfo/scannerMissionInfo.sca` | Plain text `[Mission]` blocks | `21` missions | Scanner mission metadata |
+| `data/transmogrifierInfo/transmogrifierInfo.sca` | Plain text `[Blueprint]` blocks | `44` blueprints | Transmogrifier recipes |
+| `data/collect.hog` (`COLLECTIBLES.COL`) | Plain text table | `143` / `5000` slots | Collectible definitions |
+| `data/mission.hog` (`*.MISSION`) | Plain text mission/task files | `6` missions (`77` tasks) | Mission & task progression tables |
+| `data/scanner.hog` (`SCANNER.SCA`) | Plain text table | `148` / `5000` slots | Scannable object entries |
+| `data/tables/SurfType.tbl`, `SurfSurf.tbd` | Plain text tables | `64` + `315` entries | Surface types and interaction pairs |
+| `data/WorldDatabase.txt` | Plain text `[World]` blocks | `57` entries | Level music, `maxparticles`, `particlesN` |
+| `data/playerdb.txt`, `data/trackdb.txt` | Leftover text configs | — | Unused by runtime |
+
+* **Cross-reference (`mtr tables scan`):** `.AP` `inventoryName` resolves **0/11** against `inventoryInfo.sca` because `.AP` scripts use free-form progression tokens (`TP_wroom`, `TP_diningroom`, `TP_yard`, `*doorkey`, `skeleton_alloy`, etc.) rather than UI inventory definitions; `.sx` string tables match `inv=42`, `mission=13` table entries.
+* **`.sx` switch tables (`table_60`):** `0x002A` (`switch`) indexes into `table_60` (`align_up(s60, 4)`), stored as `(count, default_word)` followed by `count` `(case_val, target_word)` pairs (`52/52` `.sx` files with `table_60_count > 0` verified).
