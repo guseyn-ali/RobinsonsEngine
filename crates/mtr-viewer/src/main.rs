@@ -1134,7 +1134,7 @@ fn screenshot(
             if let Some(tr) = trace.as_mut() {
                 tr.record(
                     t,
-                    &format!("{:?}", p.player.motion()),
+                    p.player.state_name(),
                     p.clip_name(),
                     p.player.pos.to_array(),
                     p.player.vel_y,

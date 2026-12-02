@@ -20,8 +20,8 @@ pub struct Play {
     pub player: Player,
     pub world: CollisionWorld,
     actor: Scene,
-    /// Clip index per motion: Idle, Walk, Run, Air.
-    clips: [Option<usize>; 4],
+    /// Clip index per [`Motion`] variant (`Motion::index()`).
+    clips: [Option<usize>; Motion::ALL.len()],
     motion: Motion,
     clip_time: f32,
     pub model_name: String,
@@ -30,12 +30,7 @@ pub struct Play {
 }
 
 fn motion_slot(m: Motion) -> usize {
-    match m {
-        Motion::Idle => 0,
-        Motion::Walk => 1,
-        Motion::Run => 2,
-        Motion::Air => 3,
-    }
+    m.index()
 }
 
 /// Finds `dir/name` ignoring case (the game's file names use mixed case).
@@ -107,8 +102,10 @@ impl Play {
         let mdb = std::fs::read(&mdb_path)?;
         let actor = Scene::load(&dbl, Some(&mdb), None)?;
 
-        let clip = |action: &str| actor.find_action(action);
-        let clips = [clip("STANCE"), clip("WALK"), clip("RUN"), clip("JUMPSMALL")];
+        let mut clips = [None; Motion::ALL.len()];
+        for m in Motion::ALL {
+            clips[m.index()] = actor.find_action(m.action_name());
+        }
 
         let mut player = Player::new(spawn_pos, spawn_facing);
         player.settle(&world);
@@ -156,10 +153,10 @@ impl Play {
     pub fn posed_actor(&self) -> Vec<Vec<GpuVertex>> {
         let clip = self.current_clip();
         let end = clip.map_or(1.0, |c| self.actor.clip_end(c).max(1.0));
-        let time = if self.motion == Motion::Air {
-            self.clip_time.min(end) // hold the airborne pose
-        } else {
+        let time = if self.motion.loops() {
             self.clip_time % end
+        } else {
+            self.clip_time.min(end) // hold the final pose for one-shot motions
         };
         let (s, c) = self.player.facing.sin_cos();
         let pos = self.player.pos;

@@ -22,12 +22,183 @@ const BODY_HEIGHTS: [f32; 2] = [STEP + RADIUS, 1.0];
 /// Longest horizontal move per sub-step, so fast movement can't tunnel through walls.
 const MAX_STEP_MOVE: f32 = RADIUS * 0.5;
 
+/// Height band for obstacle vault/clamber (`ClimbLow`, `ClimbMedium`, `ClimbHigh` in `wilbur.sx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClimbBand {
+    Low,
+    Medium,
+    High,
+}
+
+/// High-level traversal state machine, mirroring `wilbur.sx` states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerState {
+    /// `Idle`, `SimpleGround_WalkLoop`, `StartWalk`, `StartRun`.
+    Ground,
+    /// `JumpSmall`, `JumpBig`, `SimpleGround_FallingLoop`, `StartFallMotion`.
+    Air,
+    /// `StartLedgeHang`, `LedgeLoop`, `LedgeGrab`, `FallGrabEdge`.
+    LedgeHang,
+    /// `StartLedgeLeft`, `StartLedgeRight`, `CheckLedgeTransition`.
+    LedgeShimmy,
+    /// `LedgePullup`.
+    LedgePullup,
+    /// `ClimbLow`, `ClimbMedium`, `ClimbHigh`.
+    Climb(ClimbBand),
+    /// `LadderOnBottom`, `LadderOnTop`, `LadderLoop`, `StartLadderUp/Down/Stop`, `LadderOff*`, `LadderForceExit`.
+    Ladder,
+    /// `SidleBeginLeft/Right`, `SidleLoop`, `StartSidleLeft/Right/Stop`.
+    Sidle,
+    /// `PushPullStart`, `PushPullLoop`, `PushPullStance`, `PushPullEnd`.
+    PushPull,
+    /// `Land`, `LandRun`, `FallRecover`, `CheckForDeathOnLand`.
+    Landing,
+}
+
+impl PlayerState {
+    pub fn name(self) -> &'static str {
+        match self {
+            PlayerState::Ground => "Ground",
+            PlayerState::Air => "Air",
+            PlayerState::LedgeHang => "LedgeHang",
+            PlayerState::LedgeShimmy => "LedgeShimmy",
+            PlayerState::LedgePullup => "LedgePullup",
+            PlayerState::Climb(ClimbBand::Low) => "ClimbLow",
+            PlayerState::Climb(ClimbBand::Medium) => "ClimbMedium",
+            PlayerState::Climb(ClimbBand::High) => "ClimbHigh",
+            PlayerState::Ladder => "Ladder",
+            PlayerState::Sidle => "Sidle",
+            PlayerState::PushPull => "PushPull",
+            PlayerState::Landing => "Landing",
+        }
+    }
+}
+
+/// Animation request emitted by [`Player`] to [`crate::play::Play`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
     Idle,
     Walk,
     Run,
     Air,
+    Land,
+    LandRun,
+    FallRecover,
+    LedgeGrab,
+    LedgeHang,
+    LedgeLeft,
+    LedgeRight,
+    LedgePullup,
+    ClimbLow,
+    ClimbMedium,
+    ClimbHigh,
+    LadderGrab,
+    LadderUpLeft,
+    LadderUpRight,
+    LadderDownLeft,
+    LadderDownRight,
+    LadderStop,
+    LadderOffTop,
+    LadderOffBottom,
+    SidleLeft,
+    SidleRight,
+    SidleStop,
+    PushPullStance,
+    PushPullPush,
+    PushPullPull,
+}
+
+impl Motion {
+    pub const ALL: [Motion; 29] = [
+        Motion::Idle,
+        Motion::Walk,
+        Motion::Run,
+        Motion::Air,
+        Motion::Land,
+        Motion::LandRun,
+        Motion::FallRecover,
+        Motion::LedgeGrab,
+        Motion::LedgeHang,
+        Motion::LedgeLeft,
+        Motion::LedgeRight,
+        Motion::LedgePullup,
+        Motion::ClimbLow,
+        Motion::ClimbMedium,
+        Motion::ClimbHigh,
+        Motion::LadderGrab,
+        Motion::LadderUpLeft,
+        Motion::LadderUpRight,
+        Motion::LadderDownLeft,
+        Motion::LadderDownRight,
+        Motion::LadderStop,
+        Motion::LadderOffTop,
+        Motion::LadderOffBottom,
+        Motion::SidleLeft,
+        Motion::SidleRight,
+        Motion::SidleStop,
+        Motion::PushPullStance,
+        Motion::PushPullPush,
+        Motion::PushPullPull,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn action_name(self) -> &'static str {
+        match self {
+            Motion::Idle => "STANCE",
+            Motion::Walk => "WALK",
+            Motion::Run => "RUN",
+            Motion::Air => "JUMPSMALL",
+            Motion::Land => "LANDSMALL",
+            Motion::LandRun => "LANDRUN",
+            Motion::FallRecover => "FALLRECOVER",
+            Motion::LedgeGrab => "LEDGEGRAB",
+            Motion::LedgeHang => "LEDGEHANG",
+            Motion::LedgeLeft => "CLIMBLEFT",
+            Motion::LedgeRight => "CLIMBRIGHT",
+            Motion::LedgePullup => "LEDGEPULLUP",
+            Motion::ClimbLow => "CLIMB_LOW",
+            Motion::ClimbMedium => "CLIMB_MEDIUM",
+            Motion::ClimbHigh => "CLIMB_HIGH",
+            Motion::LadderGrab => "LADDERGRAB",
+            Motion::LadderUpLeft => "LADDERUPLEFT",
+            Motion::LadderUpRight => "LADDERUPRIGHT",
+            Motion::LadderDownLeft => "LADDERDOWNLEFT",
+            Motion::LadderDownRight => "LADDERDOWNRIGHT",
+            Motion::LadderStop => "LADDERSTOPLEFT",
+            Motion::LadderOffTop => "LADDEROFFTOPRIGHT",
+            Motion::LadderOffBottom => "LADDEROFFBOTTOMRIGHT",
+            Motion::SidleLeft => "SIDLELEFT",
+            Motion::SidleRight => "SIDLERIGHT",
+            Motion::SidleStop => "SIDLELEFTSTOP",
+            Motion::PushPullStance => "PUSHPULL_STANCE",
+            Motion::PushPullPush => "PUSHPULL_PUSH",
+            Motion::PushPullPull => "PUSHPULL_PULL",
+        }
+    }
+
+    pub fn loops(self) -> bool {
+        matches!(
+            self,
+            Motion::Idle
+                | Motion::Walk
+                | Motion::Run
+                | Motion::LedgeHang
+                | Motion::LedgeLeft
+                | Motion::LedgeRight
+                | Motion::LadderUpLeft
+                | Motion::LadderUpRight
+                | Motion::LadderDownLeft
+                | Motion::LadderDownRight
+                | Motion::SidleLeft
+                | Motion::SidleRight
+                | Motion::PushPullStance
+                | Motion::PushPullPush
+                | Motion::PushPullPull
+        )
+    }
 }
 
 /// What the player wants to do this frame.
@@ -49,6 +220,7 @@ pub struct Player {
     pub on_ground: bool,
     /// Current horizontal speed (m/s), for choosing walk vs run.
     pub speed: f32,
+    pub state: PlayerState,
     spawn: Vec3,
 }
 
@@ -60,19 +232,37 @@ impl Player {
             facing,
             on_ground: false,
             speed: 0.0,
+            state: PlayerState::Air,
             spawn,
         }
     }
 
+    pub fn state_name(&self) -> &'static str {
+        self.state.name()
+    }
+
     pub fn motion(&self) -> Motion {
-        if !self.on_ground {
-            Motion::Air
-        } else if self.speed < 0.1 {
-            Motion::Idle
-        } else if self.speed < (WALK_SPEED + RUN_SPEED) * 0.5 {
-            Motion::Walk
-        } else {
-            Motion::Run
+        match self.state {
+            PlayerState::Ground => {
+                if self.speed < 0.1 {
+                    Motion::Idle
+                } else if self.speed < (WALK_SPEED + RUN_SPEED) * 0.5 {
+                    Motion::Walk
+                } else {
+                    Motion::Run
+                }
+            }
+            PlayerState::Air => Motion::Air,
+            PlayerState::LedgeHang => Motion::LedgeHang,
+            PlayerState::LedgeShimmy => Motion::LedgeLeft,
+            PlayerState::LedgePullup => Motion::LedgePullup,
+            PlayerState::Climb(ClimbBand::Low) => Motion::ClimbLow,
+            PlayerState::Climb(ClimbBand::Medium) => Motion::ClimbMedium,
+            PlayerState::Climb(ClimbBand::High) => Motion::ClimbHigh,
+            PlayerState::Ladder => Motion::LadderGrab,
+            PlayerState::Sidle => Motion::SidleStop,
+            PlayerState::PushPull => Motion::PushPullStance,
+            PlayerState::Landing => Motion::Land,
         }
     }
 
@@ -129,6 +319,11 @@ impl Player {
                 *self = Player::new(self.spawn, self.facing);
             }
         }
+        self.state = if self.on_ground {
+            PlayerState::Ground
+        } else {
+            PlayerState::Air
+        };
     }
 
     /// Keeps the feet on the floor when walking (stairs, ramps, small drops); starts a
@@ -163,6 +358,7 @@ impl Player {
         if let Some((y, _)) = world.floor(self.pos, 0.5, 5.0) {
             self.pos.y = y;
             self.on_ground = true;
+            self.state = PlayerState::Ground;
         }
     }
 }
