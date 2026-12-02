@@ -162,7 +162,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 
 ### F12: UI screens and fonts
 - **Status:** in progress (Claude, branch ai/F12-ui-fonts): fonts ✅ (`mtr font`, render checked by
-  eye); screens `.sc/.sc7/.sct/.sdt` not started · **Size:** L
+  eye); screens surveyed (`.sdt` XML has the text layout; binary `.sc`/`.sc7` next) · **Size:** L
 - **Touches:** new `formats/src/screen.rs`, `formats/src/font.rs`, `tool`
 - **Inputs:** `data/screens/*.sc`, `.sc7` (41 each), `.sct`, `.sdt` (40 each), with `.h` ID headers;
   `.fnt` (15); `data_dx/FrontEnd`, `data_dx/newhud`.

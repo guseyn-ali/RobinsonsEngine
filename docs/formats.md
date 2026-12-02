@@ -1117,3 +1117,18 @@ Reader: `crates/mtr-formats/src/font.rs`; CLI: `mtr font list|render|scan`. `mtr
   Latin-1). `font::fallback` draws them as `' " " ...`; what the game does with them is ❓.
 - ❓ **Ash94 line spacing:** its line height (24) is smaller than its cells (~30 px), so stacked
   lines nearly touch. Whether the game uses `metrics[1]` (35.2) for spacing is unknown.
+
+## 🔍 UI screens — `data/screens/` (survey only)
+
+Not decoded yet; this is what a first look shows (41 screen sets):
+
+- `.h`: C `#define NAME (id)` for every screen and element (IDs start at 256).
+- `.sdt`: plain XML (`<SevenUpDictionaryData>`): 102 `<Screen>`s with 579 `<TextSprite>`s, each
+  with ID, string `Key`, `Font`, position/size/scale/origin (640×480 space 🔍), text height and
+  spacing. 213 of 214 distinct keys resolve with `mtr lang get`. Fonts named: `fiesta` (388),
+  `impact4` (188, which has **no `.fnt`** in the install ❓), `ash94` (3).
+- `.sct`: text list of `#$Key#%` lines (the screen's string keys).
+- `.sc` (41, 1.6 MB): binary, two `5b3c fecd …` headers, then texture paths
+  (`u:\frontend\…\*.tga`). Presumably the full layout: image sprites, menus, animation ❓.
+- `.sc7` (41): binary with the same header, then data that looks like 128×128 textures
+  with palettes ❓.
