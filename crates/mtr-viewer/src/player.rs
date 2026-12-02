@@ -22,6 +22,17 @@ const BODY_HEIGHTS: [f32; 2] = [STEP + RADIUS, 1.0];
 /// Longest horizontal move per sub-step, so fast movement can't tunnel through walls.
 const MAX_STEP_MOVE: f32 = RADIUS * 0.5;
 
+// --- Ledge constants ---
+const LEDGE_REACH_FWD: f32 = RADIUS + 0.55; // guessed
+const LEDGE_MIN_GRAB_HEIGHT: f32 = 0.9; // guessed
+const LEDGE_MAX_GRAB_HEIGHT: f32 = 2.2; // guessed
+const LEDGE_HANG_DROP: f32 = 1.45; // guessed
+const LEDGE_TOP_CLEAR: f32 = 1.3; // guessed
+const LEDGE_SHIMMY_SPEED: f32 = 1.2; // guessed
+const LEDGE_DROP_COOLDOWN: f32 = 0.35; // guessed
+const LEDGE_GRAB_SETTLE: f32 = 0.15; // guessed
+const LEDGE_PULLUP_TIME: f32 = 170.0 / 300.0; // data: wilbur.mdb clip 30 edge_hangpullup end=170 @ 300 ticks/s
+
 /// Height band for obstacle vault/clamber (`ClimbLow`, `ClimbMedium`, `ClimbHigh` in `wilbur.sx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClimbBand {
@@ -221,6 +232,13 @@ pub struct Player {
     /// Current horizontal speed (m/s), for choosing walk vs run.
     pub speed: f32,
     pub state: PlayerState,
+    ledge_normal: Vec3,
+    ledge_top_y: f32,
+    shimmy_dir: f32,
+    state_timer: f32,
+    drop_cooldown: f32,
+    pullup_start: Vec3,
+    pullup_end: Vec3,
     spawn: Vec3,
 }
 
@@ -233,8 +251,19 @@ impl Player {
             on_ground: false,
             speed: 0.0,
             state: PlayerState::Air,
+            ledge_normal: Vec3::Z,
+            ledge_top_y: 0.0,
+            shimmy_dir: 0.0,
+            state_timer: 0.0,
+            drop_cooldown: 0.0,
+            pullup_start: Vec3::ZERO,
+            pullup_end: Vec3::ZERO,
             spawn,
         }
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        Vec3::new(self.facing.sin(), 0.0, self.facing.cos())
     }
 
     pub fn state_name(&self) -> &'static str {
@@ -254,7 +283,13 @@ impl Player {
             }
             PlayerState::Air => Motion::Air,
             PlayerState::LedgeHang => Motion::LedgeHang,
-            PlayerState::LedgeShimmy => Motion::LedgeLeft,
+            PlayerState::LedgeShimmy => {
+                if self.shimmy_dir < 0.0 {
+                    Motion::LedgeLeft
+                } else {
+                    Motion::LedgeRight
+                }
+            }
             PlayerState::LedgePullup => Motion::LedgePullup,
             PlayerState::Climb(ClimbBand::Low) => Motion::ClimbLow,
             PlayerState::Climb(ClimbBand::Medium) => Motion::ClimbMedium,
@@ -268,6 +303,21 @@ impl Player {
 
     /// Advances `dt` seconds.
     pub fn update(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
+        if self.drop_cooldown > 0.0 {
+            self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
+        }
+        match self.state {
+            PlayerState::LedgeHang | PlayerState::LedgeShimmy => {
+                self.update_ledge_hang(dt, intent, world);
+                return;
+            }
+            PlayerState::LedgePullup => {
+                self.update_ledge_pullup(dt);
+                return;
+            }
+            _ => {}
+        }
+
         // Horizontal movement, in sub-steps, each pushed out of walls.
         let mut dir = Vec3::new(intent.direction.x, 0.0, intent.direction.z);
         if dir.length() > 1.0 {
@@ -319,11 +369,114 @@ impl Player {
                 *self = Player::new(self.spawn, self.facing);
             }
         }
+        if !self.on_ground && self.vel_y <= 2.0 && self.drop_cooldown <= 0.0 {
+            let fwd = if dir.length() > 0.1 {
+                dir.normalize()
+            } else {
+                self.forward()
+            };
+            if let Some((wall_pt, wall_n, top_pt)) = probe_ledge(self.pos, fwd, world) {
+                self.state = PlayerState::LedgeHang;
+                self.ledge_normal = wall_n;
+                self.ledge_top_y = top_pt.y;
+                self.state_timer = LEDGE_GRAB_SETTLE;
+                self.pos = Vec3::new(
+                    wall_pt.x + wall_n.x * (RADIUS + 0.05),
+                    top_pt.y - LEDGE_HANG_DROP,
+                    wall_pt.z + wall_n.z * (RADIUS + 0.05),
+                );
+                self.facing = (-wall_n.x).atan2(-wall_n.z);
+                self.vel_y = 0.0;
+                self.speed = 0.0;
+                return;
+            }
+        }
         self.state = if self.on_ground {
             PlayerState::Ground
         } else {
             PlayerState::Air
         };
+    }
+
+    fn update_ledge_hang(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
+        if self.state_timer > 0.0 {
+            self.state_timer = (self.state_timer - dt).max(0.0);
+            self.speed = 0.0;
+            return;
+        }
+        let wall_n = self.ledge_normal;
+        let into_wall = -wall_n;
+        let right = Vec3::new(wall_n.z, 0.0, -wall_n.x);
+        let dir = Vec3::new(intent.direction.x, 0.0, intent.direction.z);
+        let fwd_dot = dir.dot(into_wall);
+        let side_dot = dir.dot(right);
+
+        if intent.jump || fwd_dot > 0.5 {
+            if let Some((_, _, top_pt)) = probe_ledge(self.pos, into_wall, world) {
+                self.state = PlayerState::LedgePullup;
+                self.state_timer = LEDGE_PULLUP_TIME;
+                self.pullup_start = self.pos;
+                self.pullup_end = top_pt;
+                self.speed = 0.0;
+                return;
+            }
+        }
+        if fwd_dot < -0.5 {
+            self.state = PlayerState::Air;
+            self.on_ground = false;
+            self.vel_y = 0.0;
+            self.drop_cooldown = LEDGE_DROP_COOLDOWN;
+            self.pos += wall_n * 0.15;
+            return;
+        }
+        if side_dot.abs() > 0.2 {
+            let sign = side_dot.signum();
+            let cand = self.pos + right * (sign * LEDGE_SHIMMY_SPEED * dt);
+            let side_blocked = world
+                .ray(
+                    self.pos + Vec3::Y * 1.0,
+                    cand + right * (sign * RADIUS) + Vec3::Y * 1.0,
+                )
+                .is_some();
+            if !side_blocked {
+                if let Some((wall_pt, new_n, top_pt)) = probe_ledge(cand, into_wall, world) {
+                    if (top_pt.y - self.ledge_top_y).abs() <= 0.15 {
+                        self.pos = Vec3::new(
+                            wall_pt.x + new_n.x * (RADIUS + 0.05),
+                            top_pt.y - LEDGE_HANG_DROP,
+                            wall_pt.z + new_n.z * (RADIUS + 0.05),
+                        );
+                        self.ledge_normal = new_n;
+                        self.ledge_top_y = top_pt.y;
+                        self.shimmy_dir = sign;
+                        self.state = PlayerState::LedgeShimmy;
+                        self.speed = LEDGE_SHIMMY_SPEED;
+                        return;
+                    }
+                }
+            }
+        }
+        self.state = PlayerState::LedgeHang;
+        self.speed = 0.0;
+    }
+
+    fn update_ledge_pullup(&mut self, dt: f32) {
+        self.state_timer -= dt;
+        let t = (1.0 - (self.state_timer / LEDGE_PULLUP_TIME)).clamp(0.0, 1.0);
+        // Rise vertically first, then move onto the ledge top.
+        let y_t = (t * 1.5).min(1.0);
+        let xz_t = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
+        self.pos = Vec3::new(
+            self.pullup_start.x + (self.pullup_end.x - self.pullup_start.x) * xz_t,
+            self.pullup_start.y + (self.pullup_end.y - self.pullup_start.y) * y_t,
+            self.pullup_start.z + (self.pullup_end.z - self.pullup_start.z) * xz_t,
+        );
+        if self.state_timer <= 0.0 {
+            self.pos = self.pullup_end;
+            self.vel_y = 0.0;
+            self.on_ground = true;
+            self.state = PlayerState::Ground;
+        }
     }
 
     /// Keeps the feet on the floor when walking (stairs, ramps, small drops); starts a
@@ -361,6 +514,61 @@ impl Player {
             self.state = PlayerState::Ground;
         }
     }
+}
+
+/// Probes for a grabbable ledge in front of `pos` along horizontal `forward`.
+/// Returns `(wall_hit_point, wall_outward_normal, top_stand_point)`.
+fn probe_ledge(pos: Vec3, forward: Vec3, world: &CollisionWorld) -> Option<(Vec3, Vec3, Vec3)> {
+    let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
+    if fwd.length_squared() < 0.5 {
+        return None;
+    }
+    let mut best: Option<(f32, Vec3, Vec3)> = None;
+    for probe_y in [1.0, 1.4, 1.8] {
+        let from = pos + Vec3::Y * probe_y;
+        let to = from + fwd * LEDGE_REACH_FWD;
+        if let Some((t, tri)) = world.ray_hit(from, to) {
+            if tri.n.y.abs() < 0.3 {
+                let wn = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
+                if wn.dot(fwd) < -0.5 && best.as_ref().is_none_or(|b| t < b.0) {
+                    best = Some((t, from + fwd * t, wn));
+                }
+            }
+        }
+    }
+    let (_, wall_pt, wall_n) = best?;
+    let top_x = wall_pt.x - wall_n.x * 0.35;
+    let top_z = wall_pt.z - wall_n.z * 0.35;
+    let probe_top = Vec3::new(top_x, pos.y + LEDGE_MAX_GRAB_HEIGHT, top_z);
+    let (top_y, _) = world.floor(
+        probe_top,
+        0.3,
+        LEDGE_MAX_GRAB_HEIGHT - LEDGE_MIN_GRAB_HEIGHT,
+    )?;
+    let dy = top_y - pos.y;
+    if !(LEDGE_MIN_GRAB_HEIGHT..=LEDGE_MAX_GRAB_HEIGHT).contains(&dy) {
+        return None;
+    }
+    // Check that space above the ledge top is clear for Wilbur's body, and the edge isn't walled off.
+    if world
+        .ray(
+            Vec3::new(top_x, top_y + 0.15, top_z),
+            Vec3::new(top_x, top_y + 0.15 + LEDGE_TOP_CLEAR, top_z),
+        )
+        .is_some()
+    {
+        return None;
+    }
+    if world
+        .ray(
+            Vec3::new(wall_pt.x + wall_n.x * 0.2, top_y + 0.5, wall_pt.z + wall_n.z * 0.2),
+            Vec3::new(top_x, top_y + 0.5, top_z),
+        )
+        .is_some()
+    {
+        return None;
+    }
+    Some((wall_pt, wall_n, Vec3::new(top_x, top_y, top_z)))
 }
 
 #[cfg(test)]
@@ -441,12 +649,14 @@ mod tests {
                 b: d,
                 c: b,
                 n: Vec3::Y,
+                surface_type: 0,
             });
             t.push(Tri {
                 a: b,
                 b: d,
                 c,
                 n: Vec3::Y,
+                surface_type: 0,
             });
             let (e, f) = (Vec3::new(-10.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0));
             t.push(Tri {
@@ -454,12 +664,14 @@ mod tests {
                 b: a,
                 c: f,
                 n: Vec3::NEG_Z,
+                surface_type: 0,
             });
             t.push(Tri {
                 a: f,
                 b: a,
                 c: b,
                 n: Vec3::NEG_Z,
+                surface_type: 0,
             });
             CollisionWorld::from_tris(t)
         };
@@ -499,12 +711,14 @@ mod tests {
             b: d,
             c: b,
             n: Vec3::Y,
+            surface_type: 0,
         });
         tris.push(Tri {
             a: b,
             b: d,
             c,
             n: Vec3::Y,
+            surface_type: 0,
         });
         let w = CollisionWorld::from_tris(tris);
         let mut p = Player::new(Vec3::ZERO, 0.0);
@@ -552,5 +766,95 @@ mod tests {
             "facing {}",
             p.facing
         );
+    }
+
+    fn ledge_world(x_min: f32, x_max: f32, z_wall: f32, h: f32, ceiling_y: Option<f32>) -> CollisionWorld {
+        let mut tris = floor(0.0);
+        let (a, b, c, d) = (
+            Vec3::new(x_min, h, z_wall),
+            Vec3::new(x_max, h, z_wall),
+            Vec3::new(x_max, h, z_wall + 4.0),
+            Vec3::new(x_min, h, z_wall + 4.0),
+        );
+        tris.push(Tri { a, b: d, c: b, n: Vec3::Y, surface_type: 0 });
+        tris.push(Tri { a: b, b: d, c, n: Vec3::Y, surface_type: 0 });
+        let (e, f) = (Vec3::new(x_min, 0.0, z_wall), Vec3::new(x_max, 0.0, z_wall));
+        tris.push(Tri { a: e, b: a, c: f, n: Vec3::NEG_Z, surface_type: 0 });
+        tris.push(Tri { a: f, b: a, c: b, n: Vec3::NEG_Z, surface_type: 0 });
+        if let Some(cy) = ceiling_y {
+            let (ca, cb, cc, cd) = (
+                Vec3::new(x_min, cy, z_wall),
+                Vec3::new(x_max, cy, z_wall),
+                Vec3::new(x_max, cy, z_wall + 4.0),
+                Vec3::new(x_min, cy, z_wall + 4.0),
+            );
+            tris.push(Tri { a: ca, b: cb, c: cd, n: Vec3::NEG_Y, surface_type: 0 });
+            tris.push(Tri { a: cb, b: cc, c: cd, n: Vec3::NEG_Y, surface_type: 0 });
+        }
+        CollisionWorld::from_tris(tris)
+    }
+
+    #[test]
+    fn grabs_ledge_and_pulls_up() {
+        let w = ledge_world(-4.0, 4.0, 2.0, 2.5, None);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
+        p.settle(&w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        run_for(&mut p, &w, 0.25, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::LedgeHang, "should grab ledge: y={}", p.pos.y);
+
+        // Wait out settle then pull up by pressing forward.
+        run_for(&mut p, &w, 0.9, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Ground);
+        assert!(p.on_ground && (p.pos.y - 2.5).abs() < 1e-3 && p.pos.z > 2.0, "pulled up: {}", p.pos);
+    }
+
+    #[test]
+    fn does_not_grab_too_high_wall() {
+        let w = ledge_world(-4.0, 4.0, 2.0, 5.0, None);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
+        p.settle(&w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        run_for(&mut p, &w, 0.6, walk(Vec3::Z));
+        assert_ne!(p.state, PlayerState::LedgeHang);
+        assert!(p.pos.y < 2.0);
+    }
+
+    #[test]
+    fn does_not_grab_blocked_top() {
+        let w = ledge_world(-4.0, 4.0, 2.0, 2.5, Some(3.0));
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
+        p.settle(&w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        run_for(&mut p, &w, 0.6, walk(Vec3::Z));
+        assert_ne!(p.state, PlayerState::LedgeHang);
+    }
+
+    #[test]
+    fn shimmies_along_ledge_and_stops_at_end() {
+        let w = ledge_world(-1.5, 1.5, 2.0, 2.5, None);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
+        p.settle(&w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        run_for(&mut p, &w, 0.25, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::LedgeHang);
+
+        run_for(&mut p, &w, 2.0, walk(Vec3::X));
+        assert_eq!(p.state, PlayerState::LedgeHang, "stopped at edge end");
+        assert!(p.pos.x > 0.8 && p.pos.x <= 1.5, "shimmied to x={}", p.pos.x);
+    }
+
+    #[test]
+    fn drops_from_ledge_on_back_input() {
+        let w = ledge_world(-4.0, 4.0, 2.0, 2.5, None);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
+        p.settle(&w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        run_for(&mut p, &w, 0.25, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::LedgeHang);
+
+        run_for(&mut p, &w, 0.8, walk(Vec3::NEG_Z));
+        assert_eq!(p.state, PlayerState::Ground);
+        assert!((p.pos.y - 0.0).abs() < 1e-3 && p.pos.z < 2.0);
     }
 }

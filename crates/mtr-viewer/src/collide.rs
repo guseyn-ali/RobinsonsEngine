@@ -14,6 +14,8 @@ pub struct Tri {
     pub b: Vec3,
     pub c: Vec3,
     pub n: Vec3,
+    /// `SurfType.tbl` index (`0` = default, `4` = ladder, `7` = climbable, `10..=12` = damage, `16..=18` = water).
+    pub surface_type: u8,
 }
 
 impl Tri {
@@ -115,6 +117,7 @@ impl CollisionWorld {
                 b: Vec3::from(t.vertices[1]),
                 c: Vec3::from(t.vertices[2]),
                 n: Vec3::from(t.normal),
+                surface_type: t.surface_type(),
             })
             .collect();
         Self::from_tris(tris)
@@ -140,6 +143,7 @@ impl CollisionWorld {
                 b,
                 c,
                 n: if n.y < 0.0 { -n } else { n },
+                surface_type: 0,
             })
         }));
         Self::from_tris(tris)
@@ -192,6 +196,7 @@ impl CollisionWorld {
                     b,
                     c,
                     n: if n.y < 0.0 { -n } else { n },
+                    surface_type: 0,
                 });
             }
         }
@@ -342,6 +347,10 @@ impl CollisionWorld {
 
     /// Distance to the first triangle hit going from `from` to `to`, if any.
     pub fn ray(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        self.ray_hit(from, to).map(|(t, _)| t)
+    }
+
+    pub fn ray_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, Tri)> {
         let delta = to - from;
         let len = delta.length();
         if len < 1e-6 {
@@ -351,8 +360,11 @@ impl CollisionWorld {
         let (lo, hi) = (from.min(to), from.max(to));
         self.near(Vec2::new(lo.x, lo.z), Vec2::new(hi.x, hi.z))
             .into_iter()
-            .filter_map(|i| self.tris[i as usize].ray(from, dir, len))
-            .min_by(|a, b| a.total_cmp(b))
+            .filter_map(|i| {
+                let tri = self.tris[i as usize];
+                tri.ray(from, dir, len).map(|t| (t, tri))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 }
 
@@ -374,12 +386,14 @@ pub mod tests {
                 b: d,
                 c: b,
                 n: Vec3::Y,
+                surface_type: 0,
             },
             Tri {
                 a: b,
                 b: d,
                 c,
                 n: Vec3::Y,
+                surface_type: 0,
             },
         ]
     }
@@ -398,12 +412,14 @@ pub mod tests {
                 b,
                 c,
                 n: Vec3::NEG_X,
+                surface_type: 0,
             },
             Tri {
                 a,
                 b: c,
                 c: d,
                 n: Vec3::NEG_X,
+                surface_type: 0,
             },
         ]
     }
@@ -457,6 +473,7 @@ pub mod tests {
             b: Vec3::X,
             c: Vec3::Z,
             n: Vec3::Y,
+            surface_type: 0,
         };
         assert!(t
             .closest_point(Vec3::new(0.2, 1.0, 0.2))
