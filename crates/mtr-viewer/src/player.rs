@@ -53,6 +53,21 @@ const SIDLE_WALL_REACH: f32 = RADIUS + 0.45; // guessed
 const PUSHPULL_SPEED: f32 = 0.8; // data: wilbur.mdb clips 77-78 MotionRate=0.8
 const PUSHPULL_REACH: f32 = RADIUS + 0.55; // guessed
 
+// --- Landing & fall damage constants ---
+const FALL_LAND_MIN: f32 = 1.2; // guessed
+const FALL_RECOVER_DISTANCE: f32 = 4.5; // guessed
+const FALL_DEATH_DISTANCE: f32 = 12.0; // guessed (GetFallToDeathDistance is native in wilbur.sx)
+const LAND_SMALL_TIME: f32 = 160.0 / 300.0; // data: wilbur.mdb clip 18 otion_landsmall end=160 @ 300 ticks/s
+const LAND_RUN_TIME: f32 = 130.0 / 300.0; // data: wilbur.mdb clip 19 _motion_landrun end=130 @ 300 ticks/s
+const LAND_RECOVER_TIME: f32 = 250.0 / 300.0; // data: wilbur.mdb clip 17 _motion_landbig end=250 @ 300 ticks/s
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LandingKind {
+    Small,
+    Run,
+    Recover,
+}
+
 /// Height band for obstacle vault/clamber (`ClimbLow`, `ClimbMedium`, `ClimbHigh` in `wilbur.sx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClimbBand {
@@ -287,6 +302,8 @@ pub struct Player {
     ladder_timer: f32,
     pushpull_idx: Option<usize>,
     pushpull_dir: i8,
+    fall_start_y: f32,
+    landing_kind: LandingKind,
     spawn: Vec3,
 }
 
@@ -311,6 +328,8 @@ impl Player {
             ladder_timer: 0.0,
             pushpull_idx: None,
             pushpull_dir: 0,
+            fall_start_y: spawn.y,
+            landing_kind: LandingKind::Small,
             spawn,
         }
     }
@@ -368,7 +387,11 @@ impl Player {
                 -1 => Motion::PushPullPull,
                 _ => Motion::PushPullStance,
             },
-            PlayerState::Landing => Motion::Land,
+            PlayerState::Landing => match self.landing_kind {
+                LandingKind::Small => Motion::Land,
+                LandingKind::Run => Motion::LandRun,
+                LandingKind::Recover => Motion::FallRecover,
+            },
         }
     }
 
@@ -417,6 +440,14 @@ impl Player {
             }
             PlayerState::PushPull => {
                 self.update_pushpull(dt, intent, world, pushables.as_deref_mut());
+                return;
+            }
+            PlayerState::Landing => {
+                self.state_timer -= dt;
+                self.speed = 0.0;
+                if self.state_timer <= 0.0 {
+                    self.state = PlayerState::Ground;
+                }
                 return;
             }
             _ => {}
@@ -534,6 +565,7 @@ impl Player {
             self.on_ground = false;
         }
         if !self.on_ground {
+            self.fall_start_y = self.fall_start_y.max(self.pos.y);
             let old_y = self.pos.y;
             self.vel_y += GRAVITY * dt;
             self.pos.y += self.vel_y * dt;
@@ -544,12 +576,38 @@ impl Player {
                     self.pos.y = y;
                     self.vel_y = 0.0;
                     self.on_ground = true;
+                    let fall_dist = self.fall_start_y - y;
+                    self.fall_start_y = y;
+                    if fall_dist >= FALL_DEATH_DISTANCE {
+                        self.respawn();
+                        self.settle(world);
+                        return;
+                    } else if fall_dist >= FALL_RECOVER_DISTANCE {
+                        self.state = PlayerState::Landing;
+                        self.landing_kind = LandingKind::Recover;
+                        self.state_timer = LAND_RECOVER_TIME;
+                        self.speed = 0.0;
+                        return;
+                    } else if fall_dist >= FALL_LAND_MIN {
+                        self.state = PlayerState::Landing;
+                        if self.speed > 2.5 {
+                            self.landing_kind = LandingKind::Run;
+                            self.state_timer = LAND_RUN_TIME;
+                        } else {
+                            self.landing_kind = LandingKind::Small;
+                            self.state_timer = LAND_SMALL_TIME;
+                        }
+                        self.speed = 0.0;
+                        return;
+                    }
                 }
             }
             // Fell out of the level: start again at the spawn point.
             if self.pos.y < world.min.y - 20.0 {
                 *self = Player::new(self.spawn, self.facing);
             }
+        } else {
+            self.fall_start_y = self.pos.y;
         }
         if !self.on_ground && self.vel_y <= 2.0 && self.drop_cooldown <= 0.0 {
             let fwd = if dir.length() > 0.1 {
@@ -1238,7 +1296,7 @@ mod tests {
         run_for(&mut p, &w, 0.25, walk(Vec3::Z));
         assert_eq!(p.state, PlayerState::LedgeHang);
 
-        run_for(&mut p, &w, 0.8, walk(Vec3::NEG_Z));
+        run_for(&mut p, &w, 1.1, walk(Vec3::NEG_Z));
         assert_eq!(p.state, PlayerState::Ground);
         assert!((p.pos.y - 0.0).abs() < 1e-3 && p.pos.z < 2.0);
     }
@@ -1352,5 +1410,37 @@ mod tests {
             p.update_world(DT, walk(Vec3::NEG_Z), &mut w);
         }
         assert!(w.pushables[0].center.z < 2.2, "pulled box back: {}", w.pushables[0].center.z);
+    }
+
+    #[test]
+    fn hard_fall_enters_fall_recover_landing() {
+        let w = CollisionWorld::from_tris(floor(0.0));
+        let mut p = Player::new(Vec3::new(0.0, 6.0, 0.0), 0.0);
+        p.on_ground = false;
+        p.fall_start_y = 6.0;
+        let mut saw_recover = false;
+        for _ in 0..120 {
+            p.update(DT, Intent::default(), &w);
+            if p.state == PlayerState::Landing && p.motion() == Motion::FallRecover {
+                saw_recover = true;
+            }
+        }
+        assert!(saw_recover, "should enter FallRecover on 6m drop");
+        assert_eq!(p.state, PlayerState::Ground);
+    }
+
+    #[test]
+    fn lethal_fall_respawns_at_spawn() {
+        let mut tris = floor(0.0);
+        tris.extend(floor(-15.0));
+        // Spawn on upper floor at y=0, walk off edge onto y=-15? Easier: spawn at (5,0,0), drop from y=0 at x=20?
+        // Actually: start at spawn (0, 0, 0) on floor(0), teleport player to (0, 14, 0) and fall to y=0 -> respawns at (0, 0, 0) in Ground!
+        let w = CollisionWorld::from_tris(floor(0.0));
+        let mut p = Player::new(Vec3::new(3.0, 0.0, 3.0), 0.0);
+        p.pos = Vec3::new(0.0, 14.0, 0.0);
+        p.fall_start_y = 14.0;
+        p.on_ground = false;
+        run_for(&mut p, &w, 2.5, Intent::default());
+        assert!((p.pos.x - 3.0).abs() < 1e-3 && (p.pos.z - 3.0).abs() < 1e-3, "respawned at spawn: {}", p.pos);
     }
 }
