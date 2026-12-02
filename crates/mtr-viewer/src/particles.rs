@@ -46,7 +46,6 @@ struct ResolvedEmitter {
     tex_count: usize,
     spawn_count: u16,
     delay: f32,
-    duration: f32,
 }
 
 struct ActiveEmitter {
@@ -79,6 +78,7 @@ struct LiveParticle {
     color2: [f32; 3],
     bind_group: usize,
     additive: bool,
+    dist_alpha: f32,
 }
 
 pub struct ParticleSystem {
@@ -301,7 +301,6 @@ impl ParticleSystem {
                         tex_count: file.tex_count,
                         spawn_count: sub.spawn_count.max(1),
                         delay: sub.delay,
-                        duration: sub.duration,
                     });
                 }
             }
@@ -325,7 +324,6 @@ impl ParticleSystem {
                         tex_count: file.tex_count,
                         spawn_count: sub.spawn_count.max(1),
                         delay: sub.delay,
-                        duration: sub.duration,
                     });
                 }
             }
@@ -463,10 +461,7 @@ impl ParticleSystem {
         }
     }
 
-    pub fn active_emitter_count(&self) -> usize {
-        self.active_emitters.iter().filter(|e| e.active).count()
-    }
-
+    #[cfg(test)]
     pub fn live_particle_count(&self) -> usize {
         self.particles.len()
     }
@@ -480,7 +475,8 @@ impl ParticleSystem {
         (x as f32) / (u32::MAX as f32)
     }
 
-    fn spawn_from_resolved(&mut self, re: &ResolvedEmitter, origin: [f32; 3]) {
+    /// Spawn a burst from `re` at `origin`, scaling alpha by `dist_alpha`.
+    fn spawn_from_resolved(&mut self, re: &ResolvedEmitter, origin: [f32; 3], dist_alpha: f32) {
         let (t0, t1) = re.emitter.tex_range();
         if t0 == 0xFFFD || re.tex_count == 0 || (t0 as usize) >= re.tex_count {
             return;
@@ -548,6 +544,7 @@ impl ParticleSystem {
                 color2,
                 bind_group: re.tex_base + tex_offset,
                 additive,
+                dist_alpha,
             });
         }
     }
@@ -574,7 +571,7 @@ impl ParticleSystem {
 
         // 2. Spawn from active emitters.
         // Collect spawn requests to avoid borrow conflicts with `self.next_rand()`.
-        let mut spawns: Vec<(ResolvedEmitter, [f32; 3])> = Vec::new();
+        let mut spawns: Vec<(ResolvedEmitter, [f32; 3], f32)> = Vec::new();
         for em in &mut self.active_emitters {
             if !em.active {
                 continue;
@@ -586,13 +583,18 @@ impl ParticleSystem {
             if dist > em.cull_dist {
                 continue;
             }
+            let dist_alpha = if dist > em.fade_dist && em.cull_dist > em.fade_dist {
+                1.0 - (dist - em.fade_dist) / (em.cull_dist - em.fade_dist)
+            } else {
+                1.0
+            };
 
             em.elapsed += dt;
             if em.one_shot {
                 for (si, sub) in em.emitters.iter().enumerate() {
                     if !em.sub_fired[si] && em.elapsed >= sub.delay {
                         em.sub_fired[si] = true;
-                        spawns.push((sub.clone(), em.pos));
+                        spawns.push((sub.clone(), em.pos, dist_alpha));
                     }
                 }
                 if em.sub_fired.iter().all(|&b| b) {
@@ -603,18 +605,18 @@ impl ParticleSystem {
                 while em.timer >= em.emit_interval {
                     em.timer -= em.emit_interval;
                     for sub in &em.emitters {
-                        spawns.push((sub.clone(), em.pos));
+                        spawns.push((sub.clone(), em.pos, dist_alpha));
                     }
                 }
             }
         }
         self.active_emitters.retain(|e| !e.one_shot || e.active);
 
-        for (re, origin) in spawns {
+        for (re, origin, dist_alpha) in spawns {
             if self.particles.len() >= self.max_particles {
                 break;
             }
-            self.spawn_from_resolved(&re, origin);
+            self.spawn_from_resolved(&re, origin, dist_alpha);
         }
 
         // 3. Group live particles by (additive, bind_group).
@@ -655,7 +657,7 @@ impl ParticleSystem {
             let r = p.color1[0] + (p.color2[0] - p.color1[0]) * cmix;
             let g = p.color1[1] + (p.color2[1] - p.color1[1]) * cmix;
             let b = p.color1[2] + (p.color2[2] - p.color1[2]) * cmix;
-            let a = p.alpha_curve.eval(t).clamp(0.0, 1.0);
+            let a = p.alpha_curve.eval(t).clamp(0.0, 1.0) * p.dist_alpha;
             instances.push(ParticleInstance {
                 pos: p.pos,
                 size: [sx, sy],
@@ -722,7 +724,6 @@ mod tests {
             tex_count: 1,
             spawn_count: 4,
             delay: 0.0,
-            duration: 0.0,
         };
         sys.active_emitters.push(ActiveEmitter {
             name: "e".into(),
@@ -764,7 +765,6 @@ mod tests {
             tex_count: 1,
             spawn_count: 1,
             delay: 0.0,
-            duration: 0.0,
         };
         sys.active_emitters.push(ActiveEmitter {
             name: "g".into(),

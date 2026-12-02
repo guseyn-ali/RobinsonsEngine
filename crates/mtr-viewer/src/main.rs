@@ -776,12 +776,17 @@ fn stop_active_cutscene(
 }
 
 /// Advances the active cutscene by `dt`, dispatching sounds/messages and finishing at end.
+struct CutHost<'a> {
+    scripts: Option<&'a mut scripts::ScriptRuntime>,
+    sfx: Option<&'a mut sfx::SfxEngine>,
+    particles: Option<&'a mut particles::ParticleSystem>,
+}
+
 fn step_active_cutscene(
     cs_opt: &mut Option<cutscene::CutscenePlayer>,
     dt: f32,
     cast: &mut Vec<cast::CastMember>,
-    mut scripts: Option<&mut scripts::ScriptRuntime>,
-    mut sfx: Option<&mut sfx::SfxEngine>,
+    mut host: CutHost<'_>,
     r: &mut gpu::Renderer,
     pickups: &[pickups::Pickup],
 ) {
@@ -792,7 +797,10 @@ fn step_active_cutscene(
             cs.apply_event(ev);
             match ev {
                 cutscene::CutEventKind::Sound(wav) => {
-                    let ok = sfx.as_mut().is_some_and(|e| e.play_cutscene_sound(wav));
+                    let ok = host
+                        .sfx
+                        .as_deref_mut()
+                        .is_some_and(|e| e.play_cutscene_sound(wav));
                     println!(
                         "cutscene {}: sound {wav:?} ({})",
                         cs.name,
@@ -801,12 +809,23 @@ fn step_active_cutscene(
                 }
                 cutscene::CutEventKind::Message { msg, target } => {
                     println!("cutscene {}: message {msg:?} -> {target:?}", cs.name);
-                    if let Some(sc) = scripts.as_deref_mut() {
+                    if let Some(sc) = host.scripts.as_deref_mut() {
                         sc.send_cutscene_message(msg, target);
                     }
                 }
                 cutscene::CutEventKind::TextCue { id } => {
                     println!("cutscene {}: text cue {id:?} at {:.2}s", cs.name, cs.time);
+                }
+                cutscene::CutEventKind::EmitterShow { name, pos } => {
+                    if let Some(ps) = host.particles.as_deref_mut() {
+                        ps.set_emitter_active(name, true);
+                        ps.add_emitter(name, name, *pos, None, true);
+                    }
+                }
+                cutscene::CutEventKind::EmitterHide { name } => {
+                    if let Some(ps) = host.particles.as_deref_mut() {
+                        ps.set_emitter_active(name, false);
+                    }
                 }
                 _ => {}
             }
@@ -814,7 +833,7 @@ fn step_active_cutscene(
         finished = step.finished;
     }
     if finished {
-        stop_active_cutscene(cs_opt, cast, scripts, r, pickups);
+        stop_active_cutscene(cs_opt, cast, host.scripts, r, pickups);
     }
 }
 
@@ -1031,8 +1050,11 @@ fn screenshot(
                     &mut cut_player,
                     1.0 / 60.0,
                     cast,
-                    scripts.as_mut(),
-                    Some(&mut sfx),
+                    CutHost {
+                        scripts: scripts.as_mut(),
+                        sfx: Some(&mut sfx),
+                        particles: None,
+                    },
                     &mut r,
                     &pickups,
                 );
@@ -1676,8 +1698,15 @@ impl ApplicationHandler for App {
                     &mut self.cutscene,
                     dt,
                     &mut self.cast,
-                    self.scripts.as_mut(),
-                    Some(&mut self.sfx),
+                    CutHost {
+                        scripts: self.scripts.as_mut(),
+                        sfx: Some(&mut self.sfx),
+                        particles: if self.cli.no_particles {
+                            None
+                        } else {
+                            Some(&mut self.particles)
+                        },
+                    },
                     &mut s.renderer,
                     &self.pickups,
                 );
