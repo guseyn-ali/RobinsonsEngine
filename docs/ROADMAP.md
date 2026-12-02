@@ -175,7 +175,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   playback quality. The owner decides.
 
 ### F14: Localisation
-- **Status:** open · **Size:** S–M
+- **Status:** done (Claude, branch ai/F14-localisation): `.dct` dictionaries + `.chars`, ID → text
+  join, voice-line subtitles (`mtr lang`). Hash function still ❓ (not needed) · **Size:** S–M
 - **Touches:** new `formats/src/lang.rs`, `tool`
 - **Inputs:** `data/*.gfg` (XML), `data/lang/`. Many names in the data are string IDs
   (`LevelName_a1_egypt`).

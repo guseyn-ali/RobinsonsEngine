@@ -23,7 +23,7 @@ cargo build -q --release -p mtr-tool
 mtr=target/release/mtr
 
 status=0
-for group in dbl tex mesh mat skel anim world light props sound campath sx vm cut particle tables; do
+for group in dbl tex mesh mat skel anim world light props sound campath sx vm cut particle tables lang; do
     report="$out/$group.txt"
     if "$mtr" "$group" scan "$game" >"$report" 2>&1; then
         result="ok"
