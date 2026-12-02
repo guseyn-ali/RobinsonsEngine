@@ -97,6 +97,33 @@ impl Tri {
 /// `(base_pos, current_pos, rot_xyz)` transform for a moved `0x60` node.
 pub type NodeXform = ([f32; 3], [f32; 3], [f32; 3]);
 
+/// Sidle trigger region (from `.AP` `sidletrigger.sx` boxes or `SurfType` `sidle` / `sidlebarrier`).
+#[derive(Clone, Copy, Debug)]
+pub struct SidleZone {
+    pub min: Vec3,
+    pub max: Vec3,
+    /// Outward wall normal (unit XZ).
+    pub wall_normal: Vec3,
+}
+
+impl SidleZone {
+    pub fn contains(&self, p: Vec3) -> bool {
+        p.x >= self.min.x
+            && p.x <= self.max.x
+            && p.y >= self.min.y
+            && p.y <= self.max.y
+            && p.z >= self.min.z
+            && p.z <= self.max.z
+    }
+}
+
+/// Pushable/pullable prop (`propPushPullable=True` in `.AP`).
+#[derive(Clone, Copy, Debug)]
+pub struct PushableBox {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+}
+
 pub struct CollisionWorld {
     pub tris: Vec<Tri>,
     origin: Vec2,
@@ -105,6 +132,8 @@ pub struct CollisionWorld {
     cells: Vec<Vec<u32>>,
     /// Lowest corner of all triangles (falling far below it means "fell out of the level").
     pub min: Vec3,
+    pub sidle_zones: Vec<SidleZone>,
+    pub pushables: Vec<PushableBox>,
 }
 
 impl CollisionWorld {
@@ -225,6 +254,8 @@ impl CollisionWorld {
             nz,
             cells: Vec::new(),
             min,
+            sidle_zones: Vec::new(),
+            pushables: Vec::new(),
         };
         for (i, t) in tris.iter().enumerate() {
             let lo = Vec2::new(t.a.x.min(t.b.x).min(t.c.x), t.a.z.min(t.b.z).min(t.c.z));

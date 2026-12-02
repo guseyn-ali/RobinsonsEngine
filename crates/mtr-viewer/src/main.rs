@@ -182,6 +182,7 @@ fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
         direction: dir.normalize_or_zero(),
         run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
         jump: held(KeyCode::Space),
+        interact: held(KeyCode::KeyE),
     }
 }
 

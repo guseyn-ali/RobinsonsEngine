@@ -47,6 +47,12 @@ const LADDER_REACH: f32 = RADIUS + 0.45; // guessed
 const LADDER_SPEED: f32 = 2.0; // data: wilbur.mdb clips 41-44 MotionRate=2.0
 const LADDER_STEP_TIME: f32 = 90.0 / 300.0; // data: wilbur.mdb clip 41 end=90 @ 300 ticks/s
 
+// --- Sidle & PushPull constants ---
+const SIDLE_SPEED: f32 = 1.75; // data: wilbur.mdb clip 34 sidle_leftcycle MotionRate=1.75
+const SIDLE_WALL_REACH: f32 = RADIUS + 0.45; // guessed
+const PUSHPULL_SPEED: f32 = 0.8; // data: wilbur.mdb clips 77-78 MotionRate=0.8
+const PUSHPULL_REACH: f32 = RADIUS + 0.55; // guessed
+
 /// Height band for obstacle vault/clamber (`ClimbLow`, `ClimbMedium`, `ClimbHigh` in `wilbur.sx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClimbBand {
@@ -255,6 +261,7 @@ pub struct Intent {
     pub direction: Vec3,
     pub run: bool,
     pub jump: bool,
+    pub interact: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,6 +285,8 @@ pub struct Player {
     ladder_dir: i8,
     ladder_phase: bool,
     ladder_timer: f32,
+    pushpull_idx: Option<usize>,
+    pushpull_dir: i8,
     spawn: Vec3,
 }
 
@@ -300,6 +309,8 @@ impl Player {
             ladder_dir: 0,
             ladder_phase: false,
             ladder_timer: 0.0,
+            pushpull_idx: None,
+            pushpull_dir: 0,
             spawn,
         }
     }
@@ -343,14 +354,43 @@ impl Player {
                 (-1, true) => Motion::LadderDownRight,
                 _ => Motion::LadderStop,
             },
-            PlayerState::Sidle => Motion::SidleStop,
-            PlayerState::PushPull => Motion::PushPullStance,
+            PlayerState::Sidle => {
+                if self.shimmy_dir < -0.1 {
+                    Motion::SidleLeft
+                } else if self.shimmy_dir > 0.1 {
+                    Motion::SidleRight
+                } else {
+                    Motion::SidleStop
+                }
+            }
+            PlayerState::PushPull => match self.pushpull_dir {
+                1 => Motion::PushPullPush,
+                -1 => Motion::PushPullPull,
+                _ => Motion::PushPullStance,
+            },
             PlayerState::Landing => Motion::Land,
         }
     }
 
-    /// Advances `dt` seconds.
+    /// Advances `dt` seconds against a read-only collision world.
     pub fn update(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
+        self.update_inner(dt, intent, world, None);
+    }
+
+    /// Advances `dt` seconds, allowing push/pull boxes in `world` to move.
+    pub fn update_world(&mut self, dt: f32, intent: Intent, world: &mut CollisionWorld) {
+        let mut boxes = std::mem::take(&mut world.pushables);
+        self.update_inner(dt, intent, world, Some(&mut boxes));
+        world.pushables = boxes;
+    }
+
+    fn update_inner(
+        &mut self,
+        dt: f32,
+        intent: Intent,
+        world: &CollisionWorld,
+        mut pushables: Option<&mut Vec<crate::collide::PushableBox>>,
+    ) {
         if self.drop_cooldown > 0.0 {
             self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
         }
@@ -371,7 +411,53 @@ impl Player {
                 self.update_ladder(dt, intent, world);
                 return;
             }
+            PlayerState::Sidle => {
+                self.update_sidle(dt, intent, world);
+                return;
+            }
+            PlayerState::PushPull => {
+                self.update_pushpull(dt, intent, world, pushables.as_deref_mut());
+                return;
+            }
             _ => {}
+        }
+
+        if self.on_ground && intent.interact && self.drop_cooldown <= 0.0 {
+            if let Some(boxes) = pushables.as_deref() {
+                if let Some((idx, push_n)) = probe_pushable(self.pos, self.forward(), boxes) {
+                    self.state = PlayerState::PushPull;
+                    self.pushpull_idx = Some(idx);
+                    self.pushpull_dir = 0;
+                    self.ledge_normal = push_n;
+                    self.facing = (-push_n.x).atan2(-push_n.z);
+                    self.drop_cooldown = 0.25; // guessed debounce
+                    self.speed = 0.0;
+                    return;
+                }
+            }
+        }
+
+        if self.on_ground && self.drop_cooldown <= 0.0 {
+            if let Some(zone) = world.sidle_zones.iter().find(|z| z.contains(self.pos)) {
+                let wn = if zone.wall_normal.length_squared() > 0.5 {
+                    zone.wall_normal.normalize()
+                } else if let Some((_, tri)) = world.ray_hit(
+                    self.pos + Vec3::Y * 0.8,
+                    self.pos + Vec3::Y * 0.8 + self.forward() * SIDLE_WALL_REACH,
+                ) {
+                    Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero()
+                } else {
+                    Vec3::ZERO
+                };
+                if wn.length_squared() > 0.5 {
+                    self.state = PlayerState::Sidle;
+                    self.ledge_normal = wn;
+                    self.facing = (-wn.x).atan2(-wn.z);
+                    self.shimmy_dir = 0.0;
+                    self.speed = 0.0;
+                    return;
+                }
+            }
         }
 
         // Horizontal movement, in sub-steps, each pushed out of walls.
@@ -635,6 +721,86 @@ impl Player {
         }
     }
 
+    fn update_sidle(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
+        let wall_n = self.ledge_normal;
+        let into_wall = -wall_n;
+        let right = Vec3::new(wall_n.z, 0.0, -wall_n.x);
+        let dir = Vec3::new(intent.direction.x, 0.0, intent.direction.z);
+        if intent.jump || dir.dot(into_wall) < -0.5 {
+            self.state = PlayerState::Ground;
+            self.drop_cooldown = LEDGE_DROP_COOLDOWN;
+            self.shimmy_dir = 0.0;
+            self.speed = 0.0;
+            return;
+        }
+        let side = dir.dot(right);
+        if side.abs() > 0.2 {
+            let sign = side.signum();
+            let cand = self.pos + right * (sign * SIDLE_SPEED * dt);
+            if world.sidle_zones.iter().any(|z| z.contains(cand)) {
+                self.pos = cand;
+                self.resolve_walls(world);
+                if self.on_ground {
+                    self.follow_ground(world);
+                }
+                self.shimmy_dir = sign;
+                self.speed = SIDLE_SPEED;
+                return;
+            }
+            // Stepped out of sidle trigger zone -> back to Ground.
+            self.pos = cand;
+            self.state = PlayerState::Ground;
+            self.drop_cooldown = LEDGE_DROP_COOLDOWN;
+            self.shimmy_dir = 0.0;
+            return;
+        }
+        self.shimmy_dir = 0.0;
+        self.speed = 0.0;
+    }
+
+    fn update_pushpull(
+        &mut self,
+        dt: f32,
+        intent: Intent,
+        world: &CollisionWorld,
+        pushables: Option<&mut Vec<crate::collide::PushableBox>>,
+    ) {
+        if intent.jump || (intent.interact && self.drop_cooldown <= 0.0) {
+            self.state = PlayerState::Ground;
+            self.pushpull_idx = None;
+            self.pushpull_dir = 0;
+            self.drop_cooldown = 0.25; // guessed
+            self.speed = 0.0;
+            return;
+        }
+        let Some(idx) = self.pushpull_idx else {
+            self.state = PlayerState::Ground;
+            return;
+        };
+        let into_box = -self.ledge_normal;
+        let dir = Vec3::new(intent.direction.x, 0.0, intent.direction.z);
+        let fwd_dot = dir.dot(into_box);
+        if fwd_dot.abs() > 0.3 {
+            let sign = fwd_dot.signum();
+            self.pushpull_dir = if sign > 0.0 { 1 } else { -1 };
+            let delta = into_box * (sign * PUSHPULL_SPEED * dt);
+            self.pos += delta;
+            self.resolve_walls(world);
+            if self.on_ground {
+                self.follow_ground(world);
+            }
+            if let Some(boxes) = pushables {
+                if let Some(b) = boxes.get_mut(idx) {
+                    b.center += delta;
+                }
+            }
+            self.speed = PUSHPULL_SPEED;
+        } else {
+            self.pushpull_dir = 0;
+            self.speed = 0.0;
+        }
+    }
+
     /// Keeps the feet on the floor when walking (stairs, ramps, small drops); starts a
     /// fall when the floor drops away by more than a step.
     fn follow_ground(&mut self, world: &CollisionWorld) {
@@ -762,6 +928,35 @@ fn probe_ladder(pos: Vec3, forward: Vec3, world: &CollisionWorld) -> Option<(Vec
     None
 }
 
+fn probe_pushable(
+    pos: Vec3,
+    forward: Vec3,
+    boxes: &[crate::collide::PushableBox],
+) -> Option<(usize, Vec3)> {
+    let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
+    for (i, b) in boxes.iter().enumerate() {
+        let dy = pos.y - (b.center.y - b.half_extents.y);
+        if dy < -0.5 || dy > b.half_extents.y * 2.0 + 0.5 {
+            continue;
+        }
+        let dx = pos.x - b.center.x;
+        let dz = pos.z - b.center.z;
+        let gap_x = dx.abs() - b.half_extents.x;
+        let gap_z = dz.abs() - b.half_extents.z;
+        if gap_x <= PUSHPULL_REACH && gap_z <= PUSHPULL_REACH {
+            let n = if gap_x > gap_z {
+                Vec3::new(dx.signum(), 0.0, 0.0)
+            } else {
+                Vec3::new(0.0, 0.0, dz.signum())
+            };
+            if n.dot(fwd) < -0.2 {
+                return Some((i, n));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,8 +974,7 @@ mod tests {
     fn walk(dir: Vec3) -> Intent {
         Intent {
             direction: dir,
-            run: false,
-            jump: false,
+            ..Default::default()
         }
     }
 
@@ -801,7 +995,7 @@ mod tests {
             Intent {
                 direction: Vec3::Z,
                 run: true,
-                jump: false,
+                ..Default::default()
             },
         );
         assert!((p.pos.z - RUN_SPEED).abs() < 0.05, "ran {}", p.pos.z);
@@ -990,7 +1184,7 @@ mod tests {
         let w = ledge_world(-4.0, 4.0, 2.0, 2.7, None);
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
-        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true, ..Default::default() }, &w);
         run_for(&mut p, &w, 0.25, walk(Vec3::Z));
         assert_eq!(p.state, PlayerState::LedgeHang, "should grab ledge: y={}", p.pos.y);
 
@@ -1005,7 +1199,7 @@ mod tests {
         let w = ledge_world(-4.0, 4.0, 2.0, 5.0, None);
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
-        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true, ..Default::default() }, &w);
         run_for(&mut p, &w, 0.6, walk(Vec3::Z));
         assert_ne!(p.state, PlayerState::LedgeHang);
         assert!(p.pos.y < 2.0);
@@ -1016,7 +1210,7 @@ mod tests {
         let w = ledge_world(-4.0, 4.0, 2.0, 2.5, Some(3.0));
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
-        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true, ..Default::default() }, &w);
         run_for(&mut p, &w, 0.6, walk(Vec3::Z));
         assert_ne!(p.state, PlayerState::LedgeHang);
     }
@@ -1026,7 +1220,7 @@ mod tests {
         let w = ledge_world(-1.5, 1.5, 2.0, 2.7, None);
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
-        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true, ..Default::default() }, &w);
         run_for(&mut p, &w, 0.25, walk(Vec3::Z));
         assert_eq!(p.state, PlayerState::LedgeHang);
 
@@ -1040,7 +1234,7 @@ mod tests {
         let w = ledge_world(-4.0, 4.0, 2.0, 2.7, None);
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
-        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+        p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true, ..Default::default() }, &w);
         run_for(&mut p, &w, 0.25, walk(Vec3::Z));
         assert_eq!(p.state, PlayerState::LedgeHang);
 
@@ -1059,7 +1253,7 @@ mod tests {
             let w = ledge_world(-4.0, 4.0, 2.0, h, None);
             let mut p = Player::new(Vec3::new(0.0, 0.0, 1.5), 0.0);
             p.settle(&w);
-            p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+            p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true, ..Default::default() }, &w);
             assert_eq!(p.state, PlayerState::Climb(expected_band), "height {h}");
             run_for(&mut p, &w, 1.2, Intent::default());
             assert_eq!(p.state, PlayerState::Ground);
@@ -1118,5 +1312,45 @@ mod tests {
         p2.update(DT, Intent { jump: true, ..Default::default() }, &w);
         assert_eq!(p2.state, PlayerState::Air);
         assert!(p2.vel_y > 0.0);
+    }
+
+    #[test]
+    fn sidles_along_wall_in_sidle_zone() {
+        let mut tris = floor(0.0);
+        tris.extend(wall(2.0));
+        let mut w = CollisionWorld::from_tris(tris);
+        w.sidle_zones.push(crate::collide::SidleZone {
+            min: Vec3::new(1.0, -0.5, -2.0),
+            max: Vec3::new(2.2, 2.0, 2.0),
+            wall_normal: Vec3::NEG_X,
+        });
+        let mut p = Player::new(Vec3::new(1.6, 0.0, 0.0), std::f32::consts::FRAC_PI_2);
+        p.settle(&w);
+        p.update(DT, Intent::default(), &w);
+        assert_eq!(p.state, PlayerState::Sidle);
+        run_for(&mut p, &w, 0.5, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Sidle);
+        assert!(p.pos.z > 0.5, "sidled along Z: {}", p.pos.z);
+    }
+
+    #[test]
+    fn pushes_and_pulls_pushable_box() {
+        let mut w = CollisionWorld::from_tris(floor(0.0));
+        w.pushables.push(crate::collide::PushableBox {
+            center: Vec3::new(0.0, 0.5, 2.0),
+            half_extents: Vec3::splat(0.5),
+        });
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.0), 0.0);
+        p.settle(&w);
+        p.update_world(DT, Intent { interact: true, ..Default::default() }, &mut w);
+        assert_eq!(p.state, PlayerState::PushPull);
+        for _ in 0..30 {
+            p.update_world(DT, walk(Vec3::Z), &mut w);
+        }
+        assert!(w.pushables[0].center.z > 2.2, "pushed box: {}", w.pushables[0].center.z);
+        for _ in 0..30 {
+            p.update_world(DT, walk(Vec3::NEG_Z), &mut w);
+        }
+        assert!(w.pushables[0].center.z < 2.2, "pulled box back: {}", w.pushables[0].center.z);
     }
 }

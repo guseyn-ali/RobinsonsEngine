@@ -69,7 +69,8 @@ impl Play {
         if level.collision_objects.is_empty() {
             return Ok(None);
         }
-        let world = CollisionWorld::with_props(&level.collision_objects, &level.prop_triangles);
+        let mut world = CollisionWorld::with_props(&level.collision_objects, &level.prop_triangles);
+        load_ap_traversal_markers(level_file, level, &mut world);
         // A named spawn node, else a spot on the floor near the middle of the level.
         let (spawn_pos, spawn_facing, spawn_name) =
             match crate::scene::find_spawn(&level.node_positions) {
@@ -127,7 +128,7 @@ impl Play {
 
     /// Advances the simulation and the animation clock by `dt` seconds.
     pub fn step(&mut self, dt: f32, intent: Intent) {
-        self.player.update(dt, intent, &self.world);
+        self.player.update_world(dt, intent, &mut self.world);
         let motion = self.player.motion();
         if motion != self.motion {
             self.motion = motion;
@@ -199,6 +200,58 @@ impl Play {
 
     pub fn motion(&self) -> Motion {
         self.motion
+    }
+}
+
+/// Populates `sidle_zones` (`ai=sidletrigger.sx`) and `pushables` (`propPushPullable=True`)
+/// from the level's `.AP` file and `0x60` node bounds.
+fn load_ap_traversal_markers(level_file: &Path, level: &Scene, world: &mut CollisionWorld) {
+    let Some(dir) = level_file.parent() else {
+        return;
+    };
+    let Some(stem) = level_file.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Some(ap_path) = find_file(dir, &format!("{stem}.AP")) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(ap_path) else {
+        return;
+    };
+    let Ok(ap) = mtr_formats::ap::ApFile::parse(&text) else {
+        return;
+    };
+    for sec in &ap.sections {
+        let is_sidle = sec
+            .get("ai")
+            .is_some_and(|v| v.eq_ignore_ascii_case("sidletrigger.sx"));
+        let is_push = sec
+            .get("proppushpullable")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if !is_sidle && !is_push {
+            continue;
+        }
+        if let Some((_, bmin, bmax)) = level
+            .node_bounds
+            .iter()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(&sec.name))
+        {
+            let min = Vec3::from(*bmin);
+            let max = Vec3::from(*bmax);
+            if is_sidle {
+                world.sidle_zones.push(crate::collide::SidleZone {
+                    min,
+                    max,
+                    wall_normal: Vec3::ZERO,
+                });
+            }
+            if is_push {
+                world.pushables.push(crate::collide::PushableBox {
+                    center: (min + max) * 0.5,
+                    half_extents: (max - min) * 0.5,
+                });
+            }
+        }
     }
 }
 
