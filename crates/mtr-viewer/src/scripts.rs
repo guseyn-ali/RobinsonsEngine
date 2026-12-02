@@ -1693,6 +1693,12 @@ impl ScriptRuntime {
         p.sync_owned_gadgets(has_cg, has_hg, has_disa, has_scan);
         self.host.game_state.selected_gadget = p.active_gadget().map(|g| g.type_cc().to_string());
         self.host.target_locked = p.target_locked;
+        let invuln = self
+            .host
+            .actors
+            .get(&self.host.avatar_handle)
+            .map_or(0.0, |a| a.invulnerable_timer);
+        p.sync_health(self.player_health, self.player_max_health, invuln, false);
     }
 }
 

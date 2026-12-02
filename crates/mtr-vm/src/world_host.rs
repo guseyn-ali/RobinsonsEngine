@@ -2521,7 +2521,10 @@ impl Host for WorldHost {
                     let dx = a.position[0] - center[0];
                     let dy = a.position[1] - center[1];
                     let dz = a.position[2] - center[2];
-                    if dx * dx + dy * dy + dz * dz <= radius * radius && dmg > 0.0 {
+                    if dx * dx + dy * dy + dz * dz <= radius * radius
+                        && dmg > 0.0
+                        && a.invulnerable_timer <= 0.0
+                    {
                         a.health = (a.health - dmg).max(0.0);
                         self.pending_actions.push(HostAction::HealthChanged {
                             actor: av,

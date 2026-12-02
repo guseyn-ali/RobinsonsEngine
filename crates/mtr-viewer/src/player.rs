@@ -1142,6 +1142,46 @@ impl Player {
         self.pending_fire.take()
     }
 
+    /// Applies damage directly to Wilbur's local health state and triggers a hit reaction.
+    /// Returns `true` if damage was applied (not invulnerable).
+    #[cfg(test)]
+    pub fn take_damage(&mut self, amount: f32, from_dir: Vec3, shock: bool) -> bool {
+        if self.invuln_timer > 0.0 || amount <= 0.0 {
+            return false;
+        }
+        self.health = (self.health - amount).max(0.0);
+        self.react_motion = Some(if self.health <= 0.0 {
+            Motion::ReactDie
+        } else if shock {
+            Motion::ReactShock
+        } else if from_dir.dot(self.forward()) > 0.3 {
+            Motion::ReactHitBack
+        } else {
+            Motion::ReactHit
+        });
+        self.react_timer = if self.health <= 0.0 { 0.8 } else { 0.45 }; // guessed reaction duration
+        self.invuln_timer = 1.0; // guessed post-hit invulnerability window
+        true
+    }
+
+    /// Syncs Wilbur's health and invulnerability timer from VM `ScriptRuntime`.
+    pub fn sync_health(&mut self, health: f32, max_health: f32, invuln: f32, shock: bool) {
+        self.max_health = max_health.max(1.0);
+        if health < self.health && self.invuln_timer <= 0.0 {
+            self.react_motion = Some(if health <= 0.0 {
+                Motion::ReactDie
+            } else if shock {
+                Motion::ReactShock
+            } else {
+                Motion::ReactHit
+            });
+            self.react_timer = if health <= 0.0 { 0.8 } else { 0.45 }; // guessed
+            self.invuln_timer = 1.0; // guessed
+        }
+        self.health = health.max(0.0);
+        self.invuln_timer = self.invuln_timer.max(invuln);
+    }
+
     fn update_gadgets(&mut self, dt: f32, intent: Intent) {
         if self.gadget_cooldown > 0.0 {
             self.gadget_cooldown = (self.gadget_cooldown - dt).max(0.0);
@@ -2197,5 +2237,27 @@ mod tests {
         let fired2 = p.take_fired().expect("havoc fires on press");
         assert_eq!(fired2.kind, GadgetKind::HavocGlove);
         assert_eq!(p.motion(), Motion::HavocClap);
+    }
+
+    #[test]
+    fn damage_invuln_and_hit_reactions() {
+        let w = CollisionWorld::from_tris(floor(0.0));
+        let mut p = Player::new(Vec3::new(0.0, 0.2, 0.0), 0.0);
+        p.update(DT, Intent::default(), &w);
+
+        // Front hit -> ReactHit and 1.0s i-frame
+        assert!(p.take_damage(20.0, Vec3::NEG_Z, false));
+        assert_eq!(p.health, 80.0);
+        assert_eq!(p.motion(), Motion::ReactHit);
+
+        // Immediate second hit blocked by invulnerability
+        assert!(!p.take_damage(20.0, Vec3::NEG_Z, false));
+        assert_eq!(p.health, 80.0);
+
+        // Wait out i-frame, then fatal shock -> ReactDie
+        run_for(&mut p, &w, 1.1, Intent::default());
+        assert!(p.take_damage(100.0, Vec3::Z, true));
+        assert_eq!(p.health, 0.0);
+        assert_eq!(p.motion(), Motion::ReactDie);
     }
 }
