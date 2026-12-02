@@ -16,8 +16,11 @@
 //!   not decoded: collision queries can build their own acceleration structure)
 //!
 //! Triangle (56 bytes)
-//!   0x00 u32 tag                  high byte varies (0, 1, 2, 4, 5, 6, …): probably the
-//!                                 surface type; meaning not decoded
+//!   0x00 u32 tag                  packed bitfield:
+//!                                   bits 24..31: dominant normal axis/sign (0=+Z, 1=+Y, 2=+X,
+//!                                                4=-Z, 5=-Y, 6=-X; 142,858/142,858 verified)
+//!                                   bits 16..23: `SurfType.tbl` surface type index (0..50 seen)
+//!                                   bits  0..15: RGB565 debug colour (0xFFFF, 0x7BEF, 0xF81F, …)
 //!   0x04 f32[3] normal            unit length
 //!   0x10 f32[3] × 3 vertices      level space
 //!   0x34 u32 unknown_34           usually 0
@@ -57,9 +60,19 @@ pub struct Triangle {
 }
 
 impl Triangle {
-    /// The probable surface type (the tag's high byte).
+    /// Dominant normal axis/sign bucket (the tag's high byte: 0=+Z, 1=+Y, 2=+X, 4=-Z, 5=-Y, 6=-X).
     pub fn surface(&self) -> u8 {
         (self.tag >> 24) as u8
+    }
+
+    /// `SurfType.tbl` surface type index (bits 16..23 of `tag`).
+    pub fn surface_type(&self) -> u8 {
+        ((self.tag >> 16) & 0xFF) as u8
+    }
+
+    /// RGB565 debug colour stored in the low 16 bits of `tag`.
+    pub fn color_rgb565(&self) -> u16 {
+        (self.tag & 0xFFFF) as u16
     }
 }
 

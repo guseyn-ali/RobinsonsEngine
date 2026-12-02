@@ -92,9 +92,10 @@ pub struct Scene {
     pub collision_objects: Vec<collision::CollisionObject>,
     /// Gameplay action names from the .mdb (`STANCE`, `WALK`, …), one per animation.
     pub actions: Vec<String>,
-    /// Level collision (chunk 0x280), one untextured batch per surface type,
-    /// coloured so the types can be told apart.
+    /// Level collision (chunk 0x280), one untextured batch per axis bucket.
     pub collision: Vec<Batch>,
+    /// Level collision (chunk 0x280), one untextured batch per `SurfType.tbl` surface tag.
+    pub collision_tags: Vec<Batch>,
     /// Triangles of the level's props (nodes of kind [`PROP_KIND`]: tables, chairs, vases),
     /// level space. The level collision (0x280) leaves them out; the game presumably
     /// collides with their meshes at run time.
@@ -160,16 +161,40 @@ fn surface_colour(surface: u8) -> [f32; 4] {
     }
 }
 
-/// Collision triangles grouped by surface type, lit by their stored normals.
-fn collision_batches(objects: &[collision::CollisionObject]) -> Vec<Batch> {
+/// Display colour for a `SurfType.tbl` surface type index (bits 16..23 of `tag`).
+fn surface_tag_colour(surface_type: u8) -> [f32; 4] {
+    match surface_type {
+        0 => [0.55, 0.55, 0.55, 1.0],         // default
+        4 => [1.00, 0.90, 0.10, 1.0],         // ladder (bright yellow)
+        5 | 6 => [0.95, 0.55, 0.15, 1.0],     // vaulttrigger / vaultable (orange)
+        7 => [0.20, 0.90, 0.35, 1.0],         // climbable (bright green)
+        10..=12 => [0.95, 0.15, 0.15, 1.0],   // damage1..3 (red)
+        16..=18 => [0.15, 0.55, 0.95, 1.0],   // shallowwater / deepwater / water (blue)
+        50 => [0.90, 0.25, 0.85, 1.0],        // sidlebarrier (magenta)
+        t => {
+            let h = (t as u32).wrapping_mul(73) % 360;
+            let s = h as f32 / 360.0;
+            [0.35 + 0.5 * s, 0.75 - 0.35 * s, 0.45 + 0.4 * (1.0 - s), 1.0]
+        }
+    }
+}
+
+/// Collision triangles grouped by key (axis bucket or `SurfType.tbl` tag), lit by stored normals.
+fn collision_batches(objects: &[collision::CollisionObject], by_tag: bool) -> Vec<Batch> {
     let mut by_surface: std::collections::BTreeMap<u8, Vec<GpuVertex>> = Default::default();
     for t in objects.iter().flat_map(|o| &o.triangles) {
-        let out = by_surface.entry(t.surface()).or_default();
+        let key = if by_tag { t.surface_type() } else { t.surface() };
+        let color = if by_tag {
+            surface_tag_colour(key)
+        } else {
+            surface_colour(key)
+        };
+        let out = by_surface.entry(key).or_default();
         for v in t.vertices {
             out.push(GpuVertex {
                 position: v,
                 uv: [0.0, 0.0],
-                color: surface_colour(t.surface()),
+                color,
                 normal: t.normal,
                 lit: 1.0,
                 fog: 1.0,
@@ -473,13 +498,15 @@ impl Scene {
         });
         let prop_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)> = prop_by_node.into_iter().collect();
         let other_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)> = other_by_node.into_iter().collect();
-        let collision = collision_batches(&collision_objects);
+        let collision = collision_batches(&collision_objects, false);
+        let collision_tags = collision_batches(&collision_objects, true);
         Ok(Scene {
             placeholders,
             prop_triangles,
             prop_node_tris,
             other_node_tris,
             collision,
+            collision_tags,
             collision_objects,
             actions,
             batches,

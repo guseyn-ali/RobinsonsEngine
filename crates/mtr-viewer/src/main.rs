@@ -93,6 +93,9 @@ struct Cli {
     /// Show the level's collision mesh instead of its visible geometry (C toggles)
     #[arg(long)]
     collision: bool,
+    /// Colour the collision view by `SurfType.tbl` surface tag instead of axis bucket (T toggles)
+    #[arg(long)]
+    collision_tags: bool,
     /// Open levels with the free camera instead of playing as Wilbur (F toggles)
     #[arg(long)]
     fly: bool,
@@ -996,6 +999,7 @@ fn screenshot(
     let mut r = gpu::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb, scene);
     r.look = level_look(cli);
     r.show_collision = cli.collision;
+    r.show_collision_tags = cli.collision_tags;
     r.update_vertices(&scene.posed_vertices(clip, cli.time));
     upload_movers(&mut r, cast, &pickups);
     if let Some(s) = scripts.as_mut() {
@@ -1453,6 +1457,7 @@ impl ApplicationHandler for App {
         let mut renderer = gpu::Renderer::new(device, queue, config.format, &self.scene);
         renderer.look = level_look(&self.cli);
         renderer.show_collision = self.cli.collision;
+        renderer.show_collision_tags = self.cli.collision_tags;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
         if !self.cli.no_particles {
@@ -1567,6 +1572,9 @@ impl ApplicationHandler for App {
                     }
                     KeyCode::KeyP => s.playing = !s.playing,
                     KeyCode::KeyC => s.renderer.show_collision = !s.renderer.show_collision,
+                    KeyCode::KeyT => {
+                        s.renderer.show_collision_tags = !s.renderer.show_collision_tags;
+                    }
                     KeyCode::KeyL => {
                         if let Some(sc) = self.scripts.as_mut() {
                             let pos = self
@@ -1706,6 +1714,7 @@ impl ApplicationHandler for App {
                                 );
                                 renderer.look = level_look(&self.cli);
                                 renderer.show_collision = s.renderer.show_collision;
+                                renderer.show_collision_tags = s.renderer.show_collision_tags;
                                 upload_movers(&mut renderer, &nc, &npk);
                                 if let Some(p) = &np {
                                     renderer.set_actor(p.actor());

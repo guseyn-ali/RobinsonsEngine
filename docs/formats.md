@@ -192,8 +192,11 @@ lies inside its object's bounding box.
 - **Object:** a `0x44`-byte descriptor, then its triangles, then its spatial tree (not decoded).
   - Descriptor: flags (`0x10000` in all 123), bounding box, bounding sphere, triangle count at
     `+0x30`, and a small number at `+0x34` (3–6, probably the tree depth).
-  - Triangle, 56 bytes: `u32 tag`, unit normal, three vertices, `u32` (usually 0). The tag's high
-    byte takes six values (0, 1, 2, 4, 5, 6), probably surface types; their meaning isn't known yet.
+  - Triangle, 56 bytes: `u32 tag`, unit normal, three vertices, `u32` (usually 0). `tag` is a packed bitfield:
+    - ✅ **Bits 24–31 (`tag >> 24`):** dominant normal axis/sign bucket (`0` = `+Z`, `1` = `+Y`, `2` = `+X`, `4` = `-Z`, `5` = `-Y`, `6` = `-X`), verified against all **142,858 / 142,858** triangles across 27 levels (`1`: 58,476/58,476 have `ny > 0.5`; `5`: 8,076/8,076 have `ny < -0.5`; `0`/`4`: 37,267/37,267 have `|nz| >= |nx|`; `2`/`6`: 39,039/39,039 have `|nx| > |nz|`).
+    - ✅ **Bits 16–23 (`(tag >> 16) & 0xFF`):** `SurfType.tbl` index (`0..50` seen across 64 entries): `0` `default` (34,350), `4` `ladder` (8 tris in `a1_sciencefair`), `5` `vaulttrigger` (945 tris, 11 levels), `7` `climbable` (19,080 tris, 15 levels), `10`/`12` `damage1`/`damage3` (102 + 5,047), `16`–`18` `shallowwater`/`deepwater`/`water` (1,445 + 5,868 + 345), `50` `sidlebarrier` (2,659 tris in `a1_robinsonhouse_ext`).
+    - 🔍 **Bits 0–15 (`tag & 0xFFFF`):** RGB565 debug/editor colour (`0xFFFF` white, `0x7BEF` grey, `0xF81F` magenta).
+    - **Ladders & traversal markers:** Most ladders are `0x60` scene nodes / `.AP` actors (`Ladder1_1`, `Sand_Ladder`, `FireEscape_Ladder*`, `S_ladderA`, `LADDER`) or `climbable` (`7`) collision rather than tag `4` (`ladder`, only 8 tris in `a1_sciencefair`). Sidle ledges use `sidletrigger.sx` + `SidleBarrier.sx` in `.AP` (`a1_robinson`, `a1_egypt`); pushable props use `propPushPullable=True` in `.AP` (`a1_subbasement`, `pushpull_included=True` in `a1_egypt`).
 
 **Placement:** collision is stored directly in level space, with no node transforms. Checked: the
 collision floor is 0.24 below `Start_Position` in `a1_robinson`, and 1.5 cm from a dining chair's
