@@ -375,6 +375,9 @@ impl WorldHost {
             a.params
                 .insert(normalize_param_key(k), Value::Str(v.clone()));
         }
+        if a.params.get("startactive").is_some_and(|v| !v.as_bool()) {
+            a.active = false;
+        }
         if let Some(i) = Interactable::from_params(&a.params) {
             self.interactables.insert(handle, i);
         }
@@ -649,6 +652,13 @@ impl WorldHost {
                 true
             }
             "overrideobb" | "setsurfacetype" => true,
+            "addinventory" => {
+                if let Some(item) = cmd.str("inventoryname") {
+                    let amount = cmd.i32("inventoryamount").unwrap_or(1);
+                    self.game_state.add_inventory(item, amount);
+                }
+                true
+            }
             "spawnpickups" => {
                 let model = cmd
                     .str("spawned/model_name")
