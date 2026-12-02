@@ -68,7 +68,7 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
 
 ## E21 additions (particle natives)
 
-- **`ParticleEffectCreate` and `ParticleEmitter*` natives (`WorldHost` + `mtr-viewer`):** `ParticleEffectCreate`, `ParticleEmitterCreate`, `ParticleEmitterCreateFromActor`/`WithScale`, `ParticleEmitterActivate`/`Deactivate`/`End`/`Kill`, `ParticleEmitterIsActive`, `ParticleEmitterSetPosition`/`SetDelay`/`GetDelay`/`SetLOD`/`UseMyMatrix`/`SetPath`/`SetOrientation` are implemented in `WorldHost` (`mtr-vm`) and drained into `ParticleSystem` (`mtr-viewer/src/particles.rs`). Whole-install `mtr vm scan` across 27 levels: `real=2,844,345`, `stub=281,075`, `unknown=140,966`, `0 problems`.
+- **`ParticleEffectCreate` and `ParticleEmitter*` natives (`WorldHost` + `mtr-viewer`):** `ParticleEffectCreate`, `ParticleEmitterCreate`, `ParticleEmitterCreateFromActor`/`WithScale`, `ParticleEmitterActivate`/`Deactivate`/`End`/`Kill`, `ParticleEmitterIsActive`, `ParticleEmitterSetPosition`/`SetDelay`/`GetDelay`/`SetLOD`/`UseMyMatrix`/`SetPath`/`SetOrientation` are implemented in `WorldHost` (`mtr-vm`) and drained into `ParticleSystem` (`mtr-viewer/src/particles.rs`). `mtr vm scan`, summing the 27 per-level lines: `real` 2,842,157 → 2,844,345, `stub` 281,144 → 281,075, `unknown` 143,085 → 140,966 (main → E21), 0 problems. In `--scripts`, `emittercontroller.sx`'s `ParticleEmitterCreateFromActor` binds its handle to the `.AP` emitter that `particles.rs` already placed instead of adding a second copy (a1_egypt 72/72, a1_robinsonhouse_ext 75/75, a1_subbasement_boss 48/48, a2_magma_interior 23/23, a1_robinson 12/12 bound).
 
 ## E19 additions (game camera & path natives)
 

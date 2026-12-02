@@ -94,26 +94,42 @@ pub struct SystemRecord {
 }
 
 /// Four-keyframe normalized curve over particle lifetime (36 bytes in `0x0065`).
+///
+/// Only `v0..v3` / `t1`, `t2` are used by `eval`. Three more fields are kept raw because
+/// they vary in the data but their meaning is unknown (❓, counts over all 4,173 emitters):
+/// - `head` (`+0x00`): for curves 1–5 one byte `0..=3` padded with `0xEE` (curves 4 and 5:
+///   always `3`); for curve 0 (`+0x0F8`) an `f32` instead (`1.0` in 4,019, also `2.0`, `3.0`,
+///   `1.5`, …). It may belong to the previous block rather than this one.
+/// - `extra` (`+0x1C`): `1.0` almost everywhere, but 76 distinct values in the alpha curve
+///   (e.g. `0.527` on `Fire_Pot_BaseFlame`), 24 in curve 0, 18 in curve 2.
+/// - `tail` (`+0x20`): `0` except in 22 records (curves 0–2).
 #[derive(Debug, Clone, Copy)]
 pub struct Curve4 {
+    pub head: u32,
     pub v0: f32,
     pub t1: f32,
     pub v1: f32,
     pub t2: f32,
     pub v2: f32,
     pub v3: f32,
+    pub extra: f32,
+    pub tail: u32,
 }
 
 impl Curve4 {
     pub fn from_bytes(b: &[u8]) -> Self {
-        let f = |off: usize| f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        let u = |off: usize| u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        let f = |off: usize| f32::from_bits(u(off));
         Self {
+            head: u(0),
             v0: f(4),
             t1: f(8),
             v1: f(12),
             t2: f(16),
             v2: f(20),
             v3: f(24),
+            extra: f(28),
+            tail: u(32),
         }
     }
 

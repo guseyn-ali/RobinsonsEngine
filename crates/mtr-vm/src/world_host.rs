@@ -122,6 +122,8 @@ pub enum HostAction {
         name: String,
         pos: [f32; 3],
         lod_override: Option<f32>,
+        /// Name of the actor the emitter was created from (`ParticleEmitterCreateFromActor*`).
+        actor_name: Option<String>,
     },
     ParticleEmitterActive {
         handle: u32,
@@ -2069,6 +2071,7 @@ impl Host for WorldHost {
                             name: fx,
                             pos: [x, y, z],
                             lod_override: None,
+                            actor_name: None,
                         });
                 }
                 vec![Value::Handle(handle)]
@@ -2077,11 +2080,11 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let fx = args.first().map(Value::as_str).unwrap_or_default();
                 let actor = args.get(1).map(Value::as_handle).unwrap_or(caller);
-                let pos = self
+                let (pos, actor_name) = self
                     .actors
                     .get(&actor)
-                    .map(|a| a.position)
-                    .unwrap_or([0.0; 3]);
+                    .map(|a| (a.position, Some(a.name.clone())))
+                    .unwrap_or(([0.0; 3], None));
                 let handle = self.next_particle_handle;
                 self.next_particle_handle += 1;
                 self.particle_emitters.insert(handle, (false, 0.0));
@@ -2092,6 +2095,7 @@ impl Host for WorldHost {
                             name: fx,
                             pos,
                             lod_override: None,
+                            actor_name,
                         });
                 }
                 vec![Value::Handle(handle)]

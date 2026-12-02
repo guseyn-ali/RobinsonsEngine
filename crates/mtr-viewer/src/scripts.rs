@@ -36,6 +36,7 @@ pub enum PendingParticle {
         name: String,
         pos: [f32; 3],
         lod_override: Option<f32>,
+        actor_name: Option<String>,
     },
     SetActive {
         handle: u32,
@@ -636,12 +637,14 @@ impl ScriptRuntime {
                     name,
                     pos,
                     lod_override,
+                    actor_name,
                 } => {
                     self.pending_particles.push(PendingParticle::CreateEmitter {
                         handle,
                         name,
                         pos,
                         lod_override,
+                        actor_name,
                     });
                 }
                 HostAction::ParticleEmitterActive { handle, active } => {

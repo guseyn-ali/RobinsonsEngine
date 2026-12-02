@@ -90,6 +90,9 @@ pub struct ParticleSystem {
     active_emitters: Vec<ActiveEmitter>,
     particles: Vec<LiveParticle>,
     max_particles: usize,
+    /// Script emitters bound to an existing `.AP` level emitter / newly created (for logs).
+    pub script_bound: usize,
+    pub script_created: usize,
     rng_state: u32,
 }
 
@@ -102,6 +105,8 @@ impl ParticleSystem {
             active_emitters: Vec::new(),
             particles: Vec::new(),
             max_particles: max_particles.max(1),
+            script_bound: 0,
+            script_created: 0,
             rng_state: 0x1234_5678,
         }
     }
@@ -200,6 +205,8 @@ impl ParticleSystem {
         self.effects_by_name.clear();
         self.active_emitters.clear();
         self.particles.clear();
+        self.script_bound = 0;
+        self.script_created = 0;
 
         let Some(root) = music::game_root(dbl_path) else {
             return;
@@ -271,9 +278,12 @@ impl ParticleSystem {
             let lod_override = sec
                 .get("LOD2RadiusOverride")
                 .and_then(|v| v.trim().parse::<f32>().ok());
+            // `emittercontroller.sx` deactivates the emitter at start when
+            // `ai/initialState = Off` (169 / 395 `.AP` emitter sections); no section has an
+            // `active` key.
             let active = !sec
-                .get("active")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+                .get("ai/initialState")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
             if self.add_emitter(&sec.name, em_trim, pos, lod_override, active) {
                 spawned += 1;
             }
@@ -395,13 +405,28 @@ impl ParticleSystem {
     }
 
     /// Create a script-owned emitter bound to `handle` (starts inactive until `Activate`).
+    ///
+    /// When `actor_name` names a `.AP` level emitter already loaded by `load_level`
+    /// (`emittercontroller.sx` calls `ParticleEmitterCreateFromActor(emitter_name, self)`),
+    /// the handle is bound to that emitter instead of adding a second copy; its current
+    /// on/off state is kept and the script's `Activate`/`Deactivate` calls drive it from then on.
     pub fn create_script_emitter(
         &mut self,
         handle: u32,
         effect_name: &str,
         pos: [f32; 3],
         lod_override: Option<f32>,
+        actor_name: Option<&str>,
     ) -> bool {
+        if let Some(actor) = actor_name {
+            if let Some(em) = self.active_emitters.iter_mut().find(|em| {
+                em.script_handle.is_none() && !em.one_shot && em.name.eq_ignore_ascii_case(actor)
+            }) {
+                em.script_handle = Some(handle);
+                self.script_bound += 1;
+                return true;
+            }
+        }
         let Some((emitters, emit_interval, fade_dist, mut cull_dist)) =
             self.resolve_effect_emitters(effect_name)
         else {
@@ -413,6 +438,7 @@ impl ParticleSystem {
             }
         }
         let n = emitters.len();
+        self.script_created += 1;
         self.active_emitters.push(ActiveEmitter {
             name: effect_name.to_string(),
             script_handle: Some(handle),
@@ -451,14 +477,16 @@ impl ParticleSystem {
             .retain(|em| em.script_handle != Some(handle));
     }
 
-    /// Toggle an emitter by instance name (case-insensitive).
-    pub fn set_emitter_active(&mut self, instance_name: &str, active: bool) {
-        let key = instance_name.to_ascii_lowercase();
+    /// Toggle persistent emitters by instance name (case-insensitive). Returns whether any matched.
+    pub fn set_emitter_active(&mut self, instance_name: &str, active: bool) -> bool {
+        let mut found = false;
         for em in &mut self.active_emitters {
-            if em.name.to_ascii_lowercase() == key {
+            if !em.one_shot && em.name.eq_ignore_ascii_case(instance_name) {
                 em.active = active;
+                found = true;
             }
         }
+        found
     }
 
     #[cfg(test)]
@@ -785,5 +813,32 @@ mod tests {
         let y0 = inst0[0].pos[1];
         let (_, inst1) = sys.step(0.1, [0.0, 0.0, 0.0]);
         assert!(inst1[0].pos[1] < y0);
+    }
+
+    #[test]
+    fn script_create_from_actor_binds_existing_level_emitter() {
+        let mut sys = ParticleSystem::new(10);
+        sys.active_emitters.push(ActiveEmitter {
+            name: "FX_Fire1".into(),
+            script_handle: None,
+            pos: [1.0, 2.0, 3.0],
+            emitters: Vec::new(),
+            emit_interval: 0.1,
+            fade_dist: 100.0,
+            cull_dist: 100.0,
+            timer: 0.1,
+            elapsed: 0.0,
+            active: false, // `ai/initialState = Off`
+            one_shot: false,
+            sub_fired: Vec::new(),
+        });
+        // `emittercontroller.sx`: ParticleEmitterCreateFromActor(emitter_name, self).
+        assert!(sys.create_script_emitter(7, "Fire_Pot", [0.0; 3], None, Some("fx_fire1")));
+        assert_eq!(sys.active_emitters.len(), 1, "no second copy");
+        assert_eq!(sys.active_emitters[0].script_handle, Some(7));
+        assert!(!sys.active_emitters[0].active, "keeps its initial state");
+        sys.set_script_active(7, true);
+        assert!(sys.active_emitters[0].active);
+        assert_eq!((sys.script_bound, sys.script_created), (1, 0));
     }
 }

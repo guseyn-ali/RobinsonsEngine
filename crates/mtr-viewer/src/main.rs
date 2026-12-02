@@ -382,8 +382,9 @@ fn drain_particles(sc: &mut scripts::ScriptRuntime, psys: &mut particles::Partic
                 name,
                 pos,
                 lod_override,
+                actor_name,
             } => {
-                psys.create_script_emitter(handle, &name, pos, lod_override);
+                psys.create_script_emitter(handle, &name, pos, lod_override, actor_name.as_deref());
             }
             scripts::PendingParticle::SetActive { handle, active } => {
                 psys.set_script_active(handle, active);
@@ -818,8 +819,10 @@ fn step_active_cutscene(
                 }
                 cutscene::CutEventKind::EmitterShow { name, pos } => {
                     if let Some(ps) = host.particles.as_deref_mut() {
-                        ps.set_emitter_active(name, true);
-                        ps.add_emitter(name, name, *pos, None, true);
+                        // Show an existing emitter of that name; only the first show creates it.
+                        if !ps.set_emitter_active(name, true) {
+                            ps.add_emitter(name, name, *pos, None, true);
+                        }
                     }
                 }
                 cutscene::CutEventKind::EmitterHide { name } => {
@@ -1215,6 +1218,12 @@ fn screenshot(
         psys.load_level(&cli.file, scene, &mut r);
         if let Some(s) = scripts.as_mut() {
             drain_particles(s, &mut psys);
+            if psys.script_bound + psys.script_created > 0 {
+                println!(
+                    "particles: script emitters bound to level emitters {}, created {}",
+                    psys.script_bound, psys.script_created
+                );
+            }
         }
         let sim_t = if cli.time > 0.0 {
             cli.time
