@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::commands::{self, CmdTarget, Command, EventBlock, Interactable};
+use crate::game_state::GameState;
 use crate::natives::{Confidence, Host, NativeSig, RetType};
 use crate::{ScriptWorld, Value};
 
@@ -252,7 +253,7 @@ pub struct WorldHost {
     rng_state: u64,
     pub world_name: String,
     pub avatar_handle: u32,
-    pub globals: BTreeMap<String, Value>,
+    pub game_state: GameState,
     pub params: BTreeMap<String, Value>,
     pub actors: BTreeMap<u32, ActorState>,
     pub name_to_handle: BTreeMap<String, u32>,
@@ -302,7 +303,7 @@ impl WorldHost {
             rng_state: 0x9E37_79B9_7F4A_7C15,
             world_name: world_name.into(),
             avatar_handle: 0,
-            globals: BTreeMap::new(),
+            game_state: GameState::new(),
             params: BTreeMap::new(),
             actors: BTreeMap::new(),
             name_to_handle: BTreeMap::new(),
@@ -1291,19 +1292,137 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
                 let val = args.get(1).cloned().unwrap_or(Value::Int(0));
-                self.globals.insert(key, val);
+                self.game_state.persistent_global.insert(key, val);
                 Vec::new()
             }
             "GetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
-                vec![self.globals.get(&key).cloned().unwrap_or(Value::Int(0))]
+                vec![self
+                    .game_state
+                    .persistent_global
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or(Value::Int(0))]
             }
             "UnsetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
-                self.globals.remove(&key);
+                self.game_state.persistent_global.remove(&key);
                 Vec::new()
+            }
+            "IsSetPersistentGlobalData" => {
+                self.record_call(name, ImplKind::Real);
+                let key = args.first().map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(i32::from(
+                    self.game_state.persistent_global.contains_key(&key),
+                ))]
+            }
+            "SetPersistentWorldData" => {
+                self.record_call(name, ImplKind::Real);
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let val = args.get(2).cloned().unwrap_or(Value::Int(0));
+                let world = self.world_name.clone();
+                self.game_state.set_world_data(&world, &cat, &key, val);
+                Vec::new()
+            }
+            "GetPersistentWorldData" => {
+                self.record_call(name, ImplKind::Real);
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let val = self
+                    .game_state
+                    .get_world_data(&self.world_name, &cat, &key)
+                    .cloned()
+                    .unwrap_or(Value::Int(0));
+                vec![val]
+            }
+            "AddInventory" => {
+                self.record_call(name, ImplKind::Real);
+                let item = args.get(1).map(Value::as_str).unwrap_or_default();
+                let count = args.get(2).map(Value::as_i32).unwrap_or(1);
+                self.game_state.add_inventory(&item, count);
+                Vec::new()
+            }
+            "GetInventory" => {
+                self.record_call(name, ImplKind::Real);
+                let item = args.get(1).map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(self.game_state.get_inventory(&item))]
+            }
+            "StartMission" => {
+                self.record_call(name, ImplKind::Real);
+                let actor_name = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| self.world_name.clone());
+                self.game_state.start_mission(&actor_name);
+                Vec::new()
+            }
+            "MissionTaskComplete" => {
+                self.record_call(name, ImplKind::Real);
+                let actor_name = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| self.world_name.clone());
+                self.game_state.complete_task(&actor_name);
+                Vec::new()
+            }
+            "RestoreMissionStates" => {
+                self.record_call(name, ImplKind::Real);
+                let world = self.world_name.clone();
+                self.game_state.start_mission(&world);
+                Vec::new()
+            }
+            "GetMissionState" => {
+                self.record_call(name, ImplKind::Real);
+                let m = args.first().map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(self.game_state.mission_state(&m))]
+            }
+            "GetMissionSayExt" => {
+                self.record_call(name, ImplKind::Stub);
+                vec![Value::Str(String::new())]
+            }
+            "ShowMissionMessage"
+            | "ViewUnlock"
+            | "ClearActorsForAllCollectibles"
+            | "LookUpActorsForAllCollectibles" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "GetNearestActorByMissionName" => {
+                self.record_call(name, ImplKind::Stub);
+                vec![Value::Handle(0)]
+            }
+            "GetCollectibleStateByName" => {
+                self.record_call(name, ImplKind::Real);
+                let cname = args.first().map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(i32::from(
+                    self.game_state.is_collectible_collected(&cname),
+                ))]
+            }
+            "RewardCollectibleByName" | "RewardCollectiblesForBeatingChargeBallOpponent" => {
+                self.record_call(name, ImplKind::Real);
+                let cname = args.first().map(Value::as_str).unwrap_or_default();
+                let world = self.world_name.clone();
+                self.game_state.reward_collectible(&world, &cname);
+                Vec::new()
+            }
+            "ActorCheckPersistentDeath" => {
+                self.record_call(name, ImplKind::Real);
+                let actor = args.first().map(Value::as_handle).unwrap_or(caller);
+                let aname = self
+                    .actors
+                    .get(&actor)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                let dead = self
+                    .game_state
+                    .get_world_data(&self.world_name, "persistent_death", &aname)
+                    .is_some_and(Value::as_bool);
+                vec![Value::Int(i32::from(dead))]
             }
             "ParameterSetString" | "ParmSetString" => {
                 self.record_call(name, ImplKind::Real);
@@ -2362,23 +2481,25 @@ impl Host for WorldHost {
             }
             "GetPersistentWorldSpecificData" => {
                 self.record_call(name, ImplKind::Real);
-                let key = format!(
-                    "world:{}:{}",
-                    self.world_name,
-                    args.first().map(Value::as_str).unwrap_or_default()
-                );
-                let _ = self.globals.get(&key);
-                Self::default_returns(sig)
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let idx = args.get(2).map(Value::as_i32).unwrap_or(0);
+                let val = self
+                    .game_state
+                    .get_world_specific(&self.world_name, &cat, &key, idx)
+                    .cloned()
+                    .unwrap_or(Value::Int(0));
+                vec![val]
             }
             "SetPersistentWorldSpecificData" => {
                 self.record_call(name, ImplKind::Real);
-                let key = format!(
-                    "world:{}:{}",
-                    self.world_name,
-                    args.first().map(Value::as_str).unwrap_or_default()
-                );
-                let val = args.get(1).cloned().unwrap_or(Value::Int(0));
-                self.globals.insert(key, val);
+                let cat = args.first().map(Value::as_str).unwrap_or_default();
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let idx = args.get(2).map(Value::as_i32).unwrap_or(0);
+                let val = args.get(3).cloned().unwrap_or(Value::Int(0));
+                let world = self.world_name.clone();
+                self.game_state
+                    .set_world_specific(&world, &cat, &key, idx, val);
                 Vec::new()
             }
             "IsStringNull" => {

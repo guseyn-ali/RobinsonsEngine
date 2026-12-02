@@ -1,6 +1,7 @@
 //! Cooperative bytecode VM for Meet the Robinsons `.sx` (`SLNG`) scripts.
 
 pub mod commands;
+pub mod game_state;
 pub mod natives;
 pub mod value;
 pub mod world_host;
@@ -12,6 +13,7 @@ use mtr_formats::sx_ops::{code_words, opcode_info};
 use thiserror::Error;
 
 pub use commands::{CmdTarget, Command, Interactable};
+pub use game_state::GameState;
 pub use natives::{Host, StubHost};
 pub use value::Value;
 pub use world_host::{ActorState, HostAction, ImplKind, WorldHost};

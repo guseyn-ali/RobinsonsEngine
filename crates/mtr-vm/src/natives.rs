@@ -360,7 +360,82 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             1,
             RET_INT,
             Confidence::High,
-            "pops 2 args, pushes int (delta -1)",
+            "pops (actor, item) (2), pushes count/bool (delta -1)",
+        )),
+        "AddInventory" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (actor, item, count) (3), void (delta -3)",
+        )),
+        "IsSetPersistentGlobalData" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops key (1), pushes bool (delta 0)",
+        )),
+        "SetPersistentWorldData" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (category, key, val) (3), void (delta -3)",
+        )),
+        "GetPersistentWorldData" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops (category, key) (2), pushes int (delta -1)",
+        )),
+        "SetPersistentWorldSpecificData" => Some((
+            Some(4),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (cat, key, idx, val) (4), void (delta -4)",
+        )),
+        "GetPersistentWorldSpecificData" => Some((
+            Some(3),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops (cat, key, idx) (3), pushes int (delta -2)",
+        )),
+        "MissionTaskComplete" | "ClearActorsForAllCollectibles" | "ViewUnlock" => {
+            Some((Some(0), 0, RET_NONE, Confidence::High, "void (delta 0)"))
+        }
+        "GetMissionState" | "GetCollectibleStateByName" | "ActorCheckPersistentDeath" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops 1 arg, pushes int (delta 0)",
+        )),
+        "GetMissionSayExt" => Some((
+            Some(0),
+            1,
+            RET_STR,
+            Confidence::High,
+            "returns mission sayext string (delta +1)",
+        )),
+        "GetNearestActorByMissionName" => Some((
+            Some(1),
+            1,
+            RET_HANDLE,
+            Confidence::High,
+            "pops mission name (1), pushes actor handle (delta 0)",
+        )),
+        "RewardCollectibleByName"
+        | "RewardCollectiblesForBeatingChargeBallOpponent"
+        | "ShowMissionMessage" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops 1 arg, void (delta -1)",
         )),
         "TriggerBox_ActorCount" => Some((
             Some(1),

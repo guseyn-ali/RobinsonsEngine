@@ -1210,11 +1210,9 @@ impl ScriptRuntime {
         None
     }
 
-    /// Transfers persistent globals (`SetPersistentGlobalData`) across a level transition.
+    /// Transfers persistent game state across a level transition.
     pub fn transfer_persistent_state(&mut self, prev: &ScriptRuntime) {
-        for (k, v) in &prev.host.globals {
-            self.host.globals.insert(k.clone(), v.clone());
-        }
+        self.host.game_state = prev.host.game_state.clone();
     }
 
     pub fn is_trigger_enabled(&self, t: &TriggerVolume) -> bool {
@@ -1441,17 +1439,15 @@ impl ScriptRuntime {
         self.host.interact(h)
     }
 
-    /// Prints persistent globals and nearby triggers (debug key `G`).
+    /// Prints persistent game state and nearby triggers (debug key `G`).
     pub fn dump_debug_state(&self, pos: [f32; 3]) {
         println!(
-            "=== VM Debug ({} globals, HP {:.0}/{:.0}) ===",
-            self.host.globals.len(),
+            "=== VM Debug ({}, HP {:.0}/{:.0}) ===",
+            self.host.game_state.summary_line(),
             self.player_health,
             self.player_max_health
         );
-        for (k, v) in &self.host.globals {
-            println!("  global {k} = {v}");
-        }
+        println!("{}", self.host.game_state.dump());
         println!("Nearby triggers (<= 15 m):");
         for t in &self.trigger_boxes {
             let cx = 0.5 * (t.min[0] + t.max[0]);
