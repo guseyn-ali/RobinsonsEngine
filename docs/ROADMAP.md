@@ -185,6 +185,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Inputs:** `data/inventoryInfo`, `scannerMissionInfo`, `transmogrifierInfo`, `collect.hog`,
   `mission.hog`, `scanner.hog`, `data/tables`, `playerdb.txt`, `WorldDatabase.txt`, `trackdb.txt`.
 
+### F16: Weapon / var library (`VLIB`)
+- **Status:** done (Antigravity, branch ai/E9b-gadgets-combat) · **Size:** S
+- **Touches:** `crates/mtr-formats/src/varlib.rs`, `crates/mtr-tool/src/varlib.rs`, `scripts/scan-all.sh`, `docs/formats.md`
+- **Inputs:** `data/var/weapons/weapons.lib` (`VLIB` v`0x100`, 210 records, 319 keys, 4027 fields, 37,658/37,658 bytes accounted). `mtr varlib scan` and `mtr varlib weapons` decode all 6 player weapon/upgrade definitions.
+
 ---
 
 ## Engine (viewer → game)
@@ -234,9 +239,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Verified in real levels (headless traces):** `a1_egypt` climbable ledge near `R1_PressurePlate_2` (ClimbLow onto the step, then LedgeHang → LedgePullup onto the 2.06 m dais; screenshot checked); `a2_oldtown` ClimbMedium; `a1_subbasement` PP_Vase9 pushed/pulled 1.77 m from `Blip2` (screenshot shows the vase moved), `a1_subbasement2` SodaPack1 pushed 2.0 m; `a1_robinson` `SIDLE_ENT2` sidle; sciencefair gate climb; walk-and-jump sweep over 5 levels × 8 headings with no fall out of a level that the level itself doesn't have.
 - **Open:** ladders that are objects (`Ladder1_*`, `Sand_Ladder`, `FireEscape_Ladder*`) aren't climbable yet; the only `ladder`-tagged surfaces are the sciencefair gate and fence strips; is `climbable` really the ledge marker; constants marked `// guessed` in `player.rs`; in-window feel.
 
-### E9b: Wilbur's combat & gadgets (charge ball, Havoc gloves, dodges, variants)
-- **Status:** open (animations exist; behaviour needs `wilbur.sx` / gadget logic) · **Size:** L
-- **Goal:** Charge ball, Havoc gloves, targeting/dodges, hit reactions, hamster ball, transporter cannon, monorail, digDug/mini-hamster variants.
+### E9b: Wilbur's combat & gadgets (charge ball, Havoc gloves, hits, health)
+- **Status:** done (Antigravity, branch ai/E9b-gadgets-combat; needs owner in-window check) · **Size:** L · **Depends:** F16, E9a
+- **Touches:** `crates/mtr-formats/src/varlib.rs`, `crates/mtr-vm/src/{game_state,natives,world_host,lib}.rs`, `crates/mtr-viewer/src/{combat,player,scripts,input_script,main}.rs`, `crates/mtr-tool/src/varlib.rs`
+- **Done:** `weapons.lib` (`VLIB`, F16) decoded; Charge Glove (`cb1` / charged `cb2` bounce, `J`), Havoc Glove (`hg` 1.6 m AoE, `J`), Disassembler (`disa` 2.0 m `"Disassemble"`, `J`), Scanner (`scan`), gadget cycling (`K`), target lock (`Tab`), forward-cone aim assist, wall occlusion, reactive actor filtering; `MunitionImpactActor` + `GetMunitionImpact*` + `GetHitReactParameters` + `DisassemblerFX*` stubs; Wilbur hit reactions (`REACT_HIT`/`REACT_HITBACK`/`REACT_SHOCK`/`REACT_DIE`), `SetInvulnerable` / `DamageRadius` i-frame guard, and target health deduction + `ManDown`. Verified on `a1_sciencefair` `CHARGEBALL_TRIG`, `a2_oldtown` `CB_Target`, `a1_robinson` `DiningChair11`, `a1_subbasement` `Cambot1`, and `a2_prometheus` lava death.
+- **Open:** target-relative strafe/dodge animation clips (`TARGET_*` / `TargetDodge*`), Charge-Ball minigame (`ChargeBall.sx`), hamster ball, transporter cannon, monorail, digDug/mini-hamster variants, in-window feel, and `// guessed` hitbox/timing constants in `combat.rs` / `player.rs`.
 
 ### E10: Menus and HUD
 - **Status:** blocked · **Depends:** F12, F14
@@ -328,3 +335,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **State re-entry:** compiled scripts leave a state with a plain `jmp` into another function (`damagetrigger.sx`: `GoDamage` ends `jmp Idle`). The VM kept the old state name, so a handler returning `"GoDamage"` again counted as "already there" and was dropped: Prometheus lava killed only once. A `jmp` from the main thread's base frame into another function now relabels the frame. Checked: unit test (fails without the fix), and the real `damagetrigger.sx` run in the VM with three `ActorEntered`: `Kill` 1/1/1 before, 1/2/3 after.
 - **Swinging doors** (`swingingDoor.sx`; 48 doors: 10 each in a1/a2/a3_robinson, 18 in a1_sciencefair): new natives `RotateToYVel(actor, yaw, rad/s)`, `ActorGetRotationY`, `AngleDelta`, `NormalAngle`, `Sign`. Placed objects now start with their node's yaw (`ActorState::base_yaw`); cast characters are left at 0. Swinging doors get collision that turns with the door. Use (I) → `.AP` `interactcmd` → Wilbur's `Handle_UseSwingingDoor` → door; locked pairs open on their message (`cannonroom_go`, `musicroom_go`). Checked headless on `a1_robinson` `Door_gen29`/`30`: both turn 90° in 2 s (`openAngle=90`, `duration=2`), and the collision view shows the slab across the doorway closed and turned clear after Use. `--interact` now steps 2.5 s so the swing finishes.
 - **Open / owner check:** whether a door swings *away* from Wilbur (the side test uses his position; headless tests put him on the hinge); door push animation on Wilbur; door sounds (`rotationStartSoundName`).
+
+### E24: Enemy AI, pathfinding & navmesh (`Aip*`, `UseNavMesh_*`)
+- **Status:** open · **Size:** L · **Depends:** E9b
+- **Goal:** Implement enemy patrol, pursuit, attack patterns, and navmesh queries (`Aip*`, `UseNavMesh_*`, `Ains*`) so enemies such as `antsmall.sx` and `cambot` actively navigate and fight Wilbur.

@@ -119,4 +119,5 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
 - **Which warps the real game allows** is only approximated: L follows the message chain, but whether a trigger box is physically reachable isn't checked.
 - **`.var` parameter preloading:** `ParmGet*` keys not in `.AP` (e.g. `WalkToRun`) still fall back to defaults (`~36.7%` of `ParmGet*` calls).
 - **Cutscenes:** `PlayCutScene` is logged only (needs F11).
+- **Combat & gadget natives (E9b):** `ActorIsWeaponSelectedAndVisible`, `TargetSelectActive`, `TargetRelativeModeActive`, `SetInvulnerable`, `GetMunitionImpactFourCCInt`, `GetMunitionImpactIntersection`, `GetMunitionImpactDamage`, `GetHitReactParameters`, plus logged `DisassemblerFX*` stubs (`DisassemblerFXStart`, `DisassemblerFXReset`, `DisassemblerFXSetAlpha`, `DisassemblerCrateCableHack`).
 - **Remaining `unknown` natives (`7.2%`):** mostly AI navigation (`Ains*`, `UseNavMesh_*`) and minigame-specific helpers (`CBHud*`, `DigDug*`).
