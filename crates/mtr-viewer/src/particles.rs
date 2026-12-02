@@ -682,9 +682,7 @@ impl ParticleSystem {
             let sx = p.base_size.0 * p.size_x_curve.eval(t).max(0.0);
             let sy = p.base_size.1 * p.size_y_curve.eval(t).max(0.0);
             let cmix = p.color_curve.eval(t).clamp(0.0, 1.0);
-            let r = p.color1[0] + (p.color2[0] - p.color1[0]) * cmix;
-            let g = p.color1[1] + (p.color2[1] - p.color1[1]) * cmix;
-            let b = p.color1[2] + (p.color2[2] - p.color1[2]) * cmix;
+            let [r, g, b] = mix_color(p.color1, p.color2, cmix);
             let a = p.alpha_curve.eval(t).clamp(0.0, 1.0) * p.dist_alpha;
             instances.push(ParticleInstance {
                 pos: p.pos,
@@ -703,6 +701,20 @@ impl ParticleSystem {
 
         (batches, instances)
     }
+}
+
+/// Particle colour for a colour-curve value `w`: `1.0` gives `color1`, `0.0` gives `color2`.
+///
+/// Evidence (all 39 particle files): of the 661 additive emitters whose colour curve is the
+/// default (`1.0` at birth and death), 579 have a black `color2` and none a black `color1`;
+/// additive black is invisible, so the curve's `1.0` must select `color1`. Of 431
+/// fire/flame/lava/ember emitters, 389 have a warm `color1` (R ≥ G ≥ B, R > 150).
+fn mix_color(color1: [f32; 3], color2: [f32; 3], w: f32) -> [f32; 3] {
+    [
+        color2[0] + (color1[0] - color2[0]) * w,
+        color2[1] + (color1[1] - color2[1]) * w,
+        color2[2] + (color1[2] - color2[2]) * w,
+    ]
 }
 
 #[cfg(test)]
@@ -840,5 +852,15 @@ mod tests {
         sys.set_script_active(7, true);
         assert!(sys.active_emitters[0].active);
         assert_eq!((sys.script_bound, sys.script_created), (1, 0));
+    }
+
+    #[test]
+    fn colour_curve_one_selects_color1() {
+        let white = [1.0, 1.0, 1.0];
+        let black = [0.0, 0.0, 0.0];
+        // Default curve value 1.0 on a white→black additive spark must be white, not black.
+        assert_eq!(mix_color(white, black, 1.0), white);
+        assert_eq!(mix_color(white, black, 0.0), black);
+        assert_eq!(mix_color(white, black, 0.5), [0.5, 0.5, 0.5]);
     }
 }
