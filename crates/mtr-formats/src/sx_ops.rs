@@ -886,6 +886,7 @@ mod tests {
             natives: vec![],
             functions: vec![],
             strings: vec![],
+            switch_records: vec![],
             bytes_accounted: 0,
         };
         // Balanced: push_i32 1; jz 8; push_i32 2; store_var 0; ret
@@ -969,6 +970,7 @@ mod tests {
                 code_end_word: words.len() as u32,
             }],
             strings: vec!["SWIM".to_owned()],
+            switch_records: vec![],
             bytes_accounted: 0,
         };
         let st = analyze_stack(&sx);

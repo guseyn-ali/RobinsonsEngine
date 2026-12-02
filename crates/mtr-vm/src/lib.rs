@@ -63,6 +63,7 @@ pub struct ScriptInstance {
     words: Vec<u16>,
     strings: Vec<String>,
     natives: Vec<NativeImport>,
+    switch_records: Vec<(u32, u32)>,
     func_names: BTreeMap<usize, String>,
     func_by_name: BTreeMap<String, usize>,
     pub routes: BTreeMap<String, String>,
@@ -106,6 +107,7 @@ impl ScriptInstance {
             words,
             strings: script.strings.clone(),
             natives: script.natives.clone(),
+            switch_records: script.switch_records.clone(),
             func_names,
             func_by_name,
             routes: BTreeMap::new(),
@@ -612,8 +614,26 @@ impl ScriptInstance {
                     }
                 }
                 0x002A => {
-                    self.approximate_ops += 1;
-                    let _ = self.pop(pc)?;
+                    let val = self.pop(pc)?.as_i32();
+                    let idx = w1 as usize;
+                    if let Some(&(count, default_word)) = self.switch_records.get(idx) {
+                        let start = idx + 1;
+                        let end = (start + count as usize).min(self.switch_records.len());
+                        let mut target = if default_word != u32::MAX {
+                            Some(default_word as usize)
+                        } else {
+                            None
+                        };
+                        for &(case_val, case_word) in &self.switch_records[start..end] {
+                            if case_val as i32 == val {
+                                target = Some(case_word as usize);
+                                break;
+                            }
+                        }
+                        if let Some(t) = target {
+                            self.jump_to(pc, t)?;
+                        }
+                    }
                 }
                 0x002B | 0x002C | 0x002D | 0x0031 => {
                     self.approximate_ops += 1;
@@ -810,6 +830,7 @@ mod tests {
                 code_end_word: words.len() as u32,
             }],
             strings: vec![],
+            switch_records: vec![],
             bytes_accounted: 0,
         }
     }

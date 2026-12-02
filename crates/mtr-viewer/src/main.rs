@@ -130,6 +130,18 @@ struct Cli {
     /// Disable particle emitters and rendering (byte-identical to baseline)
     #[arg(long)]
     no_particles: bool,
+    /// Teleporter destination override (Context_name, e.g. Context_DiningRoom)
+    #[arg(long)]
+    dest: Option<String>,
+    /// Grant an inventory item on startup (repeatable)
+    #[arg(long)]
+    give: Vec<String>,
+    /// Set a persistent global key=value on startup (repeatable)
+    #[arg(long = "set-global")]
+    set_global: Vec<String>,
+    /// Mark a mission task complete on startup (repeatable)
+    #[arg(long = "mission-complete")]
+    mission_complete: Vec<String>,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -399,6 +411,31 @@ fn drain_particles(sc: &mut scripts::ScriptRuntime, psys: &mut particles::Partic
     }
 }
 
+fn apply_cli_game_state(cli: &Cli, sc: &mut scripts::ScriptRuntime) {
+    sc.host.teleporter_dest_override = cli.dest.clone();
+    for item in &cli.give {
+        sc.host.game_state.add_inventory(item, 1);
+    }
+    for kv in &cli.set_global {
+        if let Some((k, v)) = kv.split_once('=') {
+            let val = if let Ok(i) = v.trim().parse::<i32>() {
+                mtr_vm::Value::Int(i)
+            } else if let Ok(f) = v.trim().parse::<f32>() {
+                mtr_vm::Value::Float(f)
+            } else {
+                mtr_vm::Value::Str(v.trim().to_string())
+            };
+            sc.host
+                .game_state
+                .persistent_global
+                .insert(k.trim().to_string(), val);
+        }
+    }
+    for task in &cli.mission_complete {
+        sc.host.game_state.complete_task(task);
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let dbl =
@@ -471,13 +508,17 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    if let Some(s) = scripts.as_mut() {
+        apply_cli_game_state(&cli, s);
+    }
 
     if let Some(out) = &cli.screenshot {
         if let Some(s) = scripts.as_mut() {
             let frames = (cli.time.max(1.0) * 30.0).round() as usize;
             let ppos = play.as_ref().map(|p| p.player.pos.to_array());
             for f in 0..=frames {
-                s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut cast);
+                let pos_arg = if f < 15 { None } else { ppos };
+                s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, pos_arg, &mut cast);
             }
             if let Some(m) = &cli.send_msg {
                 println!("debug: sending {m:?} to all");
@@ -661,6 +702,9 @@ fn load_level_bundle(
     } else {
         None
     };
+    if let Some(s) = scripts.as_mut() {
+        apply_cli_game_state(&cli, s);
+    }
     if let (Some(prev), Some(next)) = (prev_scripts, scripts.as_mut()) {
         next.transfer_persistent_state(prev);
     }
@@ -1157,6 +1201,7 @@ fn screenshot(
         }
         drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
+        println!("{}", s.host.game_state.summary_line());
         if sfx.resolved_calls + sfx.unresolved_calls + sfx.empty_calls > 0 {
             println!(
                 "sfx: {} resolved, {} unresolved, {} empty skipped ({} in banks)",
@@ -1538,6 +1583,11 @@ impl ApplicationHandler for App {
                                 .map(|p| p.player.pos.to_array())
                                 .unwrap_or_else(|| s.camera.pos.to_array());
                             sc.dump_debug_state(pos);
+                        }
+                    }
+                    KeyCode::F7 => {
+                        if let Some(sc) = self.scripts.as_ref() {
+                            println!("{}", sc.host.game_state.dump());
                         }
                     }
                     // The window title follows on the next redraw.

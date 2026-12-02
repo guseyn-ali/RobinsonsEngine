@@ -67,10 +67,14 @@ fn linear(c: f32) -> f32 {
 }
 
 fn read(dir: &Path, name: &str) -> Option<VarFile> {
-    let path = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
-    })?;
+    let path = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        })?;
     Some(VarFile::parse(&std::fs::read_to_string(path).ok()?))
 }
 

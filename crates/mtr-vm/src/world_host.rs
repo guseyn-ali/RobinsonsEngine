@@ -278,7 +278,9 @@ pub struct WorldHost {
     message_serial: u64,
     teleporter_actor: Option<u32>,
     teleporter_selected: i32,
-    teleporter_items: Vec<(i32, bool)>,
+    teleporter_items: Vec<(String, i32, bool)>,
+    pub teleporter_dest_override: Option<String>,
+    active_screen: Option<(String, u8)>,
     pub paths: Vec<mtr_formats::campath::PathSpline>,
     pub path_followers: BTreeMap<u32, PathFollowerState>,
     pub camera_eye: [f32; 3],
@@ -324,6 +326,8 @@ impl WorldHost {
             teleporter_actor: None,
             teleporter_selected: 0,
             teleporter_items: Vec::new(),
+            teleporter_dest_override: None,
+            active_screen: None,
             paths: Vec::new(),
             path_followers: BTreeMap::new(),
             camera_eye: [0.0, 2.0, -3.5],
@@ -854,6 +858,12 @@ impl WorldHost {
             self.last_dt = dt;
         }
         self.time += dt;
+        if let Some((_, ref mut frames)) = self.active_screen {
+            *frames = frames.saturating_sub(1);
+            if *frames == 0 {
+                self.active_screen = None;
+            }
+        }
         if dt <= 0.0 {
             return;
         }
@@ -1125,6 +1135,26 @@ impl WorldHost {
                     msg,
                     data,
                 } => {
+                    if msg == "Teleport" && target == self.avatar_handle {
+                        if let Value::Handle(dest_h) = data {
+                            if let Some((pos, yaw)) =
+                                self.actors.get(&dest_h).map(|a| (a.position, a.rot[1]))
+                            {
+                                if let Some(a) = self.actors.get_mut(&target) {
+                                    a.position = pos;
+                                    a.rot[1] = yaw;
+                                    a.facing = [yaw.sin(), 0.0, yaw.cos()];
+                                }
+                                external.push(HostAction::TeleportAvatar { pos, yaw });
+                                world.send_to_actor(
+                                    sender,
+                                    target,
+                                    "TeleportComplete".to_owned(),
+                                    Value::Int(0),
+                                );
+                            }
+                        }
+                    }
                     world.send_to_actor(target, sender, msg, data);
                 }
                 HostAction::SendToAll { sender, msg, data } => {
@@ -2050,9 +2080,9 @@ impl Host for WorldHost {
             }
             "SendMessageToActor" => {
                 self.record_call(name, ImplKind::Real);
-                let target = args.first().map(Value::as_handle).unwrap_or(0);
-                let msg = args.get(1).map(Value::as_str).unwrap_or_default();
-                let data = args.get(2).cloned().unwrap_or(Value::Int(0));
+                let msg = args.first().map(Value::as_str).unwrap_or_default();
+                let data = args.get(1).cloned().unwrap_or(Value::Int(0));
+                let target = args.get(2).map(Value::as_handle).unwrap_or(0);
                 self.pending_actions.push(HostAction::SendToActor {
                     target,
                     sender: caller,
@@ -2517,6 +2547,24 @@ impl Host for WorldHost {
                 let s = args.first().map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(i32::from(s.is_empty()))]
             }
+            "atoi" => {
+                self.record_call(name, ImplKind::Real);
+                let s = args.first().map(Value::as_str).unwrap_or_default();
+                let off = args.get(1).map(Value::as_i32).unwrap_or(0).max(0) as usize;
+                let n = s
+                    .get(off..)
+                    .map(|sub| {
+                        let t = sub.trim_start();
+                        let end = t
+                            .char_indices()
+                            .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+')))
+                            .last()
+                            .map_or(0, |(i, c)| i + c.len_utf8());
+                        t[..end].parse::<i32>().unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                vec![Value::Int(n)]
+            }
             "ParmExists" => {
                 self.record_call(name, ImplKind::Real);
                 let key = normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
@@ -2672,9 +2720,10 @@ impl Host for WorldHost {
             }
             "TeleporterMenu_AddItem" => {
                 self.record_call(name, ImplKind::Real);
+                let label = args.get(1).map(Value::as_str).unwrap_or_default();
                 let id = args.get(2).map(Value::as_i32).unwrap_or(1);
                 let enabled = args.get(4).is_none_or(Value::as_bool);
-                self.teleporter_items.push((id, enabled));
+                self.teleporter_items.push((label, id, enabled));
                 Vec::new()
             }
             "TeleporterMenu_SelectItem" => {
@@ -2694,22 +2743,50 @@ impl Host for WorldHost {
                     || screen.to_ascii_lowercase().contains("teleport"))
                     && !self.teleporter_items.is_empty()
                 {
-                    let pick_id = self
-                        .teleporter_items
-                        .iter()
-                        .find(|(_, en)| *en)
-                        .or_else(|| self.teleporter_items.first())
-                        .map(|(id, _)| *id)
-                        .unwrap_or(1);
-                    let target = self.teleporter_actor.unwrap_or(caller);
-                    self.pending_actions.push(HostAction::SendToActor {
-                        target,
-                        sender: caller,
-                        msg: "TeleporterMenuFinished".to_owned(),
-                        data: Value::Int(pick_id),
-                    });
+                    let pick = if let Some(ref wanted) = self.teleporter_dest_override {
+                        if let Some((_, id, en)) = self
+                            .teleporter_items
+                            .iter()
+                            .find(|(lbl, _, _)| lbl.eq_ignore_ascii_case(wanted))
+                        {
+                            if *en {
+                                Some(*id)
+                            } else {
+                                eprintln!("teleporter: destination {wanted:?} is locked");
+                                None
+                            }
+                        } else {
+                            eprintln!("teleporter: destination {wanted:?} not in menu");
+                            None
+                        }
+                    } else {
+                        self.teleporter_items
+                            .iter()
+                            .find(|(_, _, en)| *en)
+                            .or_else(|| self.teleporter_items.first())
+                            .map(|(_, id, _)| *id)
+                    };
+                    if let Some(pick_id) = pick {
+                        let target = self.teleporter_actor.unwrap_or(caller);
+                        self.active_screen = Some((screen, 2));
+                        self.pending_actions.push(HostAction::SendToActor {
+                            target,
+                            sender: caller,
+                            msg: "TeleporterMenuFinished".to_owned(),
+                            data: Value::Int(pick_id),
+                        });
+                    }
                 }
                 Vec::new()
+            }
+            "FrontEnd_IsScreenActiveScreen" => {
+                self.record_call(name, ImplKind::Real);
+                let screen = args.first().map(Value::as_str).unwrap_or_default();
+                let active = self
+                    .active_screen
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.eq_ignore_ascii_case(&screen));
+                vec![Value::Int(i32::from(active))]
             }
             "Speak" => {
                 self.record_call(name, ImplKind::Real);

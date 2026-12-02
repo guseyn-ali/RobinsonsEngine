@@ -538,6 +538,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "pops 1 arg, pushes int/bool (delta 0)",
         )),
+        "atoi" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::High,
+            "pops (str, offset) (2), pushes i32 (delta -1)",
+        )),
         "FindClosestActor" | "FindInstanceByName" => Some((
             Some(1),
             1,

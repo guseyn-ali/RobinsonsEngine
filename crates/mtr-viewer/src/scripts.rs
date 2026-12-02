@@ -420,7 +420,8 @@ impl ScriptRuntime {
                 }
             }
             for t in &mut self.trigger_boxes {
-                let now_inside = t.contains(pos) || forced == Some(t.handle);
+                let torso = [pos[0], pos[1] + 0.8, pos[2]];
+                let now_inside = t.contains(pos) || t.contains(torso) || forced == Some(t.handle);
                 if now_inside {
                     self.host.trigger_occupants.insert(t.handle, vec![avatar]);
                 } else {
