@@ -33,12 +33,42 @@ const LEDGE_DROP_COOLDOWN: f32 = 0.35; // guessed
 const LEDGE_GRAB_SETTLE: f32 = 0.15; // guessed
 const LEDGE_PULLUP_TIME: f32 = 170.0 / 300.0; // data: wilbur.mdb clip 30 edge_hangpullup end=170 @ 300 ticks/s
 
+// --- Climb constants ---
+const CLIMB_LOW_MAX_H: f32 = 1.60; // data: wilbur.mdb clip 115 1-60mLedgeclimb
+const CLIMB_MED_MAX_H: f32 = 2.00; // data: wilbur.mdb clip 116 _2-0mLedgeclimb
+const CLIMB_HIGH_MAX_H: f32 = 2.50; // data: wilbur.mdb clip 117 _2-5mLedgeclimb
+const CLIMB_LOW_TIME: f32 = 210.0 / 300.0; // data: wilbur.mdb clip 115 end=210 @ 300 ticks/s
+const CLIMB_MED_TIME: f32 = 280.0 / 300.0; // data: wilbur.mdb clip 116 end=280 @ 300 ticks/s
+const CLIMB_HIGH_TIME: f32 = 290.0 / 300.0; // data: wilbur.mdb clip 117 end=290 @ 300 ticks/s
+
 /// Height band for obstacle vault/clamber (`ClimbLow`, `ClimbMedium`, `ClimbHigh` in `wilbur.sx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClimbBand {
     Low,
     Medium,
     High,
+}
+
+impl ClimbBand {
+    pub fn from_height(dy: f32) -> Option<Self> {
+        if dy <= STEP + 0.05 || dy > CLIMB_HIGH_MAX_H {
+            None
+        } else if dy <= CLIMB_LOW_MAX_H {
+            Some(ClimbBand::Low)
+        } else if dy <= CLIMB_MED_MAX_H {
+            Some(ClimbBand::Medium)
+        } else {
+            Some(ClimbBand::High)
+        }
+    }
+
+    pub fn duration(self) -> f32 {
+        match self {
+            ClimbBand::Low => CLIMB_LOW_TIME,
+            ClimbBand::Medium => CLIMB_MED_TIME,
+            ClimbBand::High => CLIMB_HIGH_TIME,
+        }
+    }
 }
 
 /// High-level traversal state machine, mirroring `wilbur.sx` states.
@@ -312,7 +342,11 @@ impl Player {
                 return;
             }
             PlayerState::LedgePullup => {
-                self.update_ledge_pullup(dt);
+                self.update_pullup_motion(dt, LEDGE_PULLUP_TIME);
+                return;
+            }
+            PlayerState::Climb(band) => {
+                self.update_pullup_motion(dt, band.duration());
                 return;
             }
             _ => {}
@@ -346,8 +380,30 @@ impl Player {
             self.facing += diff.clamp(-TURN_RATE * dt, TURN_RATE * dt);
         }
 
-        // Vertical: jump, fall, land.
+        // Vertical: jump, climb obstacle, fall, land.
         if self.on_ground && intent.jump {
+            if dir.length() > 0.1 {
+                if let Some((_, wall_n, top_pt)) = probe_ledge_range(
+                    self.pos,
+                    dir.normalize(),
+                    world,
+                    STEP + 0.05,
+                    CLIMB_HIGH_MAX_H,
+                    &[0.5, 1.0, 1.6],
+                ) {
+                    if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y) {
+                        self.state = PlayerState::Climb(band);
+                        self.state_timer = band.duration();
+                        self.pullup_start = self.pos;
+                        self.pullup_end = top_pt;
+                        self.facing = (-wall_n.x).atan2(-wall_n.z);
+                        self.vel_y = 0.0;
+                        self.speed = 0.0;
+                        self.on_ground = false;
+                        return;
+                    }
+                }
+            }
             self.vel_y = JUMP_SPEED;
             self.on_ground = false;
         }
@@ -460,9 +516,9 @@ impl Player {
         self.speed = 0.0;
     }
 
-    fn update_ledge_pullup(&mut self, dt: f32) {
+    fn update_pullup_motion(&mut self, dt: f32, total_dur: f32) {
         self.state_timer -= dt;
-        let t = (1.0 - (self.state_timer / LEDGE_PULLUP_TIME)).clamp(0.0, 1.0);
+        let t = (1.0 - (self.state_timer / total_dur)).clamp(0.0, 1.0);
         // Rise vertically first, then move onto the ledge top.
         let y_t = (t * 1.5).min(1.0);
         let xz_t = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
@@ -519,12 +575,30 @@ impl Player {
 /// Probes for a grabbable ledge in front of `pos` along horizontal `forward`.
 /// Returns `(wall_hit_point, wall_outward_normal, top_stand_point)`.
 fn probe_ledge(pos: Vec3, forward: Vec3, world: &CollisionWorld) -> Option<(Vec3, Vec3, Vec3)> {
+    probe_ledge_range(
+        pos,
+        forward,
+        world,
+        LEDGE_MIN_GRAB_HEIGHT,
+        LEDGE_MAX_GRAB_HEIGHT,
+        &[1.0, 1.4, 1.8],
+    )
+}
+
+fn probe_ledge_range(
+    pos: Vec3,
+    forward: Vec3,
+    world: &CollisionWorld,
+    min_dy: f32,
+    max_dy: f32,
+    probe_ys: &[f32],
+) -> Option<(Vec3, Vec3, Vec3)> {
     let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
     if fwd.length_squared() < 0.5 {
         return None;
     }
     let mut best: Option<(f32, Vec3, Vec3)> = None;
-    for probe_y in [1.0, 1.4, 1.8] {
+    for &probe_y in probe_ys {
         let from = pos + Vec3::Y * probe_y;
         let to = from + fwd * LEDGE_REACH_FWD;
         if let Some((t, tri)) = world.ray_hit(from, to) {
@@ -539,14 +613,10 @@ fn probe_ledge(pos: Vec3, forward: Vec3, world: &CollisionWorld) -> Option<(Vec3
     let (_, wall_pt, wall_n) = best?;
     let top_x = wall_pt.x - wall_n.x * 0.35;
     let top_z = wall_pt.z - wall_n.z * 0.35;
-    let probe_top = Vec3::new(top_x, pos.y + LEDGE_MAX_GRAB_HEIGHT, top_z);
-    let (top_y, _) = world.floor(
-        probe_top,
-        0.3,
-        LEDGE_MAX_GRAB_HEIGHT - LEDGE_MIN_GRAB_HEIGHT,
-    )?;
+    let probe_top = Vec3::new(top_x, pos.y + max_dy, top_z);
+    let (top_y, _) = world.floor(probe_top, 0.3, max_dy - min_dy)?;
     let dy = top_y - pos.y;
-    if !(LEDGE_MIN_GRAB_HEIGHT..=LEDGE_MAX_GRAB_HEIGHT).contains(&dy) {
+    if !(min_dy..=max_dy).contains(&dy) {
         return None;
     }
     // Check that space above the ledge top is clear for Wilbur's body, and the edge isn't walled off.
@@ -796,7 +866,7 @@ mod tests {
 
     #[test]
     fn grabs_ledge_and_pulls_up() {
-        let w = ledge_world(-4.0, 4.0, 2.0, 2.5, None);
+        let w = ledge_world(-4.0, 4.0, 2.0, 2.7, None);
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
         p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
@@ -806,7 +876,7 @@ mod tests {
         // Wait out settle then pull up by pressing forward.
         run_for(&mut p, &w, 0.9, walk(Vec3::Z));
         assert_eq!(p.state, PlayerState::Ground);
-        assert!(p.on_ground && (p.pos.y - 2.5).abs() < 1e-3 && p.pos.z > 2.0, "pulled up: {}", p.pos);
+        assert!(p.on_ground && (p.pos.y - 2.7).abs() < 1e-3 && p.pos.z > 2.0, "pulled up: {}", p.pos);
     }
 
     #[test]
@@ -832,7 +902,7 @@ mod tests {
 
     #[test]
     fn shimmies_along_ledge_and_stops_at_end() {
-        let w = ledge_world(-1.5, 1.5, 2.0, 2.5, None);
+        let w = ledge_world(-1.5, 1.5, 2.0, 2.7, None);
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
         p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
@@ -846,7 +916,7 @@ mod tests {
 
     #[test]
     fn drops_from_ledge_on_back_input() {
-        let w = ledge_world(-4.0, 4.0, 2.0, 2.5, None);
+        let w = ledge_world(-4.0, 4.0, 2.0, 2.7, None);
         let mut p = Player::new(Vec3::new(0.0, 0.0, 1.3), 0.0);
         p.settle(&w);
         p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
@@ -856,5 +926,27 @@ mod tests {
         run_for(&mut p, &w, 0.8, walk(Vec3::NEG_Z));
         assert_eq!(p.state, PlayerState::Ground);
         assert!((p.pos.y - 0.0).abs() < 1e-3 && p.pos.z < 2.0);
+    }
+
+    #[test]
+    fn climbs_low_medium_high_obstacles() {
+        for (h, expected_band) in [
+            (1.1, ClimbBand::Low),
+            (1.85, ClimbBand::Medium),
+            (2.35, ClimbBand::High),
+        ] {
+            let w = ledge_world(-4.0, 4.0, 2.0, h, None);
+            let mut p = Player::new(Vec3::new(0.0, 0.0, 1.5), 0.0);
+            p.settle(&w);
+            p.update(DT, Intent { direction: Vec3::Z, run: false, jump: true }, &w);
+            assert_eq!(p.state, PlayerState::Climb(expected_band), "height {h}");
+            run_for(&mut p, &w, 1.2, Intent::default());
+            assert_eq!(p.state, PlayerState::Ground);
+            assert!(
+                p.on_ground && (p.pos.y - h).abs() < 1e-3 && p.pos.z > 2.0,
+                "climbed {h}m: {}",
+                p.pos
+            );
+        }
     }
 }
