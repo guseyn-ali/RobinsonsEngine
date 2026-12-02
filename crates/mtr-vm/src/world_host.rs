@@ -45,7 +45,11 @@ pub struct ActorState {
     pub vel: [f32; 3],
     pub vel_gravity: f32,
     pub vel_relative: bool,
+    /// Rotation relative to the placed pose (radians; what the renderer applies about the
+    /// actor's base position). `rot[1]` is added to [`Self::base_yaw`] for world yaw.
     pub rot: [f32; 3],
+    /// World yaw of the placed pose (from the `0x60` node matrix); 0 for actors without one.
+    pub base_yaw: f32,
     pub ang_vel: [f32; 3],
     pub rot_target: Option<([f32; 3], [f32; 3], f32, f32)>,
     pub slave_to: Option<SlaveLink>,
@@ -71,6 +75,7 @@ impl ActorState {
             vel_gravity: 0.0,
             vel_relative: false,
             rot: [0.0; 3],
+            base_yaw: 0.0,
             ang_vel: [0.0; 3],
             rot_target: None,
             slave_to: None,
@@ -942,7 +947,8 @@ impl WorldHost {
                     start_r[1] + (end_r[1] - start_r[1]) * t,
                     start_r[2] + (end_r[2] - start_r[2]) * t,
                 ];
-                actor.facing = [actor.rot[1].sin(), 0.0, actor.rot[1].cos()];
+                let yaw = actor.base_yaw + actor.rot[1];
+                actor.facing = [yaw.sin(), 0.0, yaw.cos()];
                 self.pending_actions.push(HostAction::ActorRotated {
                     actor: handle,
                     rot: actor.rot,
@@ -959,7 +965,8 @@ impl WorldHost {
                 actor.rot[0] += actor.ang_vel[0] * dt;
                 actor.rot[1] += actor.ang_vel[1] * dt;
                 actor.rot[2] += actor.ang_vel[2] * dt;
-                actor.facing = [actor.rot[1].sin(), 0.0, actor.rot[1].cos()];
+                let yaw = actor.base_yaw + actor.rot[1];
+                actor.facing = [yaw.sin(), 0.0, yaw.cos()];
                 self.pending_actions.push(HostAction::ActorRotated {
                     actor: handle,
                     rot: actor.rot,
@@ -1322,6 +1329,58 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let v = read_vec3(args, 0);
                 vec![Value::Float(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])]
+            }
+            "ActorGetRotationY" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let yaw = self
+                    .actors
+                    .get(&h)
+                    .map_or(0.0, |a| wrap_angle(a.base_yaw + a.rot[1]));
+                vec![Value::Float(yaw)]
+            }
+            "AngleDelta" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let b = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Float(wrap_angle(a - b))]
+            }
+            "NormalAngle" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Float(wrap_angle(a))]
+            }
+            "Sign" => {
+                self.record_call(name, ImplKind::Real);
+                let v = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let s = if v > 0.0 {
+                    1.0
+                } else if v < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                vec![Value::Float(s)]
+            }
+            // swingingDoor.sx: RotateToYVel(self, world yaw, rad/s) turns the door the short
+            // way round to that yaw at that angular speed.
+            "RotateToYVel" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let yaw = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let speed = args.get(2).map(Value::as_f32).unwrap_or(0.0).abs();
+                if let Some(a) = self.actors.get_mut(&h) {
+                    let diff = wrap_angle(yaw - (a.base_yaw + a.rot[1]));
+                    let end = [a.rot[0], a.rot[1] + diff, a.rot[2]];
+                    let dur = if speed > 1e-6 {
+                        diff.abs() / speed
+                    } else {
+                        0.0
+                    };
+                    a.ang_vel = [0.0; 3];
+                    a.rot_target = Some((a.rot, end, 0.0, dur));
+                }
+                Vec::new()
             }
             "Vector3DotProduct" => {
                 self.record_call(name, ImplKind::Real);
@@ -2933,6 +2992,16 @@ pub fn format_sprintf(fmt: &str, args: &[Value]) -> String {
         }
     }
     out
+}
+
+/// Wraps an angle to (-π, π].
+fn wrap_angle(a: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let mut r = a.rem_euclid(tau);
+    if r > std::f32::consts::PI {
+        r -= tau;
+    }
+    r
 }
 
 fn normalize_param_key(key: &str) -> String {

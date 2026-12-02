@@ -276,6 +276,14 @@ impl ScriptRuntime {
         if let Ok(ap_text) = std::fs::read_to_string(&ap_path) {
             if let Ok(ap) = ApFile::parse(&ap_text) {
                 for sec in &ap.sections {
+                    // Swinging doors block until they swing open (swingingDoor.sx rotates
+                    // the door; the level collision 0x280 has no door).
+                    if sec.entries.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("ai")
+                            && v.trim().eq_ignore_ascii_case("swingingDoor.sx")
+                    }) {
+                        collision_actors.insert(sec.name.to_ascii_lowercase());
+                    }
                     for (k, v) in &sec.entries {
                         let kl = k.to_ascii_lowercase();
                         if kl.ends_with("/commandtype")
@@ -357,6 +365,27 @@ impl ScriptRuntime {
             sx_cache.len(),
             host.actors.len()
         );
+
+        // Placed objects start facing their node's yaw, so world-yaw natives
+        // (`ActorGetRotationY`, `RotateToYVel`, side vectors) see the real orientation.
+        // Cast characters keep yaw 0: their `rot` is already an absolute facing.
+        let cast_nodes: HashSet<String> =
+            cast.iter().map(|c| c.node.to_ascii_lowercase()).collect();
+        for (name, _, yaw) in &scene.node_positions {
+            let lower = name.to_ascii_lowercase();
+            if cast_nodes.contains(&lower) {
+                continue;
+            }
+            if let Some(a) = host
+                .name_to_handle
+                .get(&lower)
+                .copied()
+                .and_then(|h| host.actors.get_mut(&h))
+            {
+                a.base_yaw = *yaw;
+                a.facing = [yaw.sin(), 0.0, yaw.cos()];
+            }
+        }
 
         let spawn_pos = scene
             .node_positions
