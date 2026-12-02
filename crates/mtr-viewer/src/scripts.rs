@@ -1523,11 +1523,25 @@ impl ScriptRuntime {
         )
     }
 
-    /// Collects active non-avatar actors as projectile/gadget hit targets.
+    /// Collects active gadget-reactive actors (those handling `MunitionImpactActor` /
+    /// `Disassemble` or marked `propTargetable`) as projectile/gadget hit targets.
     pub fn collect_hit_targets(&self, scene: &scene::Scene) -> Vec<crate::combat::HitTarget> {
+        let mut reactive = std::collections::HashSet::new();
+        for inst in &self.world.instances {
+            if inst.handles_message("MunitionImpactActor") || inst.handles_message("Disassemble") {
+                reactive.insert(inst.self_handle);
+            }
+        }
         let mut out = Vec::new();
         for (&handle, actor) in &self.host.actors {
-            if handle == 0 || handle == self.host.avatar_handle || actor.hidden || actor.dead {
+            if handle == 0 || handle == self.host.avatar_handle || actor.dead || !actor.active {
+                continue;
+            }
+            let targetable = actor
+                .params
+                .get("propTargetable")
+                .is_some_and(mtr_vm::Value::as_bool);
+            if !reactive.contains(&handle) && !targetable {
                 continue;
             }
             let pos = glam::Vec3::from(actor.position);
@@ -1540,6 +1554,12 @@ impl ScriptRuntime {
                     let hi = glam::Vec3::from(*hi);
                     let center = (lo + hi) * 0.5;
                     (center.distance_squared(pos) < 4.0).then_some((lo, hi))
+                })
+                .or_else(|| {
+                    self.trigger_boxes
+                        .iter()
+                        .find(|tb| tb.handle == handle)
+                        .map(|tb| (glam::Vec3::from(tb.min), glam::Vec3::from(tb.max)))
                 });
             out.push(crate::combat::HitTarget {
                 handle,
@@ -1566,6 +1586,15 @@ impl ScriptRuntime {
                     particle,
                     sound,
                 } => {
+                    let name = self
+                        .host
+                        .actors
+                        .get(target)
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("?");
+                    println!(
+                        "combat: MunitionImpactActor({four_cc}) -> {name} (#{target}) dmg={damage}"
+                    );
                     let id = self.host.record_munition_impact(
                         mtr_vm::world_host::MunitionImpact {
                             four_cc: (*four_cc).to_string(),
@@ -1619,6 +1648,13 @@ impl ScriptRuntime {
                     particle,
                     sound,
                 } => {
+                    let name = self
+                        .host
+                        .actors
+                        .get(target)
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("?");
+                    println!("combat: {msg} -> {name} (#{target})");
                     self.world.send_to_actor(
                         *target,
                         avatar,

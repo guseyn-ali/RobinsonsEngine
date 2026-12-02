@@ -1165,17 +1165,17 @@ fn screenshot(
                 intent_from_keys(&keys, &cam)
             };
             p.step(dt, intent);
+            let targets = scripts
+                .as_ref()
+                .map(|s| s.collect_hit_targets(scene))
+                .unwrap_or_default();
             if let Some(fire) = p.player.take_fired() {
                 let owner = scripts.as_ref().map_or(0, |s| s.host.avatar_handle);
                 let upgraded = scripts
                     .as_ref()
                     .is_some_and(|s| s.host.game_state.cball_upgraded);
-                combat.fire(fire, owner, upgraded);
+                combat.fire_aimed(fire, owner, upgraded, &targets, &p.world, p.player.target_locked);
             }
-            let targets = scripts
-                .as_ref()
-                .map(|s| s.collect_hit_targets(scene))
-                .unwrap_or_default();
             let hits = combat.step(dt, &p.world, &targets);
             if !hits.is_empty() {
                 if let Some(s) = scripts.as_mut() {
@@ -1907,6 +1907,11 @@ impl ApplicationHandler for App {
                             intent_from_keys(&s.keys, &s.camera)
                         };
                         p.step(dt, intent);
+                        let targets = self
+                            .scripts
+                            .as_ref()
+                            .map(|sc| sc.collect_hit_targets(&self.scene))
+                            .unwrap_or_default();
                         if let Some(fire) = p.player.take_fired() {
                             let owner = self
                                 .scripts
@@ -1916,13 +1921,15 @@ impl ApplicationHandler for App {
                                 .scripts
                                 .as_ref()
                                 .is_some_and(|sc| sc.host.game_state.cball_upgraded);
-                            self.combat.fire(fire, owner, upgraded);
+                            self.combat.fire_aimed(
+                                fire,
+                                owner,
+                                upgraded,
+                                &targets,
+                                &p.world,
+                                p.player.target_locked,
+                            );
                         }
-                        let targets = self
-                            .scripts
-                            .as_ref()
-                            .map(|sc| sc.collect_hit_targets(&self.scene))
-                            .unwrap_or_default();
                         let hits = self.combat.step(dt, &p.world, &targets);
                         if !hits.is_empty() {
                             if let Some(sc) = self.scripts.as_mut() {

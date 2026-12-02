@@ -78,6 +78,59 @@ pub struct CombatSystem {
 }
 
 impl CombatSystem {
+    /// Fires a gadget with forward-cone (or target-locked) vertical/horizontal aim assist
+    /// toward unoccluded hit targets.
+    pub fn fire_aimed(
+        &mut self,
+        mut fire: GadgetFire,
+        owner: u32,
+        upgraded: bool,
+        targets: &[HitTarget],
+        world: &CollisionWorld,
+        target_locked: bool,
+    ) {
+        if fire.kind != GadgetKind::HavocGlove {
+            let fwd_xz = Vec3::new(fire.dir.x, 0.0, fire.dir.z).normalize_or_zero();
+            let min_dot = if target_locked { 0.5 } else { 0.85 };
+            let mut best_score = 0.0f32;
+            let mut best_center = None;
+            for tgt in targets {
+                if tgt.handle == owner {
+                    continue;
+                }
+                let center = tgt
+                    .bounds
+                    .map(|(lo, hi)| (lo + hi) * 0.5)
+                    .unwrap_or(tgt.pos + Vec3::Y * 0.7);
+                let delta = center - fire.origin;
+                let dist = delta.length();
+                if dist < 0.05 || dist > 25.0 {
+                    continue;
+                }
+                let to_xz = Vec3::new(delta.x, 0.0, delta.z).normalize_or_zero();
+                let dot = to_xz.dot(fwd_xz);
+                if dot < min_dot {
+                    continue;
+                }
+                if let Some((wt, _)) = world.ray_hit(fire.origin, center) {
+                    let front_t = ray_hits_target(fire.origin, center, tgt).unwrap_or(dist);
+                    if wt + 0.05 < front_t {
+                        continue;
+                    }
+                }
+                let score = dot / (1.0 + 0.1 * dist);
+                if score > best_score {
+                    best_score = score;
+                    best_center = Some(center);
+                }
+            }
+            if let Some(center) = best_center {
+                fire.dir = (center - fire.origin).normalize_or_zero();
+            }
+        }
+        self.fire(fire, owner, upgraded);
+    }
+
     pub fn fire(&mut self, fire: GadgetFire, owner: u32, upgraded: bool) {
         let dir = fire.dir.normalize_or_zero();
         match fire.kind {
