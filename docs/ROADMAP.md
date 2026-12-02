@@ -128,7 +128,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done:** 29/29 `.dba` banks scan & decode 16-bit PCM (checked by ear by the owner: exported `metal_explode` (A1_SubBasement), `ant_glass_land` and `dahit` (Characters) play the sounds their names describe, at the right speed); 24/24 `0x600` & 21/21 `0x601` chunks scan with 0 problems.
 
 ### F8: Collision extras
-- **Status:** open · **Size:** M
+- **Status:** open (triangle `tag` bitfield decoded in E9a: bits 24–31 axis bucket, bits 16–23 `SurfType.tbl` index, bits 0–15 RGB565 colour; `0x281`, `0x284`, spatial tree still open) · **Size:** M
 - **Touches:** `formats/src/collision.rs`, `tool` (world group)
 - **Goal:** the per-object spatial tree, the triangle tag's surface types (6 values), the
   `0x281` chunk, and the convex hulls in `0x284`.
@@ -226,9 +226,14 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 ### E8: Game camera
 - **Status:** needs owner check (implemented in E19; play feel, camera volumes, and shake need in-window check) · **Depends:** F4 · **Size:** M
 
-### E9: Wilbur's moves: ledge grab, climbing, charge ball, Havoc gloves
-- **Status:** open (animations exist; behaviour needs F2 to match the game) · **Size:** XL
-- **Touches:** `viewer/src/player.rs`, `play.rs`
+### E9a: Wilbur's traversal moves (ledges, ladders, climbs, sidle, push/pull)
+- **Status:** done (Antigravity, branch ai/E9-wilbur-traversal; needs owner in-window check) · **Size:** L
+- **Touches:** `viewer/src/{player,play,collide,input_script(new),scene,gpu,main}.rs`, `formats/src/collision.rs`
+- **Done:** `PlayerState` state machine + `wilbur.mdb` clips (`Ground`, `Air`, `LedgeHang`, `LedgeShimmy`, `LedgePullup`, `Climb{Low,Medium,High}`, `Ladder`, `Sidle`, `PushPull`, `Landing`); headless `--input` & `--trace-player`; `--collision-tags` (`T` toggle); 13 synthetic traversal unit tests + real-level traces (`a1_egypt` ledge, `a1_sciencefair` ladder, `a1_robinson` sidle & fall recover, `a1_subbasement` push/pull; ClimbLow/Medium/High verified in unit tests only).
+
+### E9b: Wilbur's combat & gadgets (charge ball, Havoc gloves, dodges, variants)
+- **Status:** open (animations exist; behaviour needs `wilbur.sx` / gadget logic) · **Size:** L
+- **Goal:** Charge ball, Havoc gloves, targeting/dodges, hit reactions, hamster ball, transporter cannon, monorail, digDug/mini-hamster variants.
 
 ### E10: Menus and HUD
 - **Status:** blocked · **Depends:** F12, F14

@@ -61,8 +61,9 @@ geometry, textures and poses without a GPU.
 | `gpu.rs` | `Renderer`: wgpu pipeline (MSAA, mipmaps, alpha-to-coverage, blending modes, reversed depth), per-node transforms/visibility & trigger AABBs, uploads, `draw`, off-screen `screenshot` |
 | `post.rs` | Exposure adaptation, bright pass, blur, bloom composite, tone mapping (DirectX HDR sample formulas) |
 | `look.rs` | Reads a level's `.var` files: clear colour, fog, FOV, bloom settings |
-| `play.rs` | Play mode: Wilbur's model and animations, driven by `player.rs` |
-| `player.rs` | Character controller: walk, run, steps, gravity, jump; which animation to show |
+| `play.rs` | Play mode: Wilbur's model and animations (`Motion` clips), `.AP` sidle/pushable markers, driven by `player.rs` |
+| `player.rs` | Traversal state machine (`PlayerState`: Ground, Air, LedgeHang/Shimmy/Pullup, Climb{Low,Medium,High}, Ladder, Sidle, PushPull, Landing) against `CollisionWorld` |
+| `input_script.rs` | Headless `--input` timed key script and `--trace-player` per-frame plain-text recorder |
 | `collide.rs` | `CollisionWorld`: a grid of collision triangles (level + props); floor, ray and push-out queries |
 | `cast.rs` | Characters standing in levels: a node name → model + idle animation table |
 | `pickups.rs` | Pickup models at their nodes: spinning, bobbing, collected on touch |
