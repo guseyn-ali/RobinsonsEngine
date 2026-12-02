@@ -14,6 +14,7 @@ pub mod light;
 pub mod material;
 pub mod mesh;
 pub mod node;
+pub mod particle;
 pub mod props;
 pub mod skeleton;
 pub mod sound;

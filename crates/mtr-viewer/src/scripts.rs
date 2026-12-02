@@ -26,6 +26,32 @@ pub enum PendingSfx {
 }
 
 #[derive(Debug, Clone)]
+pub enum PendingParticle {
+    SpawnEffect {
+        name: String,
+        pos: [f32; 3],
+    },
+    CreateEmitter {
+        handle: u32,
+        name: String,
+        pos: [f32; 3],
+        lod_override: Option<f32>,
+        actor_name: Option<String>,
+    },
+    SetActive {
+        handle: u32,
+        active: bool,
+    },
+    SetPosition {
+        handle: u32,
+        pos: [f32; 3],
+    },
+    Kill {
+        handle: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct TriggerVolume {
     pub handle: u32,
     pub name: String,
@@ -76,6 +102,7 @@ pub struct ScriptRuntime {
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
     pub pending_sfx: Vec<PendingSfx>,
+    pub pending_particles: Vec<PendingParticle>,
     pub pending_cam: Vec<crate::gamecam::CameraEvent>,
     pub pending_cast: Vec<(String, String)>,
     pending_motions: HashMap<String, (String, f32)>,
@@ -366,6 +393,7 @@ impl ScriptRuntime {
             pending_pickups: Vec::new(),
             pending_music: None,
             pending_sfx: Vec::new(),
+            pending_particles: Vec::new(),
             pending_cam: Vec::new(),
             pending_cast: Vec::new(),
             pending_motions: HashMap::new(),
@@ -599,6 +627,37 @@ impl ScriptRuntime {
                         format!("scripts: PlayCutScene({name:?})"),
                     );
                     self.pending_cutscene = Some(name);
+                }
+                HostAction::ParticleEffectCreate { name, pos } => {
+                    self.pending_particles
+                        .push(PendingParticle::SpawnEffect { name, pos });
+                }
+                HostAction::ParticleEmitterCreate {
+                    handle,
+                    name,
+                    pos,
+                    lod_override,
+                    actor_name,
+                } => {
+                    self.pending_particles.push(PendingParticle::CreateEmitter {
+                        handle,
+                        name,
+                        pos,
+                        lod_override,
+                        actor_name,
+                    });
+                }
+                HostAction::ParticleEmitterActive { handle, active } => {
+                    self.pending_particles
+                        .push(PendingParticle::SetActive { handle, active });
+                }
+                HostAction::ParticleEmitterSetPosition { handle, pos } => {
+                    self.pending_particles
+                        .push(PendingParticle::SetPosition { handle, pos });
+                }
+                HostAction::ParticleEmitterKill { handle } => {
+                    self.pending_particles
+                        .push(PendingParticle::Kill { handle });
                 }
                 HostAction::Speak { actor, line } => {
                     let (who, pos) = self

@@ -190,6 +190,8 @@ pub enum CutEventKind {
     TextCue { id: String },
     ActorShow(usize),
     ActorHide(usize),
+    EmitterShow { name: String, pos: [f32; 3] },
+    EmitterHide { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -365,6 +367,25 @@ impl CutscenePlayer {
                         clips,
                         starts_hidden: first_show.is_some_and(|t| t > 1e-3),
                     });
+                }
+                "ParticleEmitter" => {
+                    let name = tr.instance().unwrap_or("").to_owned();
+                    for e in &tr.elements {
+                        match e.kind {
+                            10 => events.push(CutEvent {
+                                time: e.time,
+                                kind: CutEventKind::EmitterShow {
+                                    name: name.clone(),
+                                    pos: base_pos,
+                                },
+                            }),
+                            11 => events.push(CutEvent {
+                                time: e.time,
+                                kind: CutEventKind::EmitterHide { name: name.clone() },
+                            }),
+                            _ => {}
+                        }
+                    }
                 }
                 "TextPoint" => {
                     let id = tr.instance().unwrap_or("").to_owned();

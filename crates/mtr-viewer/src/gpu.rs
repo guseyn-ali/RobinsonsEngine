@@ -7,8 +7,65 @@ use glam::Mat4;
 use wgpu::util::DeviceExt;
 
 use crate::look::Look;
+use crate::particles::{ParticleBatch, ParticleInstance};
 use crate::post::{Post, HDR_FORMAT};
 use crate::scene::{Blend, GpuVertex, Scene};
+
+const PARTICLE_SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    light: vec4<f32>,
+    eye: vec4<f32>,
+    fog: vec4<f32>,
+    fog_color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct InstIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) fog: f32,
+};
+
+@vertex
+fn vs_particle(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, -0.5), vec2<f32>(0.5, 0.5),
+        vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, 0.5), vec2<f32>(-0.5, 0.5),
+    );
+    let uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 0.0),
+    );
+    let c = corners[vid];
+    let right = normalize(vec3<f32>(u.view_proj[0][0], u.view_proj[1][0], u.view_proj[2][0]));
+    let up = normalize(vec3<f32>(u.view_proj[0][1], u.view_proj[1][1], u.view_proj[2][1]));
+    let world_pos = inst.pos + right * (c.x * inst.size.x) + up * (c.y * inst.size.y);
+
+    var o: VsOut;
+    o.clip = u.view_proj * vec4<f32>(world_pos, 1.0);
+    o.uv = uvs[vid];
+    o.color = inst.color;
+    let d = distance(world_pos, u.eye.xyz);
+    o.fog = u.fog.z * clamp((d - u.fog.x) / max(u.fog.y - u.fog.x, 0.001), 0.0, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_particle(i: VsOut) -> @location(0) vec4<f32> {
+    let t = textureSample(tex, samp, i.uv);
+    let fogged = mix(t.rgb * i.color.rgb, u.fog_color.rgb * u.fog_color.a, i.fog);
+    return vec4<f32>(fogged, t.a * i.color.a);
+}
+"#;
 
 const SHADER: &str = r#"
 struct Uniforms {
@@ -126,6 +183,9 @@ pub struct Renderer {
     debug_batches: Vec<GpuBatch>,
     line_pipeline: wgpu::RenderPipeline,
     line_batches: Vec<GpuBatch>,
+    particle_pipelines: [wgpu::RenderPipeline; 2],
+    particle_batches: Vec<ParticleBatch>,
+    particle_instances: Option<wgpu::Buffer>,
     /// The player model, drawn in both normal and collision views.
     actor: Vec<GpuBatch>,
     /// Level characters, every member's batches one after another.
@@ -306,6 +366,71 @@ impl Renderer {
         });
         let line_pipeline = make(Blend::Alpha, false, wgpu::PrimitiveTopology::LineList);
 
+        let p_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("particle"),
+            source: wgpu::ShaderSource::Wgsl(PARTICLE_SHADER.into()),
+        });
+        let make_particle = |additive: bool| {
+            let blend_state = if additive {
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::OVER,
+                }
+            } else {
+                wgpu::BlendState::ALPHA_BLENDING
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("particle"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &p_shader,
+                    entry_point: Some("vs_particle"),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<ParticleInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3, 1 => Float32x2, 2 => Float32x4
+                        ],
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &p_shader,
+                    entry_point: Some("fs_particle"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(blend_state),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            })
+        };
+        let particle_pipelines = [make_particle(false), make_particle(true)];
+
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -351,6 +476,9 @@ impl Renderer {
             debug_batches: Vec::new(),
             line_pipeline,
             line_batches: Vec::new(),
+            particle_pipelines,
+            particle_batches: Vec::new(),
+            particle_instances: None,
             actor: Vec::new(),
             cast: Vec::new(),
             show_collision: false,
@@ -446,7 +574,7 @@ impl Renderer {
     }
 
     /// Uploads textures (with mipmaps) and returns the bind-group index of the first one.
-    fn upload_images(&mut self, images: &[crate::scene::Image]) -> usize {
+    pub fn upload_images(&mut self, images: &[crate::scene::Image]) -> usize {
         let base = self.texture_bgs.len();
         for img in images {
             let mips = mip_chain(img.width, img.height, &img.rgba);
@@ -598,6 +726,22 @@ impl Renderer {
         };
         let mut extra = self.upload_batches(&[batch], 0);
         self.line_batches.append(&mut extra);
+    }
+
+    pub fn set_particles(&mut self, batches: &[ParticleBatch], instances: &[ParticleInstance]) {
+        self.particle_batches = batches.to_vec();
+        self.particle_instances = if instances.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("particles"),
+                        contents: bytemuck::cast_slice(instances),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
     }
 
     pub fn set_node_hidden(&mut self, node_idx: usize, hidden: bool) {
@@ -822,6 +966,21 @@ impl Renderer {
                     pass.set_bind_group(1, &self.texture_bgs[b.bind_group], &[]);
                     pass.set_vertex_buffer(0, b.buffer.slice(..));
                     pass.draw(0..b.count, 0..1);
+                }
+            }
+            if !self.show_collision && !self.particle_batches.is_empty() {
+                if let Some(ref inst_buf) = self.particle_instances {
+                    for pb in &self.particle_batches {
+                        if let Some(bg) = self.texture_bgs.get(pb.bind_group) {
+                            pass.set_pipeline(&self.particle_pipelines[pb.additive as usize]);
+                            pass.set_bind_group(1, bg, &[]);
+                            pass.set_vertex_buffer(0, inst_buf.slice(..));
+                            pass.draw(
+                                0..6,
+                                pb.first_instance..pb.first_instance + pb.instance_count,
+                            );
+                        }
+                    }
                 }
             }
             if self.show_collision && !self.line_batches.is_empty() {

@@ -96,7 +96,7 @@ Chunk = 0x40-byte header + data
 | 0x0203 / 0x0210 | ~24 | — | camera paths (`MR_campath`) |
 | 0x0209 | ~25 | 0.9 | per-model key/value properties (`instance_index`, `texture_transform_uvel`: scrolling textures) |
 | 0x0600 / 0x0601 | ~24 | — | world sound emitters? (`fire_loop`) |
-| 0x0064–0x006D, 0x0084–0x008C | ≤39 | 2 | particle systems |
+| `0x0064–0x006D, 0x0084–0x008C` | ≤39 | 2.5 | ✅ particle systems (`data_dx/particles/*.dbl`, below) |
 
 Run `mtr dbl scan <game dir>` for the full table.
 
@@ -474,6 +474,102 @@ Script messages sent from cutscenes: 6 distinct (e.g. `VidOn`/`VidOff`). Sound f
 **Still open:** keys `0x01`, `0x05`, `0x0E`, `0x22`, `0x27`–`0x2A`, `0x2D`–`0x36`, `0x3A`.
 (Euler `YXZ` with `+Z` forward chosen by eye from `gs_can.cut`, `lz_002.cut`, `fk_001.cut`,
 `ar_sphere.cut`, `st_101.cut`, `or_001.cut`, and since back-face culling `lz_fly.cut`.)
+
+## 🔍 Particle systems — `data_dx/particles/*.dbl` (container ✅, semantics ✅/🔍/❓)
+
+39 `.dbl` files under `data_dx/particles/` (23 level-named, 16 effect/character-named).
+All particle-specific chunks have chunk version `0x0A` (10); every file also contains a `0x0082`
+texture set (version `0x0E`, 14). Every particle chunk begins with a `u16 count`, `u16 table_type`
+(`1` = `u32` offset table of `count` entries; `2` = `u32` fixed record stride).
+`mtr particle scan "$MTR_GAME/data_dx/particles"` parses all **39 / 39 files** (`264` chunks,
+`2,502,432 / 2,502,432` bytes accounted for: `51,372` header, `2,436,694` records, `14,366` `0xEE`
+padding, `0` unexplained, **0 problems**). Visuals checked by eye in `mtr-viewer` across 6 levels
+(`a1_robinson`, `a1_egypt`, `a1_robinsonhouse_ext`, `a1_sciencefair`, `a2_altfuture`, `a2_magma`) and
+`a1_subbasement_boss` against `--no-particles` twins.
+
+| Kind | Name table | Files | Records | Bytes | Table type / stride |
+|---|---|---:|---:|---:|---|
+| `0x0064` | `0x0084` | 38 | 693 | 34,208 | type 2, stride 48 bytes |
+| `0x0065` | `0x0088` | 39 | 4,173 | 2,137,888 | type 1, variable (observed ~508–536 B) |
+| `0x0066` | `0x0085` | 39 | 1,575 | 125,760 | type 1, variable (`12 + 20 * N` B) |
+| `0x006A` | `0x008A` | 11 | 165 | 39,776 | type 2, stride 240 bytes |
+| `0x006C` | `0x008B` | 3 | 167 | 9,376 | type 2, stride 56 bytes |
+| `0x006D` | `0x008C` | 2 | 4 | 1,280 | type 2, stride 312 bytes |
+| `0x0084` | — | 38 | 693 | 14,688 | type 1, NUL-terminated strings |
+| `0x0085` | — | 39 | 1,575 | 31,808 | type 1, NUL-terminated strings |
+| `0x0088` | — | 39 | 4,173 | 100,608 | type 1, NUL-terminated strings |
+| `0x008A` | — | 11 | 165 | 3,392 | type 1, NUL-terminated strings |
+| `0x008B` | — | 3 | 167 | 3,520 | type 1, NUL-terminated strings |
+| `0x008C` | — | 2 | 4 | 128 | type 1, NUL-terminated strings |
+
+Observed record cross-references (0 out-of-range indices across all 39 files):
+- `0x0064[i]` (`u16` at `+0x04`) → `0x0066[idx]` (693 / 693 valid).
+- `0x0066[i]` (`u32` sub-count at `+0x08`, then `u32` at `+0x00` of each 20-byte sub-entry from `+0x0C`) → `0x0065[idx]` (all sub-entries valid across 1,575 records).
+- `0x006C[i]` (`u32` at `+0x00`) → `0x006A[idx]` (`0..152` in `robot_sentry.dbl` where `0x006A` has 153 records; `0` in `a1_egypt.dbl` and `universal.dbl`).
+
+Reproduce with `mtr particle survey "$MTR_GAME/data_dx/particles"`.
+
+### Emitter (`0x0065`), Effect (`0x0066`), and System (`0x0064`) field semantics (K3)
+
+| Chunk / Offset | Field | Type / Scale | Observed range (all 39 files) | Named example | Status & falsification |
+|---|---|---|---|---|---|
+| `0x65 +0x0C, +0x0E` | `tex_start..=tex_end` | `u16, u16` into `0x82` | `0..tcnt-1` (`4,166 / 4,173`); `0xFFFD` on `7` `*HeatDistort*`/`*Distortion*` | `Bubble` → `2..2` (`bubble.tga`); `LabSmoke_Cloud` → `3..7` (`clclouds01..05.tga`) | ✅ proven (would fail if indices exceeded `0x82` count or mismatched emitter names) |
+| `0x65 +0x0B` bit `0x01` | `is_additive` | `u8` bitflag | `0` or `1` (`119 / 120` `additiveonly\*` textures have bit `0x01 == 1`) | `Blue_Sparks` (`additiveonly\blue_glowballlrg_r.tga`) = `1`; `LabSmoke_Cloud` = `0` | ✅ proven (would fail if `additiveonly` textures had bit 0 = 0) |
+| `0x65 +0x92, +0x93` | `lifetime`, `var_pct` | `u8` (viewer: ÷ 30 fps), `u8` % | `1..255`; `var` `0..100` | median: flash `2`, spark `5`, smoke/cloud `9` (294 / 423 / 902 emitters) | 🔍 likely lifetime: the order flash < spark < smoke holds across the install. The ÷ 30 unit is a guess (smoke would live only 0.3 s) |
+| `0x65 +0x98, +0x9A` | `size_x`, `size_y` | `u16` (viewer: ÷ 655.35 m) | `0..14745` | median `size_x`: spark `26`, smoke/cloud `98`; `CBGAttract_Beam` = `(229, 655)` | 🔍 likely size (sparks are smaller than smoke across the install); the metre scale is a guess |
+| `0x65 +0xAC` | `spawn_radius` | `f32` (m) | `-10.0..12.0` | `MagniShotCharge_OuterRing` = `1.40`; `CBGAttract_GlowRing` = `0.25` | 🔍 likely (would fail if ring emitters had 0 radius while point sparks had large radius) |
+| `0x65 +0xB8` | `initial_speed` | `f32` (m/s) | `0.0..54.44` | `LabSmoke_Sparks` = `8.0`; `Blue_Sparks` = `1.2`; `Bubble` = `0.2`; `MACHINESPARKS_FLUTTRL` = `0.0` (trail) | ✅ proven (would fail if static trails had high speed or sparks had 0) |
+| `0x65 +0xC4, +0xC8` | `spread_1`, `spread_2` | `f32` (radians) | every one of 8,346 values is a whole number of degrees; 616 are above 2π (218 × `17.44` = 999°, 192 × `9.42` = 540°); 4,715 are `0` | `LabSmoke_Sparks` = `2π`; `CBGAttract_GlowRing` = `π/6` | 🔍 an angle in radians stored from degrees. A cone spread can't exceed 2π, so at least some of these are something else (rotation speed?) |
+| `0x65 +0xD0` | `gravity` | `f32` (m/s²) | `-9.80..+15.00`; sparks avg `-4.71`, smoke avg `-0.08` | `LabSmoke_Sparks` = `-7.5`; `LabSmoke_Cloud` = `0.0`; `Bubble` = `+1.0` | ✅ proven (would fail if sparks had `+9.8` or smoke had `-9.8`) |
+| `0x65 +0xD4` | `drag_or_vy` | `f32` | `-20.0..+1.0` | `LabSmoke_Sparks` = `-1.0`; `LabSmoke_Cloud` = `0.0`; `Bubble` = `+0.2` | 🔍 likely (would fail if unrelated to vertical damping/velocity) |
+| `0x65 +0x0F8..+0x11B` | `size_x_curve` | `Curve4` | `3,814 / 4,173` non-default | `LabSmoke_Cloud`: `0.31 → 0.90 → 0.92 → 1.00` | 🔍 likely (curve shape over life; which property it scales is not tested) |
+| `0x65 +0x11C..+0x13F` | `size_y_curve` | `Curve4` (4 keys) | `334 / 4,173` non-default | `Fire_Pot_BaseFlame`: `0.00 → 0.50 → 1.17 → 0.72` | 🔍 likely (would fail if unrelated to Y-stretch) |
+| `0x65 +0x140..+0x163` | `color_curve` | `Curve4` (4 keys) | `2,302 / 4,173` non-default | `Dust_Chunk_Fly`: `1.00 → 0.50 → 0.50 → 0.05` | 🔍 likely (would fail if unrelated to color1→color2 blend) |
+| `0x65 +0x164..+0x1AB` | `curve[3], curve[4]` | `Curve4` × 2 | values always `1.0, 0.5, 0.5, 1.0`; `curve[3]`'s head byte still varies (`3` × 2,053, `2` × 943, `0` × 766, `1` × 411) | — | ❓ unknown |
+| `0x65 +0x1AC..+0x1CF` | `alpha_curve` | `Curve4` | `4,001 / 4,173` non-default; start value > 1 in 287 | `LabSmoke_Cloud`: `0.48 → 0.20 → 0.80 → 0.05`; `Blue_Sparks`: `1.50 → 0.50 → 0.50 → -0.02` | 🔍 likely (most fade towards 0 at the end) |
+| `0x65 +0x1D4..+0x1EB` | `color1`, `color2` | `[f32; 3]` × 2 | whole numbers `0..255` in all 24,000+ values | `LabSmoke_Cloud` = `[68,149,187]` → `[11,244,198]`; `Fire_Pot_BaseFlame` = `[115,247,207]` → `[255,159,89]` | 🔍 two colours. Channel order (RGB vs BGR) and which end is birth are untested: the Egypt fire pot renders green-cyan in the viewer |
+| `0x65 +0x08` | `shape_flags` | `[u8; 4]` | `0x00..0xE8` | `LabSmoke_Cloud` = `0xC0`; `Bubble` = `0x20`; `LabSmoke_Sparks` = `0x42` | ❓ unknown exact emitter-shape enum bits |
+| `0x66 +0x0C` | `spawn_count` | `u16` | `0..N` | `Active_TransTube` = `1`; `Bubbles` = `3`; `Blue_Sparks` = `5`; `Meatsplosion` = `12` | 🔍 likely (would fail if burst effects had count 0) |
+| `0x64 +0x14, +0x18` | `fade_dist`, `cull_dist` | `f32, f32` (m) | `15..10000`; `fade ≤ cull` in 693 / 693 | `LabSmoke` = `(15.0, 25.0)`; `TrainSmoke` = `(30.0, 35.0)` | 🔍 likely (a consistent pair; the order is a consistency check, not proof of meaning) |
+| `0x64 +0x1C, +0x1E` | `emit_interval`, `var_pct` | `u16` (÷ 655.35 s), `u16` | `0.08..1.70 s` in `a1_robinson` | `LabSmoke` = `78` (`0.12s`); `TrainSmoke` = `1114` (`1.70s`) | 🔍 likely (would fail if continuous emitters had 0 interval) |
+
+Each `Curve4` block (36 bytes) is `head`, then `v0, t1, v1, t2, v2, v3`, then `extra` (`f32`) and `tail` (`u32`). The viewer uses only the six values. `head` is one byte `0..3` padded with `0xEE` for curves 1–5, but an `f32` (mostly `1.0`) for curve 0, so it may belong to the previous block. `extra` is `1.0` almost everywhere but has 76 distinct values in the alpha curve. `tail` is `0` except in 22 records. ❓ meaning unknown for all three. (Review K13.)
+
+### Level placement (K4)
+
+Levels place continuous/scripted emitters via `<level>.AP` sections with `emitter_name=<name>` (typically `ai=emittercontroller.sx`, plus `LOD1RadiusOverride`, `LOD2RadiusOverride`, `align_emitter_to_rotation`, `ai/messageOn`, `ai/messageOff`). The section name resolves to a `0x0060` scene node (or `0x0201` locator) for its 3D transform, and `emitter_name` resolves to a `0x0064` system (or `0x0066` effect) in `data_dx/particles/<level>.dbl`, `universal.dbl`, or `WorldDatabase.txt` `particlesN` files.
+
+Across all 27 levels (`mtr particle place "$MTR_GAME"`):
+- **Positions resolved:** **387 / 387** (`0x60` / `0x201`).
+- **Definitions resolved:** **378 / 387** (`0x64` / `0x66`).
+
+| Level | `maxparticles` | Pos | Def | Extra `particlesN` |
+|---|---:|---:|---:|---|
+| `a1_egypt` | 1200 | 72/72 | 72/72 | — |
+| `a1_robinson` | 500 | 12/12 | 12/12 | `ZumZat` |
+| `a1_robinson_storage` | 1000 | 7/7 | 7/7 | `ZumZat` |
+| `a1_robinson_trainroom` | 1000 | 2/2 | 2/2 | — |
+| `a1_robinsonhouse_ext` | 400 | 75/75 | 75/75 | `ZumZat` |
+| `a1_sciencefair` | 750 | 23/23 | 23/23 | — |
+| `a1_subbasement` | 900 | 10/10 | 9/10 | `Robot_Sentry`, `CameraBot` |
+| `a1_subbasement2` | 1000 | 15/15 | 15/15 | `Robot_Sentry`, `CameraBot` |
+| `a1_subbasement3` | 1000 | 4/4 | 2/4 | `Robot_Sentry`, `CameraBot` |
+| `a1_subbasement_boss` | 1000 | 48/48 | 48/48 | `Robot_Guardian` |
+| `a2_altfuture` | 700 | 16/16 | 16/16 | — |
+| `a2_lizzy` | 500 | 9/9 | 9/9 | — |
+| `a2_magma` | 1000 | 16/16 | 16/16 | `Screwball`, `Hoplight` |
+| `a2_magma_interior` | 1000 | 29/29 | 23/29 | `Screwball`, `Hoplight` |
+| `a2_oldtown` | 1000 | 6/6 | 6/6 | — |
+| `a2_oldtown2` | 500 | 21/21 | 21/21 | — |
+| `a2_robinson` | 500 | 11/11 | 11/11 | `ZumZat` |
+| `a3_robinson` | 1000 | 11/11 | 11/11 | `ZumZat` |
+
+(`a2_altfuture_warehouse`, `a2_altfuture_warehouse2`, `a2_lizzy_boss`, `a2_prometheus` [`Promethuis`, max 1500], `a3_industries` [`mini_bowlerHat`, `MegaDoris`, max 2500], `actionfigureviewer`, `chargeball` [`ChargeBall`, max 1000], `digdug` [`Screwball`], `frontend` have `0/0` `.AP` `emitter_name` entries; their emitters are spawned by scripts/characters.)
+
+Unresolved definitions (9 / 387):
+- `a1_subbasement`: `FX_ReGlowPulse` → `RedGlowPulse`
+- `a1_subbasement3`: `Particle7` → `spark_trail_blue`, `Particle14` → `spark_trail_blue`
+- `a2_magma_interior`: `FX_Sparks`, `FX_Sparks1`..`FX_Sparks5` → `Motor_Sparks` (6)
 
 ## ❓ Binary formats still to decode
 

@@ -9,6 +9,7 @@ mod hog;
 mod light;
 mod mat;
 mod mesh;
+mod particle;
 mod props;
 mod render;
 mod skel;
@@ -111,6 +112,11 @@ enum Cmd {
     Vm {
         #[command(subcommand)]
         cmd: vm::VmCmd,
+    },
+    /// Work with particle systems (data_dx/particles/*.dbl)
+    Particle {
+        #[command(subcommand)]
+        cmd: particle::ParticleCmd,
     },
 }
 
@@ -269,5 +275,6 @@ fn main() -> Result<()> {
         Cmd::Campath { cmd } => campath::run(cmd),
         Cmd::Camera { cmd } => camera::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
+        Cmd::Particle { cmd } => particle::run(cmd),
     }
 }

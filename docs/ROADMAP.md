@@ -118,7 +118,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done when:** every key in the game is listed with its value types and counts.
 
 ### F6: Particle systems `0x64`–`0x6D`, `0x84`–`0x8C`
-- **Status:** open · **Size:** L
+- **Status:** done (Antigravity, branch ai/E21-particles) · **Size:** L
 - **Touches:** new `formats/src/particle.rs`, `tool`
 - **Inputs:** `data_dx/particles/*.dbl` (one per level plus effects). Chunk version is `0x0A`,
   not `0x0E`. Limits per level are in `WorldDatabase.txt` (`maxparticles`, …).
@@ -202,7 +202,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** done (Antigravity, branch ai/E18-living-world) · **Depends:** F7
 
 ### E3: Particle rendering
-- **Status:** blocked · **Depends:** F6
+- **Status:** done (Antigravity, branch ai/E21-particles; needs owner in-window check) · **Depends:** F6
 
 ### E4: Scrolling and animated textures in levels
 - **Status:** open after F5 · **Size:** S–M
@@ -299,3 +299,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Goal:** `PlayCutScene("cutscene\\xxx.cut")` plays `.cut` cutscenes in `mtr-viewer` (camera curves, character `0x0100` animations at tracked positions, sounds and script messages at their times, restoring the game when done), plus fix the `a2_prometheus` General arena camera.
 - **Progress:** K1–K12 done (all 5 phases complete: cutscene survey, curve channels/rotations/FOV, `CutscenePlayer` + `--cut` + `0x0100` posing + `common.hog` sounds + VM `PlayCutScene`/`IsCutScenePlaying`, bulk check 47/47 + 6 renders, `a2_prometheus` `General` arena camera fix, docs).
 - **K14 (Claude, review fixes):** back-face culling on render-group flag `0x08` (the Lazlo cutscene showed only a wall without it; mirrored nodes get reversed triangles); bones matched by `anim::bone_key` (lower-case, first 15 characters: clip bones found in their skeleton 24.7 % → 88.2 % by the right measure); `mtr cut check` finds the game root itself and reports clip-bone coverage; K2 rotation order and quaternion scale, and K10's General-camera rule, now marked as guesses with their evidence; 2 new clippy warnings fixed.
+
+### E21: Particle systems, format (F6) + rendering (E3)
+- **Status:** done (Antigravity, branch ai/E21-particles; needs owner in-window check) · **Size:** XL · **Depends:** F6, E3
+- **Touches:** `crates/mtr-formats/src/particle.rs` (new), `crates/mtr-tool/src/particle.rs` (new), `crates/mtr-viewer/src/{particles(new),gpu,main,scripts,cutscene}.rs`, `crates/mtr-vm/src/{natives,world_host}.rs`, `docs/*`
+- **Goal:** Decode `data_dx/particles/*.dbl` (`0x64`–`0x6D`, `0x84`–`0x8C`), document field semantics and level placement, and render instanced billboard particles in `mtr-viewer` (level emitters, VM script natives, cutscene `ParticleEmitter` tracks).
+- **Done:** K1–K12 complete: 39/39 particle `.dbl`s (2,502,432/2,502,432 bytes, 0 problems), 387/387 level positions & 378/387 definitions resolved, instanced billboard pass + `--no-particles` (byte-identical baseline `bec58ff99ad4898d97098f807b18e5d0`), `Particle*` VM natives, cutscene `ParticleEmitter` show/hide, 16/16 `scan-all.sh` passes, 0 new clippy warnings.
+- **K13 (Claude, review fixes):** level emitters with `ai/initialState = Off` (169 / 395 `.AP` emitter sections) now start off; the old `active=false` check matched no section. In `--scripts`, `ParticleEmitterCreateFromActor` binds to the existing level emitter instead of spawning a duplicate. Cutscene `ParticleEmitter` show events reuse their emitter instead of adding one per show. `Curve4` keeps its three unknown fields (`head`, `extra`, `tail`). K3 claims downgraded from ✅ to 🔍 where the falsification test couldn't fail (spread has 616 values above 2π; lifetime/size scales are guesses; colour order is untested). With `initialState` respected, the K10 shots at `a2_magma` `FX_Sparks3` and `a1_subbasement_boss` `ParticleEffect1` (both `Off` in their `.AP`) now match their `--no-particles` twins. So does every boss arena shot (`a1_subbasement_boss`, `a2_lizzy_boss`, `a2_prometheus`): boss effects come only from scripts during the fight, and no screenshot shows them yet.

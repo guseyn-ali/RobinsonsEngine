@@ -37,13 +37,14 @@ mtr-formats   pure parsers: &[u8] → typed structs, validated, no I/O, no GPU
 | `worlddb` | `data/WorldDatabase.txt` | Level music |
 | `sound` | `.dba` (`DOMS`) sound banks, `0x600` emitters, `0x601` sound zones | Sound (`.dba`, `0x600`, `0x601`) |
 | `campath` | chunks `0x203` polylines, `0x210` splines | Camera paths (`0x203`, `0x210`) |
+| `particle` | `data_dx/particles/*.dbl` (`0x64`–`0x6D`, `0x84`–`0x8C`) | Particle systems |
 
 Rules: parsers take byte slices and return `Result`; they never panic on bad input, never
 touch the file system, and carry their byte layout in the module's `//!` docs.
 
 ## `crates/mtr-tool`: the `mtr` inspector
 
-Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `props`, `sound`, `campath`, `camera`, `sx`, `vm`. Each has `list`
+Command groups: `hog`, `dbl`, `tex`, `mesh`, `mat`, `skel`, `anim`, `world`, `light`, `props`, `sound`, `campath`, `camera`, `particle`, `sx`, `vm`. Each has `list`
 (one file) and `scan` (the whole install, with a problem count); some can export (PNG, OBJ).
 `render.rs` is a small orthographic software rasteriser, used by `mtr mesh png` to check
 geometry, textures and poses without a GPU.
@@ -66,6 +67,7 @@ geometry, textures and poses without a GPU.
 | `pickups.rs` | Pickup models at their nodes: spinning, bobbing, collected on touch |
 | `music.rs` | Level music: `WorldDatabase.txt` → `music.hog` → looped with rodio (supports `changeMusic` fade/switch) |
 | `sfx.rs` | Game SFX & ambient emitters: `.dba` banks, `say.hog`, `soundocc.txt`, `0x600` positional loops |
+| `particles.rs` | Particle simulation & GPU instanced billboards (`data_dx/particles/*.dbl`, `.AP` `emittercontroller`, VM/cutscene emitters) |
 | `scripts.rs` | Optional `--scripts` cooperative `.sx` VM runtime (`mtr-vm` `ScriptWorld` + `WorldHost`) |
 
 Frame loop (play mode): input → `Play::step` (controller against `CollisionWorld`, animation

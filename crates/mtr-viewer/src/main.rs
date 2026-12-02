@@ -17,6 +17,7 @@ mod gamecam;
 mod gpu;
 mod look;
 mod music;
+mod particles;
 mod pickups;
 mod play;
 mod player;
@@ -126,6 +127,9 @@ struct Cli {
     /// Play a .cut cutscene immediately on load (path or name under data/cutscene/)
     #[arg(long)]
     cut: Option<String>,
+    /// Disable particle emitters and rendering (byte-identical to baseline)
+    #[arg(long)]
+    no_particles: bool,
 }
 
 /// Default distance of the third-person camera from Wilbur (metres).
@@ -367,6 +371,34 @@ fn drain_sfx(sc: &mut scripts::ScriptRuntime, sfx: &mut sfx::SfxEngine, listener
     }
 }
 
+fn drain_particles(sc: &mut scripts::ScriptRuntime, psys: &mut particles::ParticleSystem) {
+    for ev in sc.pending_particles.drain(..) {
+        match ev {
+            scripts::PendingParticle::SpawnEffect { name, pos } => {
+                psys.spawn_effect(&name, pos);
+            }
+            scripts::PendingParticle::CreateEmitter {
+                handle,
+                name,
+                pos,
+                lod_override,
+                actor_name,
+            } => {
+                psys.create_script_emitter(handle, &name, pos, lod_override, actor_name.as_deref());
+            }
+            scripts::PendingParticle::SetActive { handle, active } => {
+                psys.set_script_active(handle, active);
+            }
+            scripts::PendingParticle::SetPosition { handle, pos } => {
+                psys.set_script_pos(handle, pos);
+            }
+            scripts::PendingParticle::Kill { handle } => {
+                psys.kill_script(handle);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let dbl =
@@ -572,6 +604,7 @@ fn main() -> Result<()> {
         music,
         music_name,
         sfx,
+        particles: particles::ParticleSystem::new(1000),
         play,
         fly,
         gamecam,
@@ -744,12 +777,17 @@ fn stop_active_cutscene(
 }
 
 /// Advances the active cutscene by `dt`, dispatching sounds/messages and finishing at end.
+struct CutHost<'a> {
+    scripts: Option<&'a mut scripts::ScriptRuntime>,
+    sfx: Option<&'a mut sfx::SfxEngine>,
+    particles: Option<&'a mut particles::ParticleSystem>,
+}
+
 fn step_active_cutscene(
     cs_opt: &mut Option<cutscene::CutscenePlayer>,
     dt: f32,
     cast: &mut Vec<cast::CastMember>,
-    mut scripts: Option<&mut scripts::ScriptRuntime>,
-    mut sfx: Option<&mut sfx::SfxEngine>,
+    mut host: CutHost<'_>,
     r: &mut gpu::Renderer,
     pickups: &[pickups::Pickup],
 ) {
@@ -760,7 +798,10 @@ fn step_active_cutscene(
             cs.apply_event(ev);
             match ev {
                 cutscene::CutEventKind::Sound(wav) => {
-                    let ok = sfx.as_mut().is_some_and(|e| e.play_cutscene_sound(wav));
+                    let ok = host
+                        .sfx
+                        .as_deref_mut()
+                        .is_some_and(|e| e.play_cutscene_sound(wav));
                     println!(
                         "cutscene {}: sound {wav:?} ({})",
                         cs.name,
@@ -769,12 +810,25 @@ fn step_active_cutscene(
                 }
                 cutscene::CutEventKind::Message { msg, target } => {
                     println!("cutscene {}: message {msg:?} -> {target:?}", cs.name);
-                    if let Some(sc) = scripts.as_deref_mut() {
+                    if let Some(sc) = host.scripts.as_deref_mut() {
                         sc.send_cutscene_message(msg, target);
                     }
                 }
                 cutscene::CutEventKind::TextCue { id } => {
                     println!("cutscene {}: text cue {id:?} at {:.2}s", cs.name, cs.time);
+                }
+                cutscene::CutEventKind::EmitterShow { name, pos } => {
+                    if let Some(ps) = host.particles.as_deref_mut() {
+                        // Show an existing emitter of that name; only the first show creates it.
+                        if !ps.set_emitter_active(name, true) {
+                            ps.add_emitter(name, name, *pos, None, true);
+                        }
+                    }
+                }
+                cutscene::CutEventKind::EmitterHide { name } => {
+                    if let Some(ps) = host.particles.as_deref_mut() {
+                        ps.set_emitter_active(name, false);
+                    }
                 }
                 _ => {}
             }
@@ -782,7 +836,7 @@ fn step_active_cutscene(
         finished = step.finished;
     }
     if finished {
-        stop_active_cutscene(cs_opt, cast, scripts, r, pickups);
+        stop_active_cutscene(cs_opt, cast, host.scripts, r, pickups);
     }
 }
 
@@ -999,8 +1053,11 @@ fn screenshot(
                     &mut cut_player,
                     1.0 / 60.0,
                     cast,
-                    scripts.as_mut(),
-                    Some(&mut sfx),
+                    CutHost {
+                        scripts: scripts.as_mut(),
+                        sfx: Some(&mut sfx),
+                        particles: None,
+                    },
                     &mut r,
                     &pickups,
                 );
@@ -1156,6 +1213,33 @@ fn screenshot(
         (cam.pos.to_array(), cam.view_proj(w as f32 / h as f32))
     };
     r.eye = eye;
+    if !cli.no_particles {
+        let mut psys = particles::ParticleSystem::new(1000);
+        psys.load_level(&cli.file, scene, &mut r);
+        if let Some(s) = scripts.as_mut() {
+            drain_particles(s, &mut psys);
+            if psys.script_bound + psys.script_created > 0 {
+                println!(
+                    "particles: script emitters bound to level emitters {}, created {}",
+                    psys.script_bound, psys.script_created
+                );
+            }
+        }
+        let sim_t = if cli.time > 0.0 {
+            cli.time
+        } else if cli.walk > 0.0 {
+            cli.walk
+        } else {
+            1.0
+        };
+        let p_steps = ((sim_t * 60.0).round() as usize).max(1);
+        for step_i in 0..p_steps {
+            let (pb, pi) = psys.step(1.0 / 60.0, eye);
+            if step_i + 1 == p_steps {
+                r.set_particles(&pb, &pi);
+            }
+        }
+    }
     if cli.bench_frames > 0 {
         let avg_ms = r.bench_draw(w, h, view_proj, cli.bench_frames);
         println!("bench ({} frames): {avg_ms:.3} ms/frame", cli.bench_frames);
@@ -1195,6 +1279,7 @@ struct App {
     music: Option<music::Music>,
     music_name: Option<String>,
     sfx: sfx::SfxEngine,
+    particles: particles::ParticleSystem,
     /// Play mode (levels): Wilbur and the collision world.
     play: Option<play::Play>,
     /// Free camera instead of following Wilbur.
@@ -1316,6 +1401,10 @@ impl ApplicationHandler for App {
         renderer.show_collision = self.cli.collision;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
+        if !self.cli.no_particles {
+            self.particles
+                .load_level(&self.cli.file, &self.scene, &mut renderer);
+        }
         upload_movers(&mut renderer, &self.cast, &self.pickups);
         renderer.update_cast_vertices(&posed_movers(
             &self.cast,
@@ -1532,6 +1621,9 @@ impl ApplicationHandler for App {
                         s.camera.pos.to_array()
                     };
                     drain_sfx(sc, &mut self.sfx, listener);
+                    if !self.cli.no_particles {
+                        drain_particles(sc, &mut self.particles);
+                    }
                     self.sfx.update_listener(listener);
                     if let Some((target_level, warp_point)) = sc.pending_warp.take() {
                         if let Some(next_dbl) =
@@ -1583,6 +1675,13 @@ impl ApplicationHandler for App {
                                     .add_debug_volumes(&self.sfx.emitter_debug_boxes());
                                 s.renderer
                                     .add_debug_lines(&campath_debug_lines(&self.cli.file));
+                                if !self.cli.no_particles {
+                                    self.particles.load_level(
+                                        &self.cli.file,
+                                        &self.scene,
+                                        &mut s.renderer,
+                                    );
+                                }
                                 self.collected.clear();
                             }
                         }
@@ -1608,8 +1707,15 @@ impl ApplicationHandler for App {
                     &mut self.cutscene,
                     dt,
                     &mut self.cast,
-                    self.scripts.as_mut(),
-                    Some(&mut self.sfx),
+                    CutHost {
+                        scripts: self.scripts.as_mut(),
+                        sfx: Some(&mut self.sfx),
+                        particles: if self.cli.no_particles {
+                            None
+                        } else {
+                            Some(&mut self.particles)
+                        },
+                    },
                     &mut s.renderer,
                     &self.pickups,
                 );
@@ -1703,6 +1809,10 @@ impl ApplicationHandler for App {
                     &self.gamecam,
                     &s.camera,
                 );
+                if !self.cli.no_particles {
+                    let (pb, pi) = self.particles.step(dt, view_cam.eye);
+                    s.renderer.set_particles(&pb, &pi);
+                }
                 match s.surface.get_current_texture() {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
