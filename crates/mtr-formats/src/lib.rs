@@ -25,4 +25,5 @@ pub mod sx_ops;
 pub mod tables;
 pub mod texture;
 pub mod var;
+pub mod varlib;
 pub mod worlddb;
