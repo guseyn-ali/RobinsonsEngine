@@ -609,11 +609,11 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             "pops (actor, weapon_cc) (2), pushes bool (delta -1)",
         )),
         "SetInvulnerable" => Some((
-            Some(4),
+            Some(5),
             0,
             RET_NONE,
             Confidence::High,
-            "pops (enable, dur, flags, sfx) (4) (delta -4)",
+            "pops (actor, enable, dur, flags, sfx) (5) (delta -5)",
         )),
         "GetMunitionImpactIntersection" => Some((
             Some(1),
@@ -630,11 +630,11 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             "pops impact handle (1), pushes damage float (delta 0)",
         )),
         "GetHitReactParameters" => Some((
-            Some(1),
+            Some(0),
             6,
             RET_NONE,
-            Confidence::Proven,
-            "pops impact handle (1), pushes 6 hit-react parameters (delta +5)",
+            Confidence::High,
+            "pops nothing, pushes (angle, velMag, vel xyz, sender) (6) (delta +6)",
         )),
         "atoi" => Some((
             Some(2),

@@ -1595,15 +1595,16 @@ impl ScriptRuntime {
                     println!(
                         "combat: MunitionImpactActor({four_cc}) -> {name} (#{target}) dmg={damage}"
                     );
-                    let id = self.host.record_munition_impact(
-                        mtr_vm::world_host::MunitionImpact {
+                    let id = self
+                        .host
+                        .record_munition_impact(mtr_vm::world_host::MunitionImpact {
                             four_cc: (*four_cc).to_string(),
                             point: point.to_array(),
                             from_dir: from_dir.to_array(),
                             damage: *damage,
                             hit_reaction: *hit_reaction,
-                        },
-                    );
+                            sender: avatar,
+                        });
                     self.world.send_to_actor(
                         *target,
                         avatar,
@@ -1697,13 +1698,10 @@ impl ScriptRuntime {
     /// Syncs owned gadgets, selected weapon FourCC, and target lock state between GameState/WorldHost and Player.
     pub fn sync_player_gadgets(&mut self, p: &mut crate::player::Player) {
         let gs = &self.host.game_state;
-        let has_cg = gs.has_gadget("chargeGlove1")
-            || gs.has_gadget("chargeglove")
-            || gs.cball_upgraded;
-        let has_hg = gs.has_gadget("havoc2")
-            || gs.has_gadget("HGloveUppercut")
-            || gs.has_gadget("havoc1")
-            || gs.has_gadget("havocglove");
+        let has_cg =
+            gs.has_gadget("chargeGlove1") || gs.has_gadget("chargeglove") || gs.cball_upgraded;
+        let has_hg =
+            gs.has_gadget("havoc2") || gs.has_gadget("havoc1") || gs.has_gadget("havocglove");
         let has_disa = gs.has_gadget("disassembler1") || gs.has_gadget("disassembler");
         let has_scan = gs.has_gadget("scannerSweep") || gs.has_gadget("scanner");
         p.sync_owned_gadgets(has_cg, has_hg, has_disa, has_scan);

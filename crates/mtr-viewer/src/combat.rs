@@ -16,9 +16,14 @@ const CB2_FUSE: f32 = 1.00; // data: weapons.lib proj58.var fuse=1
 const CB2_DAMAGE: f32 = 50.0; // data: weapons.lib proj58.var damage=50
 const CB2_BOUNCES: i32 = 4; // data: weapons.lib proj58.var maxBounces=4
 
+// The clap is weapon7 `havoc1` -> projectile proj6 `havoc1` (areaofeffect). It barely hurts;
+// its job is the knock-back (hitReaction). weapon8 `havoc2` fires proj74, a separate slow shot
+// (launchSpeed 2.5, fuse 4, damage 1000) that is not modelled here.
 const HAVOC_RADIUS: f32 = 1.6; // data: weapons.lib proj6.var damageRadius=1.6
-const HAVOC_DAMAGE: f32 = 1000.0; // data: weapons.lib proj74.var damage=1000
+const HAVOC_DAMAGE: f32 = 0.01; // data: weapons.lib proj6.var damage=0.01
 const HAVOC_HIT_REACTION: i32 = 1000; // data: weapons.lib proj6.var hitReaction=1000
+                                      // weapon2 `disassembler1` fires proj42 `disbeam1`, whose spawnProjectile is proj76
+                                      // `disassembler1` (msgprobe, message=Disassemble).
 const DISA_RANGE: f32 = 2.0; // data: weapons.lib proj76.var maxRange=2
 const SCAN_RANGE: f32 = 40.0; // data: weapons.lib proj80.var range=40
 const DEFAULT_ACTOR_RADIUS: f32 = 0.75; // guessed fallback when node_bounds is absent
@@ -160,9 +165,10 @@ impl CombatSystem {
                     sound: "havochit",
                 });
                 // Emit a short-lived melee/AoE probe represented as a pending area check
+                // (vel only carries the direction; the probe resolves on the next step).
                 self.projectiles.push(Projectile {
                     pos: fire.origin,
-                    vel: dir * 2.5,
+                    vel: dir,
                     fuse: 0.05,
                     bounces_left: 0,
                     damage: HAVOC_DAMAGE,
@@ -411,7 +417,14 @@ mod tests {
             bounds: None,
         }];
         let hits = sys.step(0.15, &world, &targets);
-        assert!(matches!(hits.as_slice(), [CombatHit::Actor { target: 42, four_cc: "cg", .. }]));
+        assert!(matches!(
+            hits.as_slice(),
+            [CombatHit::Actor {
+                target: 42,
+                four_cc: "cg",
+                ..
+            }]
+        ));
 
         // Target behind wall at x = 4.0 -> blocked by wall at x = 3.0!
         let mut sys2 = CombatSystem::default();
@@ -494,13 +507,14 @@ mod tests {
             CombatHit::Actor {
                 target: 10,
                 four_cc: "hg",
+                damage,
+                hit_reaction: 1000,
                 ..
-            }
+            } if *damage < 0.1
         )));
-        assert!(!hits.iter().any(|h| matches!(
-            h,
-            CombatHit::Actor { target: 11, .. }
-        )));
+        assert!(!hits
+            .iter()
+            .any(|h| matches!(h, CombatHit::Actor { target: 11, .. })));
     }
 
     #[test]

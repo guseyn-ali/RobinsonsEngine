@@ -88,12 +88,13 @@ impl GadgetKind {
         }
     }
 
+    /// Seconds between shots. Reading `rateOfFire` as a cooldown in seconds is a guess.
     pub fn rate_of_fire(self) -> f32 {
         match self {
-            GadgetKind::ChargeGlove => 0.2,  // data: weapons.lib weapon0.var rateOfFire=0.2
-            GadgetKind::HavocGlove => 1.0,   // data: weapons.lib weapon8.var rateOfFire=1.0
+            GadgetKind::ChargeGlove => 0.2, // data: weapons.lib weapon0.var rateOfFire=0.2
+            GadgetKind::HavocGlove => 1.0,  // data: weapons.lib weapon8.var rateOfFire=1.0
             GadgetKind::Disassembler => 1.0, // data: weapons.lib weapon2.var rateOfFire=1.0
-            GadgetKind::Scanner => 0.85,     // data: weapons.lib weapon10.var rateOfFire=0.85
+            GadgetKind::Scanner => 0.85,    // data: weapons.lib weapon10.var rateOfFire=0.85
         }
     }
 }
@@ -1111,7 +1112,13 @@ impl Player {
         }
     }
 
-    pub fn sync_owned_gadgets(&mut self, has_cg: bool, has_hg: bool, has_disa: bool, has_scan: bool) {
+    pub fn sync_owned_gadgets(
+        &mut self,
+        has_cg: bool,
+        has_hg: bool,
+        has_disa: bool,
+        has_scan: bool,
+    ) {
         let mut next = Vec::new();
         if has_cg {
             next.push(GadgetKind::ChargeGlove);
@@ -1208,7 +1215,10 @@ impl Player {
             self.target_locked = !self.target_locked;
         }
 
-        let can_fire = matches!(self.state, PlayerState::Ground | PlayerState::Air | PlayerState::Landing);
+        let can_fire = matches!(
+            self.state,
+            PlayerState::Ground | PlayerState::Air | PlayerState::Landing
+        );
         if can_fire {
             if let Some(kind) = self.active_gadget() {
                 if kind == GadgetKind::ChargeGlove {
@@ -2220,7 +2230,15 @@ mod tests {
         assert_eq!(p.active_gadget(), Some(GadgetKind::ChargeGlove));
 
         // Hold fire for 0.5s -> charges, then release -> fires charged ChargeGlove.
-        run_for(&mut p, &w, 0.5, Intent { fire: true, ..Default::default() });
+        run_for(
+            &mut p,
+            &w,
+            0.5,
+            Intent {
+                fire: true,
+                ..Default::default()
+            },
+        );
         assert!(p.charging);
         assert_eq!(p.motion(), Motion::ChargeBallPowerup);
         p.update(DT, Intent::default(), &w);
@@ -2230,10 +2248,24 @@ mod tests {
         assert_eq!(p.motion(), Motion::ChargeBallThrow);
 
         // Cycle to HavocGlove and fire.
-        p.update(DT, Intent { cycle_gadget: true, ..Default::default() }, &w);
+        p.update(
+            DT,
+            Intent {
+                cycle_gadget: true,
+                ..Default::default()
+            },
+            &w,
+        );
         assert_eq!(p.active_gadget(), Some(GadgetKind::HavocGlove));
         run_for(&mut p, &w, 0.25, Intent::default());
-        p.update(DT, Intent { fire: true, ..Default::default() }, &w);
+        p.update(
+            DT,
+            Intent {
+                fire: true,
+                ..Default::default()
+            },
+            &w,
+        );
         let fired2 = p.take_fired().expect("havoc fires on press");
         assert_eq!(fired2.kind, GadgetKind::HavocGlove);
         assert_eq!(p.motion(), Motion::HavocClap);

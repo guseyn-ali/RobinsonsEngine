@@ -65,6 +65,8 @@ pub struct MunitionImpact {
     pub from_dir: [f32; 3],
     pub damage: f32,
     pub hit_reaction: i32,
+    /// Actor that caused the impact (Wilbur for his gadgets).
+    pub sender: u32,
 }
 
 impl ActorState {
@@ -376,6 +378,11 @@ impl WorldHost {
         let id = self.next_impact_id;
         self.next_impact_id = self.next_impact_id.wrapping_add(1).max(1);
         self.munition_impacts.insert(id, impact);
+        // Scripts read an impact only inside the MunitionImpactActor handler that receives it,
+        // so keep just the recent ones.
+        while self.munition_impacts.len() > 64 {
+            self.munition_impacts.pop_first();
+        }
         id
     }
 
@@ -2727,10 +2734,16 @@ impl Host for WorldHost {
                 vec![Value::Int(i32::from(self.target_locked))]
             }
             "SetInvulnerable" => {
+                // wilbur.sx: SetInvulnerable(self, 1, 4, 0, ""); a3_industries.sx:
+                // SetInvulnerable(Players_GetAvatar(), 1, 10, 0, 0).
                 self.record_call(name, ImplKind::Real);
-                let enable = args.first().map(Value::as_i32).unwrap_or(0) != 0;
-                let dur = args.get(1).map(Value::as_f32).unwrap_or(0.0);
-                if let Some(a) = self.actors.get_mut(&caller) {
+                let target = match args.first().map(Value::as_handle) {
+                    Some(h) if h != 0 => h,
+                    _ => caller,
+                };
+                let enable = args.get(1).map(Value::as_i32).unwrap_or(0) != 0;
+                let dur = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&target) {
                     a.invulnerable_timer = if enable { dur.max(0.1) } else { 0.0 };
                 }
                 Vec::new()
@@ -2753,7 +2766,11 @@ impl Host for WorldHost {
                     .get(&id)
                     .map(|m| m.point)
                     .unwrap_or([0.0; 3]);
-                vec![Value::Float(pt[0]), Value::Float(pt[1]), Value::Float(pt[2])]
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
             }
             "GetMunitionImpactDamage" => {
                 self.record_call(name, ImplKind::Real);
@@ -2766,20 +2783,23 @@ impl Host for WorldHost {
                 vec![Value::Float(dmg)]
             }
             "GetHitReactParameters" => {
+                // Called with no arguments from wilbur.sx's React*Msg handlers, which store the
+                // six results as hitAngle, hitVelMag, hitVel (xyz) and hitSender. Reads the latest
+                // impact; angle and speed are guesses (no data for them yet).
                 self.record_call(name, ImplKind::Real);
-                let id = args.first().map(Value::as_i32).unwrap_or(0);
-                let (dmg, kind, dir) = self
+                let (dir, sender) = self
                     .munition_impacts
-                    .get(&id)
-                    .map(|m| (m.damage, m.hit_reaction, m.from_dir))
-                    .unwrap_or((10.0, 0, [0.0, 0.0, 1.0]));
+                    .values()
+                    .next_back()
+                    .map(|m| (m.from_dir, m.sender))
+                    .unwrap_or(([0.0, 0.0, 1.0], 0));
                 vec![
-                    Value::Float(dmg),
-                    Value::Int(kind),
+                    Value::Float(0.0),
+                    Value::Float(1.0),
                     Value::Float(dir[0]),
                     Value::Float(dir[1]),
                     Value::Float(dir[2]),
-                    Value::Int(0),
+                    Value::Handle(sender),
                 ]
             }
             "GetCurrentWorldID" => {
@@ -3228,6 +3248,47 @@ mod tests {
         assert!(host
             .pending_actions
             .contains(&HostAction::ActorDied { actor: 1 }));
+    }
+
+    #[test]
+    fn set_invulnerable_targets_its_actor_and_hit_react_reads_latest_impact() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "player", [0.0; 3]);
+        host.register_actor(9, "level", [0.0; 3]);
+        host.set_avatar(1);
+        // a3_industries.sx: SetInvulnerable(Players_GetAvatar(), 1, 10, 0, 0) from the level script.
+        let args = [1, 1, 10, 0, 0].map(Value::Int);
+        let mut args = args.to_vec();
+        args[0] = Value::Handle(1);
+        host.call_native(
+            9,
+            "SetInvulnerable",
+            &args,
+            &signature("SetInvulnerable", -5),
+        )
+        .unwrap();
+        assert_eq!(host.actors[&1].invulnerable_timer, 10.0);
+        assert_eq!(host.actors[&9].invulnerable_timer, 0.0);
+
+        host.record_munition_impact(MunitionImpact {
+            four_cc: "cg".into(),
+            point: [0.0; 3],
+            from_dir: [1.0, 0.0, 0.0],
+            damage: 25.0,
+            hit_reaction: 0,
+            sender: 1,
+        });
+        let r = host
+            .call_native(
+                9,
+                "GetHitReactParameters",
+                &[],
+                &signature("GetHitReactParameters", 6),
+            )
+            .unwrap();
+        assert_eq!(r.len(), 6);
+        assert_eq!(r[2], Value::Float(1.0));
+        assert_eq!(r[5], Value::Handle(1));
     }
 
     #[test]
