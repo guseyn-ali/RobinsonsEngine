@@ -1537,11 +1537,19 @@ impl ScriptRuntime {
             if handle == 0 || handle == self.host.avatar_handle || actor.dead || !actor.active {
                 continue;
             }
-            let targetable = actor
+            // `.AP` gives propTargetable as "True"/"TRUE"/"False"; scripts turn it off with
+            // ParmSetInt(self, "propTargetable", 0) (camerabot2.sx on death), and
+            // DisassemblerTarget.sx sets IsDisassembling while taken apart. Keys are lowercase.
+            let targetable = actor.params.get("proptargetable").and_then(param_flag);
+            let disassembled = actor
                 .params
-                .get("propTargetable")
-                .is_some_and(mtr_vm::Value::as_bool);
-            if !reactive.contains(&handle) && !targetable {
+                .get("isdisassembling")
+                .and_then(param_flag)
+                .unwrap_or(false);
+            if targetable == Some(false) || disassembled {
+                continue;
+            }
+            if !reactive.contains(&handle) && targetable != Some(true) {
                 continue;
             }
             let pos = glam::Vec3::from(actor.position);
@@ -1713,6 +1721,20 @@ impl ScriptRuntime {
             .get(&self.host.avatar_handle)
             .map_or(0.0, |a| a.invulnerable_timer);
         p.sync_health(self.player_health, self.player_max_health, invuln, false);
+    }
+}
+
+/// Reads an actor param as a flag: ints/floats by value, strings as true/false/1/0.
+fn param_flag(v: &Value) -> Option<bool> {
+    match v {
+        Value::Int(i) => Some(*i != 0),
+        Value::Float(f) => Some(*f != 0.0),
+        Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

@@ -2620,6 +2620,18 @@ impl Host for WorldHost {
                 // Right/side = cross(up, forward) = (fz, 0, -fx).
                 vec![Value::Float(f[2]), Value::Float(0.0), Value::Float(-f[0])]
             }
+            "SetPropertyBool" => {
+                // DisassemblerTarget.sx: SetPropertyBool(self, "IsDisassembling", 1) when taken
+                // apart, 0 when reassembled. Stored as an actor param so GetPropertyBool reads it.
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let key = normalize_param_key(&args.get(1).map(Value::as_str).unwrap_or_default());
+                let on = args.get(2).map(parse_param_int).unwrap_or(0) != 0;
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.params.insert(key, Value::Int(i32::from(on)));
+                }
+                Vec::new()
+            }
             "GetPropertyBool" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -2690,12 +2702,33 @@ impl Host for WorldHost {
                     || self.params.contains_key(&key);
                 vec![Value::Int(i32::from(exists))]
             }
-            "ParmSetInt" => {
+            "ParmSetInt" | "ParmSetFloat" => {
+                // Every call site passes (actor, key, value), e.g. camerabot2.sx's
+                // ParmSetInt(self, "propTargetable", 0) when it dies; same shape as ParmSetString.
                 self.record_call(name, ImplKind::Real);
-                let key = normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
-                let val = Value::Int(args.get(1).map(Value::as_i32).unwrap_or(0));
-                self.set_actor_param(caller, &key, val.clone());
-                self.params.insert(key, val);
+                let to_val = |v: Option<&Value>| {
+                    if name == "ParmSetInt" {
+                        Value::Int(v.map(Value::as_i32).unwrap_or(0))
+                    } else {
+                        Value::Float(v.map(Value::as_f32).unwrap_or(0.0))
+                    }
+                };
+                if args.len() >= 3 {
+                    let target = args[0].as_handle();
+                    let key = normalize_param_key(&args[1].as_str());
+                    let val = to_val(args.get(2));
+                    if let Some(a) = self.actors.get_mut(&target) {
+                        a.params.insert(key, val);
+                    } else {
+                        self.params.insert(key, val);
+                    }
+                } else {
+                    let key =
+                        normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
+                    let val = to_val(args.get(1));
+                    self.set_actor_param(caller, &key, val.clone());
+                    self.params.insert(key, val);
+                }
                 Vec::new()
             }
             "Deg2Rad" => {
@@ -3248,6 +3281,52 @@ mod tests {
         assert!(host
             .pending_actions
             .contains(&HostAction::ActorDied { actor: 1 }));
+    }
+
+    #[test]
+    fn parm_set_and_property_bool_take_actor_key_value() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(5, "Cambot1", [0.0; 3]);
+        // camerabot2.sx Die: ParmSetInt(self, "propTargetable", 0)
+        let args = [
+            Value::Handle(5),
+            Value::Str("propTargetable".into()),
+            Value::Int(0),
+        ];
+        host.call_native(5, "ParmSetInt", &args, &signature("ParmSetInt", -3))
+            .unwrap();
+        let key = normalize_param_key("propTargetable");
+        assert_eq!(host.actors[&5].params.get(&key), Some(&Value::Int(0)));
+        let args = [
+            Value::Handle(5),
+            Value::Str("speed".into()),
+            Value::Float(2.5),
+        ];
+        host.call_native(5, "ParmSetFloat", &args, &signature("ParmSetFloat", -3))
+            .unwrap();
+        let key = normalize_param_key("speed");
+        assert_eq!(host.actors[&5].params.get(&key), Some(&Value::Float(2.5)));
+        let args = [
+            Value::Handle(5),
+            Value::Str("IsDisassembling".into()),
+            Value::Int(1),
+        ];
+        host.call_native(
+            5,
+            "SetPropertyBool",
+            &args,
+            &signature("SetPropertyBool", -3),
+        )
+        .unwrap();
+        let r = host
+            .call_native(
+                5,
+                "GetPropertyBool",
+                &[Value::Handle(5), Value::Str("isdisassembling".into())],
+                &signature("GetPropertyBool", -1),
+            )
+            .unwrap();
+        assert_eq!(r, vec![Value::Int(1)]);
     }
 
     #[test]

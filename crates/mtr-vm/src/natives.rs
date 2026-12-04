@@ -309,6 +309,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "DisassemblerFXSetAlpha"
         | "DisassemblerCrateCableHack"
         | "MoveAllowForward" => Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)")),
+        "SetPropertyBool" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (actor, name, bool) (3) (delta -3)",
+        )),
         "DisassemblerFXStart" => Some((
             Some(6),
             0,
