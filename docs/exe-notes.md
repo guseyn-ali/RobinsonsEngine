@@ -539,7 +539,7 @@ sight; else the newer of A and B (B on a tie).
 Wilbur's ground movement is split across four components plus `data/avatars/wilbur.sx`:
 - **`ViewRelativeDriver`** (`0x52dcf0`, update `0x52dd05`): reads `ControlMapper` axes 0 and 1, writes `DesiredDriverSpeedSquared` (`0x52ddca`), projects stick input onto the view basis (`0x168..0x170`) when `|axis| > 0.001` (`0x6a6de4`), and drives `SimpleGroundController` via `MoveIF` (`0x729890`).
 - **`SimpleGroundController`** (`0x5d0dc0`, update `0x5d1050` / `0x5d1270`):
-  - Sets actor property `"gravity"` (`0x6ae788`) to **`-22.0` m/s²** (`0xc1b00000` at `0x5d0e82`), overriding our `-20.0`.
+  - If the actor has a `"gravity"` property (`0x6ae788`, looked up at `0x5d0e79`), sets it to **`-22.0` m/s²** (`0xc1b00000` at `0x5d0e82`).
   - Terminal vertical velocity `+0x9c` = **`-20.0` m/s** (`0xc1a00000` at `0x5d0f47`, clamped at `0x5d19f5`).
   - Integrates `actor+0x58 += actor+0x94 * dt` at `0x5d1a12`. On ground (`onGround`), zeroes `vel.y` unless `!lock_y_on_ground && vel.y > 0` (`0x5d1945`, set by `MoveIF_LockToGround` `0x55f910`).
   - Default maxima: side `5.0`, forward `5.0`, max `5.0` (`0x40a00000` at `0x5d0e8e`), turn `1200.0` rad/s (`0x44960000` at `0x5d0ec7`). `TetherCamHelper` switches them to `(6.0, 3.0, 6.0)` in normal mode (`0x5469e0`) and `(3.0, 3.0, 3.0)` in strafe mode (`0x5469b0`).
@@ -602,9 +602,9 @@ Wilbur's ground movement is split across four components plus `data/avatars/wilb
 
 ### 4. K4b leftovers ✅
 
-- **`actor+0xac`:** **not** `feet + 0.8 m` — it is the actor's **previous/cached world position**, synced with `actor+0x58` in `Place` (`0x5b2113`), `SetPosAndRot` (`0x5b21bd`), and `SetBodyToWorld` (`0x5b3937`). `StreamUpdatePosition` (`0x57e321`) and `AiPerception` both read `actor+0xac`.
+- **`actor+0xac`** 🔍: a second position vector. ✅ The three actor setters that place or teleport an actor (`0x5b20f0`, `0x5b21bd`, `0x5b3900`) write the new position to both `actor+0x58` and `actor+0xac`. ❓ No per-frame update of `+0xac` was found (review scan of all stores near a `+0x58` read), so "previous-frame position" is a guess. If it is a plain position, the perception eye points start at the feet (offsets ≤ 0.4 m), not our guessed feet + 0.8 m. `StreamUpdatePosition` (`0x57e321`) and `AiPerception` read it.
 - **Head-look channel (`0x549240`):** compares target `(x, z)` against `actor+0x58, +0x60`; if different, calls `0x55da50(&target, &(0, 1, 0))` and `vtable[0x1c]` on `AiBodyControl+0x14`.
-- **What integrates `actor+0x94`:** both `SimpleGroundController::0x5d1270` (`0x5d1a12`) and `VelocityController::Update` (`0x5edb50`, `0x5edbc0`) integrate **`actor+0x58 += actor+0x94 * dt`** in **world space**. `SimpleGroundController` overwrites `actor+0x94` from its own inputs each frame, so `ActorSetVelocity` moves actors that use `VelocityController` (or when `SimpleGroundController` is inactive).
+- **What integrates `actor+0x94`:** both `SimpleGroundController::0x5d1270` (`0x5d1a12`) and `VelocityController::Update` (`0x5edb50`, `0x5edbc0`) integrate **`actor+0x58 += actor+0x94 * dt`** in **world space**. `VelocityController` first adds the actor's gravity property × dt to `vel.y` (`0x5edb9e`..`0x5edbba`), then adds `vel × dt` to the position (`0x5edbc0`..`0x5edc0e`). 🔍 `SimpleGroundController` overwrites `actor+0x94` from its own inputs each frame (not re-checked in review), so `ActorSetVelocity` moves actors that use `VelocityController` (or when `SimpleGroundController` is inactive).
 
 ### 5. Action / animation layer ✅
 
