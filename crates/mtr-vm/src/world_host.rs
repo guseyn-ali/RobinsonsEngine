@@ -88,6 +88,15 @@ pub struct AiState {
     pub body_deactive: bool,
     pub turn_speed: f32,
     pub move_forward_speed: f32,
+    pub weapons: Vec<String>,
+    pub selected_weapon: Option<String>,
+    pub weapon_control_enabled: bool,
+    pub fire_rounds: i32,
+    pub fire_at_will: bool,
+    pub fire_cooldown: f32,
+    pub weapon_target_actor: Option<u32>,
+    pub weapon_target_offset: [f32; 3],
+    pub weapon_target_pos: Option<[f32; 3]>,
 }
 
 impl Default for AiState {
@@ -120,6 +129,15 @@ impl Default for AiState {
             body_deactive: false,
             turn_speed: 6.0, // guessed rad/s
             move_forward_speed: 0.0,
+            weapons: Vec::new(),
+            selected_weapon: None,
+            weapon_control_enabled: false,
+            fire_rounds: 0,
+            fire_at_will: false,
+            fire_cooldown: 0.0,
+            weapon_target_actor: None,
+            weapon_target_offset: [0.0; 3],
+            weapon_target_pos: None,
         }
     }
 }
@@ -318,6 +336,21 @@ pub enum HostAction {
     SetBossCamTarget {
         target: u32,
     },
+    AiWeaponFire {
+        owner: u32,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        weapon: String,
+    },
+    AiAoe {
+        owner: u32,
+        pos: [f32; 3],
+        radius: f32,
+        damage: f32,
+        hit_reaction: i32,
+        particle: String,
+        sound: String,
+    },
     SetBossCamDistance {
         distance: f32,
     },
@@ -387,6 +420,7 @@ pub struct WorldHost {
     next_impact_id: i32,
     los_checker: Option<LosChecker>,
     pub nav_world: crate::nav::NavWorld,
+    pub weapon_lib: Option<mtr_formats::varlib::VarLib>,
 }
 
 pub fn four_cc_int(s: &str) -> i32 {
@@ -450,6 +484,7 @@ impl WorldHost {
             next_impact_id: 1,
             los_checker: None,
             nav_world: crate::nav::NavWorld::default(),
+            weapon_lib: None,
         }
     }
 
@@ -1240,6 +1275,71 @@ impl WorldHost {
                 });
             }
         }
+        // Step AI weapon firing (`AiwUseWeaponForRounds` / `AiwUseWeaponAtWill`).
+        let av = self.avatar_handle;
+        let av_pos = self.actors.get(&av).map(|a| a.position);
+        let mut weapon_fires = Vec::new();
+        let actor_positions: BTreeMap<u32, [f32; 3]> =
+            self.actors.iter().map(|(&h, a)| (h, a.position)).collect();
+        for (&handle, actor) in &mut self.actors {
+            if actor.dead
+                || !actor.ai.weapon_control_enabled
+                || (actor.ai.fire_rounds <= 0 && !actor.ai.fire_at_will)
+            {
+                continue;
+            }
+            actor.ai.fire_cooldown = (actor.ai.fire_cooldown - dt).max(0.0);
+            if actor.ai.fire_cooldown > 0.0 {
+                continue;
+            }
+            let Some(wname) = actor.ai.selected_weapon.clone() else {
+                continue;
+            };
+            let rof = self
+                .weapon_lib
+                .as_ref()
+                .and_then(|vl| vl.lookup_weapon(&wname))
+                .map(|s| s.rate_of_fire)
+                .unwrap_or(0.75);
+            actor.ai.fire_cooldown = rof;
+            if actor.ai.fire_rounds > 0 {
+                actor.ai.fire_rounds -= 1;
+            }
+            let origin = [actor.position[0], actor.position[1] + 0.6, actor.position[2]];
+            let tgt_pos = actor
+                .ai
+                .weapon_target_actor
+                .and_then(|th| actor_positions.get(&th).copied())
+                .map(|p| {
+                    [
+                        p[0] + actor.ai.weapon_target_offset[0],
+                        p[1] + actor.ai.weapon_target_offset[1],
+                        p[2] + actor.ai.weapon_target_offset[2],
+                    ]
+                })
+                .or(actor.ai.weapon_target_pos)
+                .or_else(|| av_pos.map(|p| [p[0], p[1] + 0.6, p[2]]));
+            let dir = if let Some(tp) = tgt_pos {
+                let dx = tp[0] - origin[0];
+                let dy = tp[1] - origin[1];
+                let dz = tp[2] - origin[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if len > 1e-4 {
+                    [dx / len, dy / len, dz / len]
+                } else {
+                    actor.facing
+                }
+            } else {
+                actor.facing
+            };
+            weapon_fires.push(HostAction::AiWeaponFire {
+                owner: handle,
+                origin,
+                dir,
+                weapon: wname,
+            });
+        }
+        self.pending_actions.extend(weapon_fires);
         for (&handle, pf) in &mut self.path_followers {
             if !pf.running || pf.path_handle == 0 {
                 continue;
@@ -3163,6 +3263,178 @@ impl Host for WorldHost {
                     }
                 }
                 vec![Value::Int(1)]
+            }
+            "AiwAddWeapon" | "AiwAddSecondaryWeapon" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let w = args.get(1).map(Value::as_str).unwrap_or_default();
+                if let Some(a) = self.actors.get_mut(&h) {
+                    if !w.is_empty() && !a.ai.weapons.iter().any(|x| x.eq_ignore_ascii_case(&w)) {
+                        a.ai.weapons.push(w.clone());
+                    }
+                    if a.ai.selected_weapon.is_none() && !w.is_empty() {
+                        a.ai.selected_weapon = Some(w);
+                    }
+                }
+                Vec::new()
+            }
+            "AiwSelectWeapon" => {
+                self.record_call(name, ImplKind::Real);
+                let w = args.first().map(Value::as_str).unwrap_or_default();
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    if !w.is_empty() {
+                        a.ai.selected_weapon = Some(w);
+                    }
+                }
+                Vec::new()
+            }
+            "AiwWeaponControlEnabled" => {
+                self.record_call(name, ImplKind::Real);
+                let en = args.first().is_some_and(Value::as_bool);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.weapon_control_enabled = en;
+                }
+                Vec::new()
+            }
+            "AiwUseWeaponForRounds" => {
+                self.record_call(name, ImplKind::Real);
+                let rounds = args.first().map(Value::as_i32).unwrap_or(0).max(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.fire_rounds = rounds;
+                }
+                Vec::new()
+            }
+            "AiwUseWeaponAtWill" => {
+                self.record_call(name, ImplKind::Real);
+                let en = args.first().is_some_and(Value::as_bool);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.fire_at_will = en;
+                }
+                Vec::new()
+            }
+            "AiwResetWeapon" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.fire_rounds = 0;
+                    a.ai.fire_at_will = false;
+                    a.ai.fire_cooldown = 0.0;
+                }
+                Vec::new()
+            }
+            "AiwSetTargetActorWithOffset" | "AiwSetTargetActorPredictWithOffset" => {
+                self.record_call(name, ImplKind::Real);
+                let tgt = args.first().map(Value::as_handle).unwrap_or(0);
+                let off = read_vec3(args, 1);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.weapon_target_actor = (tgt != 0).then_some(tgt);
+                    a.ai.weapon_target_offset = off;
+                    a.ai.weapon_target_pos = None;
+                }
+                Vec::new()
+            }
+            "AiwSetTargetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                let pos = read_vec3(args, 0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.weapon_target_pos = Some(pos);
+                    a.ai.weapon_target_actor = None;
+                }
+                Vec::new()
+            }
+            "AiwGetSelectedWeaponsMaxRange" => {
+                self.record_call(name, ImplKind::Real);
+                let range = self
+                    .actors
+                    .get(&caller)
+                    .and_then(|a| a.ai.selected_weapon.as_deref())
+                    .and_then(|w| self.weapon_lib.as_ref()?.lookup_weapon(w))
+                    .map(|s| (s.speed * s.fuse).max(s.radius))
+                    .unwrap_or(14.0);
+                vec![Value::Float(range)]
+            }
+            "AiwCreateAoe" => {
+                self.record_call(name, ImplKind::Real);
+                let aoe_name = args.first().map(Value::as_str).unwrap_or_default();
+                let pos = read_vec3(args, 1);
+                let owner = args.get(7).map(Value::as_handle).unwrap_or(caller);
+                let spec = self
+                    .weapon_lib
+                    .as_ref()
+                    .and_then(|vl| vl.lookup_weapon(&aoe_name));
+                let radius = spec.as_ref().map(|s| s.radius.max(1.5)).unwrap_or(2.0);
+                let damage = spec.as_ref().map(|s| s.damage).unwrap_or(20.0);
+                let hit_reaction = spec.as_ref().map(|s| s.hit_reaction).unwrap_or(0);
+                let particle = spec
+                    .as_ref()
+                    .map(|s| s.particle.clone())
+                    .unwrap_or_default();
+                let sound = spec.as_ref().map(|s| s.sound.clone()).unwrap_or_default();
+                self.pending_actions.push(HostAction::AiAoe {
+                    owner,
+                    pos,
+                    radius,
+                    damage,
+                    hit_reaction,
+                    particle,
+                    sound,
+                });
+                Vec::new()
+            }
+            "AiwAllowFriendlyFire" | "SniperAntSetMode" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "AieSfxSetVolume" => {
+                self.record_call(name, ImplKind::Real);
+                let sname = args.first().map(Value::as_str).unwrap_or_default();
+                let volume = args.get(1).map(Value::as_f32).unwrap_or(1.0);
+                self.pending_actions.push(HostAction::SetSfxVolume {
+                    name: sname,
+                    volume,
+                });
+                Vec::new()
+            }
+            "AieLoopedSoundPlay" => {
+                self.record_call(name, ImplKind::Real);
+                let sname = args.first().map(Value::as_str).unwrap_or_default();
+                self.pending_actions.push(HostAction::PlaySfx {
+                    caller,
+                    name: sname,
+                });
+                Vec::new()
+            }
+            "AieLoopedSoundStop" => {
+                self.record_call(name, ImplKind::Real);
+                let sname = args.first().map(Value::as_str).unwrap_or_default();
+                self.pending_actions.push(HostAction::StopSfx {
+                    caller,
+                    name: sname,
+                });
+                Vec::new()
+            }
+            "AieSetParticle" => {
+                self.record_call(name, ImplKind::Real);
+                let pname = args.first().map(Value::as_str).unwrap_or_default();
+                let pos = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.position)
+                    .unwrap_or([0.0; 3]);
+                let h = self.next_particle_handle;
+                self.next_particle_handle += 1;
+                self.particle_emitters.insert(h, (true, 0.0));
+                self.pending_actions.push(HostAction::ParticleEmitterCreate {
+                    handle: h,
+                    name: pname,
+                    pos,
+                    lod_override: None,
+                    actor_name: self.actors.get(&caller).map(|a| a.name.clone()),
+                });
+                vec![Value::Int(h as i32)]
+            }
+            "AieParticleKill" | "AieSetVelocitySound" | "AieKillVelocitySound" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
             }
             "ActorIsHidden" => {
                 self.record_call(name, ImplKind::Real);

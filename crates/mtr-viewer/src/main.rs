@@ -1203,6 +1203,9 @@ fn screenshot(
                     .is_some_and(|s| s.host.game_state.cball_upgraded);
                 combat.fire_aimed(fire, owner, upgraded, &targets, &p.world, p.player.target_locked);
             }
+            if let Some(s) = scripts.as_mut() {
+                s.drain_ai_attacks(&mut combat);
+            }
             let hits = combat.step(dt, &p.world, &targets);
             if !hits.is_empty() {
                 if let Some(s) = scripts.as_mut() {
@@ -1962,6 +1965,9 @@ impl ApplicationHandler for App {
                                 &p.world,
                                 p.player.target_locked,
                             );
+                        }
+                        if let Some(sc) = self.scripts.as_mut() {
+                            sc.drain_ai_attacks(&mut self.combat);
                         }
                         let hits = self.combat.step(dt, &p.world, &targets);
                         if !hits.is_empty() {

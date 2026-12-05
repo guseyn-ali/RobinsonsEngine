@@ -51,6 +51,24 @@ pub enum PendingParticle {
     },
 }
 
+pub enum PendingAiAttack {
+    Projectile {
+        owner: u32,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        weapon: String,
+    },
+    Aoe {
+        owner: u32,
+        pos: [f32; 3],
+        radius: f32,
+        damage: f32,
+        hit_reaction: i32,
+        particle: String,
+        sound: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct TriggerVolume {
     pub handle: u32,
@@ -105,6 +123,7 @@ pub struct ScriptRuntime {
     pub pending_particles: Vec<PendingParticle>,
     pub pending_cam: Vec<crate::gamecam::CameraEvent>,
     pub pending_cast: Vec<(String, String)>,
+    pub pending_ai_attacks: Vec<PendingAiAttack>,
     pending_motions: HashMap<String, (String, f32)>,
     /// What each `pathfollowercam.sx` camera's Init set up (target actor or point, time),
     /// used when it is activated.
@@ -395,6 +414,12 @@ impl ScriptRuntime {
             .min_by_key(|(r, _)| *r)
             .map(|(_, p)| p)
             .unwrap_or([0.0; 3]);
+        let weapons_path = root.join("data/var/weapons/weapons.lib");
+        if let Ok(bytes) = std::fs::read(&weapons_path) {
+            if let Ok(vl) = mtr_formats::varlib::VarLib::parse(&bytes) {
+                host.weapon_lib = Some(vl);
+            }
+        }
         if let Ok(bytes) = std::fs::read(file) {
             if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
                 for ch in &dbl.chunks {
@@ -446,6 +471,7 @@ impl ScriptRuntime {
             pending_particles: Vec::new(),
             pending_cam: Vec::new(),
             pending_cast: Vec::new(),
+            pending_ai_attacks: Vec::new(),
             pending_motions: HashMap::new(),
             path_cam_setup: HashMap::new(),
             last_general_cam: None,
@@ -964,6 +990,38 @@ impl ScriptRuntime {
                         amplitude,
                         frequency,
                         axes,
+                    });
+                }
+                HostAction::AiWeaponFire {
+                    owner,
+                    origin,
+                    dir,
+                    weapon,
+                } => {
+                    self.pending_ai_attacks.push(PendingAiAttack::Projectile {
+                        owner,
+                        origin,
+                        dir,
+                        weapon,
+                    });
+                }
+                HostAction::AiAoe {
+                    owner,
+                    pos,
+                    radius,
+                    damage,
+                    hit_reaction,
+                    particle,
+                    sound,
+                } => {
+                    self.pending_ai_attacks.push(PendingAiAttack::Aoe {
+                        owner,
+                        pos,
+                        radius,
+                        damage,
+                        hit_reaction,
+                        particle,
+                        sound,
                     });
                 }
                 _ => {}
@@ -1606,6 +1664,17 @@ impl ScriptRuntime {
             }
         }
         let mut out = Vec::new();
+        if let Some(av) = self.host.actors.get(&self.host.avatar_handle) {
+            if !av.dead {
+                out.push(crate::combat::HitTarget {
+                    handle: self.host.avatar_handle,
+                    pos: glam::Vec3::from(av.position),
+                    radius: 0.55,
+                    bounds: None,
+                    priority: 0,
+                });
+            }
+        }
         for (&handle, actor) in &self.host.actors {
             if handle == 0 || handle == self.host.avatar_handle || actor.dead || !actor.active {
                 continue;
@@ -1699,19 +1768,34 @@ impl ScriptRuntime {
                         Value::Int(id),
                     );
                     if *damage > 0.0 {
+                        let mut died = false;
+                        let mut hp_now = None;
                         if let Some(a) = self.host.actors.get_mut(target) {
                             if a.invulnerable_timer <= 0.0 && !a.dead {
                                 let was_alive = a.health > 0.0;
                                 a.health = (a.health - *damage).max(0.0);
+                                hp_now = Some((a.health, a.max_health));
                                 if was_alive && a.health <= 0.0 {
-                                    self.world.send_to_actor(
-                                        *target,
-                                        avatar,
-                                        "ManDown".into(),
-                                        Value::Handle(avatar),
-                                    );
+                                    died = true;
                                 }
                             }
+                        }
+                        if *target == avatar {
+                            if let Some((hp, max_hp)) = hp_now {
+                                self.player_health = hp;
+                                self.player_max_health = max_hp;
+                                println!("scripts: Wilbur HP {hp:.0}/{max_hp:.0}");
+                            }
+                            if died {
+                                self.kill_avatar();
+                            }
+                        } else if died {
+                            self.world.send_to_actor(
+                                *target,
+                                avatar,
+                                "ManDown".into(),
+                                Value::Handle(avatar),
+                            );
                         }
                     }
                     if !particle.is_empty() {
@@ -1777,6 +1861,68 @@ impl ScriptRuntime {
                             pos: Some(point.to_array()),
                         });
                     }
+                }
+            }
+        }
+    }
+
+    /// Drains queued enemy `Aiw*` attacks into `CombatSystem` using `weapons.lib` tuning.
+    pub fn drain_ai_attacks(&mut self, combat: &mut crate::combat::CombatSystem) {
+        let av = self.host.avatar_handle;
+        for atk in self.pending_ai_attacks.drain(..) {
+            match atk {
+                PendingAiAttack::Projectile {
+                    owner,
+                    origin,
+                    dir,
+                    weapon,
+                } => {
+                    let spec = self
+                        .host
+                        .weapon_lib
+                        .as_ref()
+                        .and_then(|vl| vl.lookup_weapon(&weapon));
+                    let speed = spec.as_ref().map(|s| s.speed).unwrap_or(15.0);
+                    let fuse = spec.as_ref().map(|s| s.fuse).unwrap_or(2.0);
+                    let dmg = spec.as_ref().map(|s| s.damage).unwrap_or(25.0);
+                    let react = spec.as_ref().map(|s| s.hit_reaction).unwrap_or(0);
+                    let part = spec
+                        .as_ref()
+                        .map(|s| s.particle.clone())
+                        .unwrap_or_default();
+                    let snd = spec.as_ref().map(|s| s.sound.clone()).unwrap_or_default();
+                    combat.fire_enemy_projectile(
+                        owner,
+                        Some(av),
+                        glam::Vec3::from(origin),
+                        glam::Vec3::from(dir),
+                        speed,
+                        fuse,
+                        dmg,
+                        react,
+                        part,
+                        snd,
+                    );
+                }
+                PendingAiAttack::Aoe {
+                    owner,
+                    pos,
+                    radius,
+                    damage,
+                    hit_reaction,
+                    particle,
+                    sound,
+                } => {
+                    combat.fire_enemy_aoe(
+                        owner,
+                        Some(av),
+                        glam::Vec3::from(pos),
+                        radius,
+                        damage,
+                        hit_reaction,
+                        particle,
+                        sound,
+                    );
                 }
             }
         }

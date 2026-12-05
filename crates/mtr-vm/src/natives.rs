@@ -279,6 +279,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "UseNavMesh_Activate"
         | "UseNavMesh_Deactivate"
         | "AibStopTurning"
+        | "AieParticleKill"
         | "AinmReset"
         | "DisassemblerFXReset"
         | "DisassemblerCenterBoundingSphere" => Some((
@@ -306,6 +307,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "EndGroupActions" => Some((Some(2), 0, RET_NONE, Confidence::High, "void (delta -2)")),
         "AibSetDeactive"
         | "AibTurnAtSpeed"
+        | "AiwSelectWeapon"
+        | "AiwUseWeaponForRounds"
+        | "AiwWeaponControlEnabled"
+        | "AiwAllowFriendlyFire"
+        | "AieLoopedSoundStop"
+        | "AieKillVelocitySound"
+        | "SniperAntSetMode"
         | "AinmSetNavMode"
         | "AinmSetNavSpeed"
         | "AinmSetNonStopWander"
@@ -323,12 +331,61 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "DisassemblerFXSetAlpha"
         | "DisassemblerCrateCableHack"
         | "MoveAllowForward" => Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)")),
-        "UseNavMesh_SetTarget" | "AinmSetStartPosition" | "AibTurnToPoint" => Some((
+        "UseNavMesh_SetTarget"
+        | "AinmSetStartPosition"
+        | "AibTurnToPoint"
+        | "AiwSetTargetPosition" => Some((
             Some(3),
             0,
             RET_NONE,
             Confidence::Proven,
             "pops vec3 (3), returns none (delta -3)",
+        )),
+        "AiwAddWeapon"
+        | "AiwAddSecondaryWeapon"
+        | "AiwUseWeaponAtWill"
+        | "AieSfxSetVolume"
+        | "AieLoopedSoundPlay" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops 2 args, returns none (delta -2)",
+        )),
+        "AiwSetTargetActorWithOffset" | "AiwSetTargetActorPredictWithOffset" => Some((
+            Some(4),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (actor, ox, oy, oz) (4), returns none (delta -4)",
+        )),
+        "AiwCreateAoe" => Some((
+            Some(8),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (name, pos3, dir3, owner) (8), returns none (delta -8)",
+        )),
+        "AiwGetSelectedWeaponsMaxRange" => Some((
+            Some(0),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "0-arg, pushes max range float (delta +1)",
+        )),
+        "AieSetParticle" => Some((
+            Some(5),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops 5 args, pushes handle (delta -4)",
+        )),
+        "AieSetVelocitySound" => Some((
+            Some(6),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops 6 args, returns none (delta -6)",
         )),
         "UseNavMesh_GetPointOnMesh" | "AinsGetPointInsideShape" => Some((
             Some(3),

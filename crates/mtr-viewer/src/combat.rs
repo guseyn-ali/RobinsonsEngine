@@ -46,9 +46,11 @@ pub struct Projectile {
     pub damage: f32,
     pub four_cc: &'static str,
     pub hit_reaction: i32,
-    pub impact_particle: &'static str,
-    pub impact_sound: &'static str,
+    pub impact_particle: String,
+    pub impact_sound: String,
     pub owner: u32,
+    pub aoe_radius: f32,
+    pub target_filter: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,20 +62,20 @@ pub enum CombatHit {
         from_dir: Vec3,
         damage: f32,
         hit_reaction: i32,
-        particle: &'static str,
-        sound: &'static str,
+        particle: String,
+        sound: String,
     },
     Timeout {
         point: Vec3,
-        particle: &'static str,
-        sound: &'static str,
+        particle: String,
+        sound: String,
     },
     Message {
         target: u32,
         msg: &'static str,
         point: Vec3,
-        particle: &'static str,
-        sound: &'static str,
+        particle: String,
+        sound: String,
     },
 }
 
@@ -156,16 +158,18 @@ impl CombatSystem {
                     damage,
                     four_cc: "cg",
                     hit_reaction: 0,
-                    impact_particle: "CBallImpact",
-                    impact_sound: "cg_hit",
+                    impact_particle: "CBallImpact".into(),
+                    impact_sound: "cg_hit".into(),
                     owner,
+                    aoe_radius: 0.0,
+                    target_filter: None,
                 });
             }
             GadgetKind::HavocGlove => {
                 self.pending_hits.push(CombatHit::Timeout {
                     point: fire.origin + dir * 0.5,
-                    particle: "HGloveUppercut",
-                    sound: "havochit",
+                    particle: "HGloveUppercut".into(),
+                    sound: "havochit".into(),
                 });
                 // Emit a short-lived melee/AoE probe represented as a pending area check
                 // (vel only carries the direction; the probe resolves on the next step).
@@ -177,9 +181,11 @@ impl CombatSystem {
                     damage: HAVOC_DAMAGE,
                     four_cc: "hg",
                     hit_reaction: HAVOC_HIT_REACTION,
-                    impact_particle: "HGloveUppercut",
-                    impact_sound: "havochit",
+                    impact_particle: "HGloveUppercut".into(),
+                    impact_sound: "havochit".into(),
                     owner,
+                    aoe_radius: HAVOC_RADIUS,
+                    target_filter: None,
                 });
             }
             GadgetKind::Disassembler => {
@@ -191,9 +197,11 @@ impl CombatSystem {
                     damage: 0.0,
                     four_cc: "disa",
                     hit_reaction: 0,
-                    impact_particle: "Disa1Shot",
-                    impact_sound: "dafire",
+                    impact_particle: "Disa1Shot".into(),
+                    impact_sound: "dafire".into(),
                     owner,
+                    aoe_radius: 0.0,
+                    target_filter: None,
                 });
             }
             GadgetKind::Scanner => {
@@ -205,12 +213,74 @@ impl CombatSystem {
                     damage: 0.0,
                     four_cc: "scan",
                     hit_reaction: 0,
-                    impact_particle: "",
-                    impact_sound: "target_scan_loop",
+                    impact_particle: String::new(),
+                    impact_sound: "target_scan_loop".into(),
                     owner,
+                    aoe_radius: 0.0,
+                    target_filter: None,
                 });
             }
         }
+    }
+
+    /// Fires an enemy projectile using `weapons.lib` tuning (`speed`, `fuse`, `damage`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fire_enemy_projectile(
+        &mut self,
+        owner: u32,
+        target_filter: Option<u32>,
+        origin: Vec3,
+        dir: Vec3,
+        speed: f32,
+        fuse: f32,
+        damage: f32,
+        hit_reaction: i32,
+        particle: String,
+        sound: String,
+    ) {
+        self.projectiles.push(Projectile {
+            pos: origin,
+            vel: dir.normalize_or_zero() * speed.max(1.0),
+            fuse: fuse.max(0.1),
+            bounces_left: 0,
+            damage,
+            four_cc: "ai",
+            hit_reaction,
+            impact_particle: particle,
+            impact_sound: sound,
+            owner,
+            aoe_radius: 0.0,
+            target_filter,
+        });
+    }
+
+    /// Fires an enemy area-of-effect attack (`AiwCreateAoe`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fire_enemy_aoe(
+        &mut self,
+        owner: u32,
+        target_filter: Option<u32>,
+        pos: Vec3,
+        radius: f32,
+        damage: f32,
+        hit_reaction: i32,
+        particle: String,
+        sound: String,
+    ) {
+        self.projectiles.push(Projectile {
+            pos,
+            vel: Vec3::ZERO,
+            fuse: 0.05,
+            bounces_left: 0,
+            damage,
+            four_cc: "ai",
+            hit_reaction,
+            impact_particle: particle,
+            impact_sound: sound,
+            owner,
+            aoe_radius: radius.max(0.5),
+            target_filter,
+        });
     }
 
     pub fn step(
@@ -223,24 +293,29 @@ impl CombatSystem {
         let mut alive = Vec::with_capacity(self.projectiles.len());
 
         for mut p in self.projectiles.drain(..) {
-            if p.four_cc == "hg" {
-                // Area-of-effect slam/uppercut around Wilbur's front.
-                let center = p.pos + p.vel.normalize_or_zero() * 0.6;
+            if p.aoe_radius > 0.0 {
+                let center = if p.four_cc == "hg" {
+                    p.pos + p.vel.normalize_or_zero() * 0.6
+                } else {
+                    p.pos
+                };
                 for tgt in targets {
-                    if tgt.handle == p.owner {
+                    if tgt.handle == p.owner || p.target_filter.is_some_and(|f| f != tgt.handle) {
                         continue;
                     }
                     let dist = target_distance(center, tgt);
-                    if dist <= HAVOC_RADIUS && world.ray(p.pos, tgt.pos + Vec3::Y * 0.5).is_none() {
+                    if dist <= p.aoe_radius
+                        && world.ray(p.pos, tgt.pos + Vec3::Y * 0.5).is_none()
+                    {
                         hits.push(CombatHit::Actor {
                             target: tgt.handle,
-                            four_cc: "hg",
+                            four_cc: p.four_cc,
                             point: tgt.pos + Vec3::Y * 0.5,
                             from_dir: p.vel.normalize_or_zero(),
                             damage: p.damage,
                             hit_reaction: p.hit_reaction,
-                            particle: p.impact_particle,
-                            sound: p.impact_sound,
+                            particle: p.impact_particle.clone(),
+                            sound: p.impact_sound.clone(),
                         });
                     }
                 }
@@ -254,7 +329,7 @@ impl CombatSystem {
 
             let mut best_actor: Option<(f32, &HitTarget)> = None;
             for tgt in targets {
-                if tgt.handle == p.owner {
+                if tgt.handle == p.owner || p.target_filter.is_some_and(|f| f != tgt.handle) {
                     continue;
                 }
                 if let Some(t) = ray_hits_target(p.pos, next, tgt) {
@@ -319,8 +394,8 @@ impl CombatSystem {
             } else {
                 hits.push(CombatHit::Timeout {
                     point: p.pos,
-                    particle: "CBallFizzle",
-                    sound: "cg_miss",
+                    particle: "CBallFizzle".into(),
+                    sound: "cg_miss".into(),
                 });
             }
         }
@@ -590,5 +665,72 @@ mod tests {
             false,
         );
         assert!(sys.projectiles[0].vel.y > 0.5, "should pitch up toward priority=1 target");
+    }
+
+    #[test]
+    fn enemy_projectile_and_aoe_hit_wilbur() {
+        let world = CollisionWorld::from_tris(floor(0.0));
+        let mut sys = CombatSystem::default();
+        let wilbur = HitTarget {
+            handle: 1,
+            pos: Vec3::new(3.0, 0.0, 0.0),
+            radius: 0.55,
+            bounds: None,
+            priority: 0,
+        };
+        let other_enemy = HitTarget {
+            handle: 2,
+            pos: Vec3::new(1.5, 0.0, 0.0),
+            radius: 0.55,
+            bounds: None,
+            priority: 0,
+        };
+        let targets = vec![wilbur, other_enemy];
+
+        // Enemy projectile with target_filter=Some(1) skips other_enemy (#2) and hits Wilbur (#1).
+        sys.fire_enemy_projectile(
+            99,
+            Some(1),
+            Vec3::new(0.0, 0.6, 0.0),
+            Vec3::X,
+            20.0,
+            2.0,
+            25.0,
+            0,
+            String::new(),
+            String::new(),
+        );
+        let hits = sys.step(0.2, &world, &targets);
+        assert!(matches!(
+            hits.as_slice(),
+            [CombatHit::Actor {
+                target: 1,
+                four_cc: "ai",
+                damage,
+                ..
+            }] if (*damage - 25.0).abs() < 1e-3
+        ));
+
+        // Enemy AoE hits Wilbur within radius.
+        sys.fire_enemy_aoe(
+            99,
+            Some(1),
+            Vec3::new(2.5, 0.5, 0.0),
+            2.0,
+            20.0,
+            0,
+            String::new(),
+            String::new(),
+        );
+        let hits2 = sys.step(0.05, &world, &targets);
+        assert!(matches!(
+            hits2.as_slice(),
+            [CombatHit::Actor {
+                target: 1,
+                four_cc: "ai",
+                damage,
+                ..
+            }] if (*damage - 20.0).abs() < 1e-3
+        ));
     }
 }
