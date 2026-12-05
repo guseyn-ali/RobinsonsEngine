@@ -56,6 +56,46 @@ pub struct ActorState {
     pub health: f32,
     pub max_health: f32,
     pub invulnerable_timer: f32,
+    pub ai: AiState,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiState {
+    pub alert: i32,
+    pub perception_deactive: bool,
+    pub visual_radius_idle: f32,
+    pub visual_radius_alert: f32,
+    pub hearing_radius: f32,
+    pub min_aggro_radius: f32,
+    pub fov_cos_idle: f32,
+    pub fov_cos_alert: f32,
+    pub target_handle: u32,
+    pub last_known_pos: Option<[f32; 3]>,
+    pub last_seen_time: f32,
+    pub in_sight: bool,
+    pub last_collision_time: f32,
+    pub last_enemy_collision_time: f32,
+}
+
+impl Default for AiState {
+    fn default() -> Self {
+        Self {
+            alert: 0,
+            perception_deactive: false,
+            visual_radius_idle: 15.0,  // guessed default until AipSetVisualRadius
+            visual_radius_alert: 30.0, // guessed default until AipSetVisualRadius
+            hearing_radius: 10.0,      // guessed default until AipSetHearingRadius
+            min_aggro_radius: 0.0,
+            fov_cos_idle: -0.1,
+            fov_cos_alert: -1.0,
+            target_handle: 0,
+            last_known_pos: None,
+            last_seen_time: -1000.0,
+            in_sight: false,
+            last_collision_time: -1.0,
+            last_enemy_collision_time: -1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +134,7 @@ impl ActorState {
             health: 100.0,
             max_health: 100.0,
             invulnerable_timer: 0.0,
+            ai: AiState::default(),
         }
     }
 }
@@ -262,6 +303,14 @@ pub enum HostAction {
     },
 }
 
+struct LosChecker(Box<dyn Fn([f32; 3], [f32; 3]) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for LosChecker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LosChecker(..)")
+    }
+}
+
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
 /// persistent globals, parameters, actor positions/visibility, and message routing.
 #[derive(Debug)]
@@ -310,6 +359,7 @@ pub struct WorldHost {
     pub target_locked: bool,
     munition_impacts: BTreeMap<i32, MunitionImpact>,
     next_impact_id: i32,
+    los_checker: Option<LosChecker>,
 }
 
 pub fn four_cc_int(s: &str) -> i32 {
@@ -371,7 +421,140 @@ impl WorldHost {
             target_locked: false,
             munition_impacts: BTreeMap::new(),
             next_impact_id: 1,
+            los_checker: None,
         }
+    }
+
+    pub fn set_los_checker<F>(&mut self, f: F)
+    where
+        F: Fn([f32; 3], [f32; 3]) -> bool + Send + Sync + 'static,
+    {
+        self.los_checker = Some(LosChecker(Box::new(f)));
+    }
+
+    pub fn check_los(&self, from: [f32; 3], to: [f32; 3]) -> bool {
+        self.los_checker.as_ref().is_none_or(|f| (f.0)(from, to))
+    }
+
+    fn evaluate_insight(&mut self, caller: u32) -> bool {
+        let av = self.avatar_handle;
+        let Some(me) = self.actors.get(&caller).cloned() else {
+            return false;
+        };
+        if me.ai.perception_deactive || me.dead || av == 0 || av == caller {
+            if let Some(a) = self.actors.get_mut(&caller) {
+                a.ai.in_sight = false;
+            }
+            return false;
+        }
+        let Some(tgt) = self.actors.get(&av) else {
+            return false;
+        };
+        let dx = tgt.position[0] - me.position[0];
+        let dy = tgt.position[1] - me.position[1];
+        let dz = tgt.position[2] - me.position[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let radius = if me.ai.alert > 0 {
+            me.ai.visual_radius_alert
+        } else {
+            me.ai.visual_radius_idle
+        };
+        if dist_sq > radius * radius {
+            if let Some(a) = self.actors.get_mut(&caller) {
+                a.ai.in_sight = false;
+            }
+            return false;
+        }
+        let dist_xz = (dx * dx + dz * dz).sqrt();
+        let fov_cos = if me.ai.alert > 0 {
+            me.ai.fov_cos_alert
+        } else {
+            me.ai.fov_cos_idle
+        };
+        if dist_sq > me.ai.min_aggro_radius * me.ai.min_aggro_radius
+            && fov_cos > -0.99
+            && dist_xz > 1e-4
+        {
+            let fxz = (me.facing[0] * me.facing[0] + me.facing[2] * me.facing[2]).sqrt();
+            if fxz > 1e-4 {
+                let dot = (dx * me.facing[0] + dz * me.facing[2]) / (dist_xz * fxz);
+                if dot < fov_cos {
+                    if let Some(a) = self.actors.get_mut(&caller) {
+                        a.ai.in_sight = false;
+                    }
+                    return false;
+                }
+            }
+        }
+        let eye_from = [me.position[0], me.position[1] + 0.8, me.position[2]];
+        let eye_to = [tgt.position[0], tgt.position[1] + 0.8, tgt.position[2]];
+        let los = self.check_los(eye_from, eye_to);
+        let tgt_pos = tgt.position;
+        if let Some(a) = self.actors.get_mut(&caller) {
+            a.ai.in_sight = los;
+            if los {
+                a.ai.target_handle = av;
+                a.ai.last_known_pos = Some(tgt_pos);
+                a.ai.last_seen_time = self.time;
+            }
+        }
+        los
+    }
+
+    fn ai_target_pos(&self, caller: u32) -> Option<[f32; 3]> {
+        let me = self.actors.get(&caller)?;
+        let h = if me.ai.target_handle != 0 {
+            me.ai.target_handle
+        } else {
+            self.avatar_handle
+        };
+        if me.ai.in_sight {
+            self.actors.get(&h).map(|t| t.position)
+        } else {
+            me.ai
+                .last_known_pos
+                .or_else(|| self.actors.get(&h).map(|t| t.position))
+        }
+    }
+
+    fn ai_target_distance_sq(&self, caller: u32) -> f32 {
+        let Some(me) = self.actors.get(&caller) else {
+            return 1e9;
+        };
+        let Some(tp) = self.ai_target_pos(caller) else {
+            return 1e9;
+        };
+        let dx = tp[0] - me.position[0];
+        let dy = tp[1] - me.position[1];
+        let dz = tp[2] - me.position[2];
+        dx * dx + dy * dy + dz * dz
+    }
+
+    fn ai_last_known_dot(&self, caller: u32) -> f32 {
+        let Some(me) = self.actors.get(&caller) else {
+            return 1.0;
+        };
+        let Some(tp) = self.ai_target_pos(caller) else {
+            return 1.0;
+        };
+        let dx = tp[0] - me.position[0];
+        let dz = tp[2] - me.position[2];
+        let d = (dx * dx + dz * dz).sqrt();
+        let f = (me.facing[0] * me.facing[0] + me.facing[2] * me.facing[2]).sqrt();
+        if d < 1e-4 || f < 1e-4 {
+            return 1.0;
+        }
+        ((dx * me.facing[0] + dz * me.facing[2]) / (d * f)).clamp(-1.0, 1.0)
+    }
+
+    fn ai_heading_to(&self, caller: u32) -> f32 {
+        let Some(me) = self.actors.get(&caller) else {
+            return 0.0;
+        };
+        let Some(tp) = self.ai_target_pos(caller) else {
+            return 0.0;
+        };
+        (tp[0] - me.position[0]).atan2(tp[2] - me.position[2])
     }
 
     pub fn record_munition_impact(&mut self, impact: MunitionImpact) -> i32 {
@@ -2558,9 +2741,142 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 Vec::new()
             }
+            "AipSetAlert" => {
+                self.record_call(name, ImplKind::Real);
+                let alert = args.first().map(Value::as_i32).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.alert = alert;
+                }
+                Vec::new()
+            }
+            "AipSetVisualRadius" => {
+                self.record_call(name, ImplKind::Real);
+                let idle = args.first().map(Value::as_f32).unwrap_or(15.0).max(0.0);
+                let alert = args.get(1).map(Value::as_f32).unwrap_or(idle).max(idle);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.visual_radius_idle = idle;
+                    a.ai.visual_radius_alert = alert;
+                }
+                Vec::new()
+            }
+            "AipSetHearingRadius" => {
+                self.record_call(name, ImplKind::Real);
+                let r = args.first().map(Value::as_f32).unwrap_or(10.0).max(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.hearing_radius = r;
+                }
+                Vec::new()
+            }
+            "AipSetMinAggroRadius" => {
+                self.record_call(name, ImplKind::Real);
+                let r = args.first().map(Value::as_f32).unwrap_or(0.0).max(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.min_aggro_radius = r;
+                }
+                Vec::new()
+            }
+            "AipSetFov" => {
+                self.record_call(name, ImplKind::Real);
+                let idle = args.first().map(Value::as_f32).unwrap_or(-0.1);
+                let alert = args.get(1).map(Value::as_f32).unwrap_or(-1.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.fov_cos_idle = idle;
+                    a.ai.fov_cos_alert = alert;
+                }
+                Vec::new()
+            }
+            "AipSetDeactive" => {
+                self.record_call(name, ImplKind::Real);
+                let deactive = args.first().is_some_and(Value::as_bool);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.perception_deactive = deactive;
+                    if deactive {
+                        a.ai.in_sight = false;
+                    }
+                }
+                Vec::new()
+            }
+            "AipReset" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.alert = 0;
+                    a.ai.target_handle = 0;
+                    a.ai.last_known_pos = None;
+                    a.ai.last_seen_time = -1000.0;
+                    a.ai.in_sight = false;
+                }
+                Vec::new()
+            }
+            "AipInsight" => {
+                self.record_call(name, ImplKind::Real);
+                let seen = self.evaluate_insight(caller);
+                vec![Value::Int(i32::from(seen))]
+            }
+            "AipDistanceSqrd" => {
+                self.record_call(name, ImplKind::Real);
+                let d2 = self.ai_target_distance_sq(caller);
+                vec![Value::Float(d2)]
+            }
+            "AipGetTargetPosition" => {
+                self.record_call(name, ImplKind::Real);
+                let p = self
+                    .ai_target_pos(caller)
+                    .or_else(|| self.actors.get(&caller).map(|a| a.position))
+                    .unwrap_or([0.0; 3]);
+                vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
+            }
+            "AipTargetHandle" => {
+                self.record_call(name, ImplKind::Real);
+                let h = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.ai.target_handle)
+                    .unwrap_or(0);
+                vec![Value::Handle(h)]
+            }
+            "AipGetLastKnownDot" => {
+                self.record_call(name, ImplKind::Real);
+                let dot = self.ai_last_known_dot(caller);
+                vec![Value::Float(dot)]
+            }
+            "AipGetRecentContact" => {
+                self.record_call(name, ImplKind::Real);
+                let max_age = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let recent = self.actors.get(&caller).is_some_and(|a| {
+                    a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= max_age
+                });
+                vec![Value::Int(i32::from(recent))]
+            }
+            "AipGetHeadingTo" => {
+                self.record_call(name, ImplKind::Real);
+                let yaw = self.ai_heading_to(caller);
+                vec![Value::Float(yaw)]
+            }
+            "AipGetAtLeastOneStimulis" => {
+                self.record_call(name, ImplKind::Real);
+                let stim = self.actors.get(&caller).is_some_and(|a| {
+                    a.ai.in_sight
+                        || (a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= 2.0)
+                });
+                vec![Value::Int(i32::from(stim))]
+            }
+            "AipLastCollisionTime" => {
+                self.record_call(name, ImplKind::Real);
+                let t = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.ai.last_collision_time)
+                    .unwrap_or(-1.0);
+                vec![Value::Float(t)]
+            }
             "AipLastEnemyCollisionTime" => {
-                self.record_call(name, ImplKind::Stub);
-                vec![Value::Float(-1.0)]
+                self.record_call(name, ImplKind::Real);
+                let t = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.ai.last_enemy_collision_time)
+                    .unwrap_or(-1.0);
+                vec![Value::Float(t)]
             }
             "ActorIsHidden" => {
                 self.record_call(name, ImplKind::Real);
@@ -4081,5 +4397,74 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn ai_perception_radius_fov_and_los() {
+        let mut host = WorldHost::new("a2_oldtown");
+        host.register_actor(1, "wilbur", [0.0, 0.0, 10.0]);
+        host.avatar_handle = 1;
+        host.register_actor(2, "ant1", [0.0, 0.0, 0.0]);
+        host.advance(1.0);
+
+        // Configure radius=15, fov_idle=0.5 (~60 deg half-angle), fov_alert=-1.0.
+        host.call_native(
+            2,
+            "AipSetVisualRadius",
+            &[Value::Float(15.0), Value::Float(30.0)],
+            &signature("AipSetVisualRadius", -2),
+        )
+        .unwrap();
+        host.call_native(
+            2,
+            "AipSetFov",
+            &[Value::Float(0.5), Value::Float(-1.0)],
+            &signature("AipSetFov", -2),
+        )
+        .unwrap();
+
+        // Clear LOS, inside radius & FOV -> AipInsight = 1.
+        let r = host
+            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+            .unwrap();
+        assert_eq!(r[0].as_i32(), 1);
+        assert_eq!(
+            host.call_native(2, "AipTargetHandle", &[], &signature("AipTargetHandle", 1))
+                .unwrap()[0]
+                .as_handle(),
+            1
+        );
+
+        // Wall at z = 5.0 blocks LOS -> AipInsight = 0.
+        host.set_los_checker(|from, to| !(from[2] < 5.0 && to[2] > 5.0));
+        let blocked = host
+            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+            .unwrap();
+        assert_eq!(blocked[0].as_i32(), 0);
+        // Recent contact still true within 20s!
+        let recent = host
+            .call_native(
+                2,
+                "AipGetRecentContact",
+                &[Value::Float(20.0)],
+                &signature("AipGetRecentContact", 0),
+            )
+            .unwrap();
+        assert_eq!(recent[0].as_i32(), 1);
+
+        // Clear LOS, but move Wilbur behind ant (z = -5.0) -> outside FOV 0.5 -> 0.
+        host.set_los_checker(|_, _| true);
+        host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, -5.0];
+        let behind = host
+            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+            .unwrap();
+        assert_eq!(behind[0].as_i32(), 0);
+
+        // Move Wilbur out of visual radius (z = 25.0) -> 0.
+        host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, 25.0];
+        let far = host
+            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+            .unwrap();
+        assert_eq!(far[0].as_i32(), 0);
     }
 }

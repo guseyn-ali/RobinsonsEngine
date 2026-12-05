@@ -394,6 +394,14 @@ impl ScriptRuntime {
             .min_by_key(|(r, _)| *r)
             .map(|(_, p)| p)
             .unwrap_or([0.0; 3]);
+        let los_world =
+            std::sync::Arc::new(crate::collide::CollisionWorld::new(&scene.collision_objects));
+        host.set_los_checker(move |from, to| {
+            los_world
+                .ray(glam::Vec3::from(from), glam::Vec3::from(to))
+                .is_none()
+        });
+
         Some(Self {
             world,
             host,

@@ -682,12 +682,52 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "ActorSetInstanceVisRegionStatic"
         | "AipSetHearingRadius"
         | "AipSetVisualRadius"
+        | "AipSetMinAggroRadius"
+        | "AipSetFov"
         | "AipSetAlert" => Some((
             Some((-stack_delta).max(0) as usize),
             0,
             RET_NONE,
             Confidence::High,
-            "engine/AI setter stub",
+            "engine/AI setter",
+        )),
+        "AipReset" => Some((Some(0), 0, RET_NONE, Confidence::Proven, "0-arg void (delta 0)")),
+        "AipGetTargetPosition" => Some((
+            Some(0),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "0-arg, pushes target vec3 (delta +3)",
+        )),
+        "AipDistanceSqrd" | "AipGetLastKnownDot" | "AipLastCollisionTime" | "AipGetHeadingTo" => {
+            Some((
+                Some(0),
+                1,
+                RET_FLOAT,
+                Confidence::Proven,
+                "0-arg, pushes float (delta +1)",
+            ))
+        }
+        "AipInsight" | "AipGetAtLeastOneStimulis" => Some((
+            Some(0),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "0-arg, pushes bool/int (delta +1)",
+        )),
+        "AipTargetHandle" => Some((
+            Some(0),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "0-arg, pushes handle (delta +1)",
+        )),
+        "AipGetRecentContact" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops max_age, pushes bool (delta 0)",
         )),
         "SetProceduralPosition" | "RotateToPoint" | "RotateAtConstantVelocity" => Some((
             Some((-stack_delta).max(0) as usize),
