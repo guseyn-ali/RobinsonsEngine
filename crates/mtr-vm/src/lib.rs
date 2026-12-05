@@ -628,6 +628,20 @@ impl ScriptInstance {
                                 },
                             )
                         })?;
+                    // The signature fixes the stack effect, as the handler does in the original
+                    // engine. A host that returns too few or too many values must not leave
+                    // the script's stack unbalanced: before R2 such leaks hid wrong signatures
+                    // (an ant's stack grew to 4,574 values).
+                    let mut results = results;
+                    results.truncate(sig.ret);
+                    for i in results.len()..sig.ret {
+                        results.push(match sig.ret_types.get(i) {
+                            Some(natives::RetType::Float) => Value::Float(0.0),
+                            Some(natives::RetType::Str) => Value::Str(String::new()),
+                            Some(natives::RetType::Handle) => Value::Handle(0),
+                            _ => Value::Int(0),
+                        });
+                    }
                     self.stack.extend(results);
                     if nat.name == "CallNamedFunction" {
                         if let Some(fname) = args.first().map(Value::as_str) {
@@ -1189,6 +1203,52 @@ mod tests {
         assert_eq!(vm.step(0.0, 100, &mut host).unwrap(), ExecState::Finished);
         assert_eq!(host.calls.get("GetRandomInt"), Some(&1));
         assert_eq!(host.log, vec!["[0x1] GetRandomInt(1, 2)"]);
+    }
+
+    #[test]
+    fn native_stack_effect_follows_the_signature() {
+        // A host that returns no values for a native whose signature pushes one (and one that
+        // returns extras) must still leave the stack as the signature says.
+        use mtr_formats::sx::NativeImport;
+        struct Odd;
+        impl Host for Odd {
+            fn call_native(
+                &mut self,
+                _caller: u32,
+                name: &str,
+                _args: &[Value],
+                _sig: &natives::NativeSig,
+            ) -> Result<Vec<Value>, String> {
+                Ok(match name {
+                    "GetRandomInt" => Vec::new(),
+                    _ => vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+                })
+            }
+        }
+        let mut sx = make_script(
+            &[
+                0x0002, 0x0000, 0x0001, // push 1
+                0x0002, 0x0000, 0x0002, // push 2
+                0x0028, 0x0000, // call_ext GetRandomInt (arity 2, ret 1): host returns none
+                0x0028, 0x0001, // call_ext AieSfxStopAll (0/0): host returns three
+                0x0006, 0x0000, // store var 0: the padded result
+                0x002E, // ret
+            ],
+            vec![var("r")],
+        );
+        for (name, stack_delta) in [("GetRandomInt", -1), ("AieSfxStopAll", 0)] {
+            sx.natives.push(NativeImport {
+                name: name.to_owned(),
+                name_hash: 0,
+                reserved: 0,
+                stack_delta,
+            });
+        }
+        let mut vm = ScriptInstance::new("nat.sx", &sx, 1);
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 100, &mut Odd).unwrap(), ExecState::Finished);
+        assert_eq!(vm.var(0), Some(&Value::Int(0)));
+        assert!(vm.stack().is_empty());
     }
 
     #[test]

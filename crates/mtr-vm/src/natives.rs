@@ -151,6 +151,10 @@ fn exe_signature(name: &str) -> Option<NativeSig> {
             &[I],
             "Wilbur.exe handler 0x4a2a30 (2/1 path, matches script delta)",
         ),
+        // The handler's direct path pops and pushes nothing; its other paths run through
+        // SecuROM. The script's stack change is 0, and the delta heuristic's 1/1 made the
+        // `AieSfxStopAll()` in antsmall.sx's SideSpinFinish underflow once R2 removed a leak.
+        "AieSfxStopAll" => (0, &[], "Wilbur.exe handler 0x537b30 (0/0 path)"),
         // Called by scripts but not registered anywhere in Wilbur.exe: no-ops.
         "ResetAvatarClothes" | "Participant_GetTeam" => (0, &[], "not in Wilbur.exe"),
         "ChangeAvatarClothes" => (1, &[], "not in Wilbur.exe"),

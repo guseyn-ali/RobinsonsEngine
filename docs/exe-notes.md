@@ -163,6 +163,16 @@ Checked this way, each with 25 random inputs against our `WorldHost`: `min`, `ma
 | `GetFacingVector(M)` | row 2 |
 | `SpawnerGetHeadingFromLookAtPoint(from, to)` | `atan2(dx, dz)` |
 
+### Found in the window test: hidden stack leaks
+In the owner's window test, an ant (`antsmall.sx`) faulted with a stack underflow right after
+its `SideSpinFinish` attack, on R2 but not on main. Cause: on main the ant's stack had leaked
+to **4,574 values** by then, from the wrong signatures R2 fixed. That leak hid another wrong
+signature: `AieSfxStopAll` was 1/1 by the delta heuristic, but its handler (`0x537b30`) is 0/0
+on its direct path and the script's stack change is 0. Fixes: `AieSfxStopAll` is 0/0, and the
+VM now makes every native call's stack effect match its signature (it pads missing results
+with zeros and drops extras), so a host bug can't unbalance a script again. A whole-install
+`mtr vm` run with a temporary check found no host returning a different count.
+
 ## K4a: VM opcodes ✅
 
 The interpreter is `0x57F8A0`. It dispatches `movzwl (pc)` through a 51-entry jump table at
