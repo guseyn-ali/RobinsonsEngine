@@ -116,6 +116,7 @@ pub struct ScriptRuntime {
     forced_inside: Option<(u32, f32)>,
     logged_once: HashSet<String>,
     triggers_uploaded: bool,
+    collision_world: std::sync::Arc<crate::collide::CollisionWorld>,
 }
 
 fn find_script_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -394,8 +395,20 @@ impl ScriptRuntime {
             .min_by_key(|(r, _)| *r)
             .map(|(_, p)| p)
             .unwrap_or([0.0; 3]);
+        if let Ok(bytes) = std::fs::read(file) {
+            if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
+                for ch in &dbl.chunks {
+                    if ch.kind == mtr_formats::navmesh::CHUNK_NAVMESH {
+                        if let Ok(nm) = mtr_formats::navmesh::NavMeshChunk::parse(ch.data) {
+                            host.nav_world.chunks.push(nm);
+                        }
+                    }
+                }
+            }
+        }
         let los_world =
             std::sync::Arc::new(crate::collide::CollisionWorld::new(&scene.collision_objects));
+        let collision_world = los_world.clone();
         host.set_los_checker(move |from, to| {
             los_world
                 .ray(glam::Vec3::from(from), glam::Vec3::from(to))
@@ -440,6 +453,7 @@ impl ScriptRuntime {
             forced_inside: None,
             logged_once: HashSet::new(),
             triggers_uploaded: false,
+            collision_world,
         })
     }
 
@@ -542,6 +556,7 @@ impl ScriptRuntime {
             }
         }
         let actions = self.host.apply_to_world(&mut self.world);
+        self.step_ai_terrain_collision(dt, player_pos, cast);
         for action in actions {
             match action {
                 HostAction::ActorHidden { actor, hidden } => {
@@ -1008,6 +1023,56 @@ impl ScriptRuntime {
                 target_point,
                 time_active: setup.time_active,
             });
+    }
+
+    fn step_ai_terrain_collision(
+        &mut self,
+        dt: f32,
+        player_pos: Option<[f32; 3]>,
+        cast: &mut [cast::CastMember],
+    ) {
+        let av = self.host.avatar_handle;
+        let now = self.host.time;
+        for (&h, actor) in &mut self.host.actors {
+            if h == 0 || h == av || actor.dead || !actor.ai.terrain_collisions {
+                continue;
+            }
+            if !actor.ai.navmesh_active && actor.ai.move_forward_speed.abs() <= 1e-4 {
+                continue;
+            }
+            let pos = glam::Vec3::from(actor.position);
+            let pushed = self
+                .collision_world
+                .push_out(pos + glam::Vec3::Y * 0.5, 0.45);
+            let moved_xz = (pushed.x - pos.x).powi(2) + (pushed.z - pos.z).powi(2);
+            if moved_xz > 1e-4 {
+                actor.position[0] = pushed.x;
+                actor.position[2] = pushed.z;
+                actor.ai.last_collision_time = now;
+            }
+            if let Some((fy, _)) =
+                self.collision_world
+                    .floor(glam::Vec3::from(actor.position), 1.2, 2.5)
+            {
+                if actor.position[1] > fy + 0.05 {
+                    actor.position[1] = (actor.position[1] - 9.8 * dt).max(fy);
+                } else {
+                    actor.position[1] = fy;
+                }
+            }
+            if let Some(ppos) = player_pos {
+                let dx = actor.position[0] - ppos[0];
+                let dy = actor.position[1] - ppos[1];
+                let dz = actor.position[2] - ppos[2];
+                if dx * dx + dy * dy + dz * dz < 0.85 * 0.85 {
+                    actor.ai.last_enemy_collision_time = now;
+                    actor.ai.last_collision_time = now;
+                }
+            }
+            if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&actor.name)) {
+                m.pos = actor.position;
+            }
+        }
     }
 
     fn log_once(&mut self, key: String, msg: String) {

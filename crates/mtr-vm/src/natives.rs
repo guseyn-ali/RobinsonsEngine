@@ -36,6 +36,7 @@ const RET_FLOAT: &[RetType] = &[RetType::Float];
 const RET_STR: &[RetType] = &[RetType::Str];
 const RET_HANDLE: &[RetType] = &[RetType::Handle];
 const RET_VEC3: &[RetType] = &[RetType::Float, RetType::Float, RetType::Float];
+const RET_NAVMESH_FOLLOW: &[RetType] = &[RetType::Int, RetType::Float, RetType::Float];
 
 /// Looks up a native's `(arity, ret)` signature, falling back to `stack_delta` heuristics.
 pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
@@ -276,6 +277,8 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "LookUpActorsForAllCollectibles"
         | "UseNavMesh_Init"
         | "UseNavMesh_Activate"
+        | "UseNavMesh_Deactivate"
+        | "AibStopTurning"
         | "AinmReset"
         | "DisassemblerFXReset"
         | "DisassemblerCenterBoundingSphere" => Some((
@@ -302,13 +305,66 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "SetAnimationRate"
         | "EndGroupActions" => Some((Some(2), 0, RET_NONE, Confidence::High, "void (delta -2)")),
         "AibSetDeactive"
+        | "AibTurnAtSpeed"
+        | "AinmSetNavMode"
+        | "AinmSetNavSpeed"
+        | "AinmSetNonStopWander"
+        | "AicSetTerrainCollisions"
+        | "AinsSetType"
+        | "UseNavMesh_SetGoalRange"
+        | "UseNavMesh_SetWaypointRange"
+        | "UseNavMesh_SetTargetActor"
+        | "MoveForward"
         | "InitializeComponents"
         | "UnsetPersistentGlobalData"
         | "MoveAllowTurn"
         | "AimSetAiSpyText"
+        | "AimSetAiSpySubText"
         | "DisassemblerFXSetAlpha"
         | "DisassemblerCrateCableHack"
         | "MoveAllowForward" => Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)")),
+        "UseNavMesh_SetTarget" | "AinmSetStartPosition" | "AibTurnToPoint" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops vec3 (3), returns none (delta -3)",
+        )),
+        "UseNavMesh_GetPointOnMesh" | "AinsGetPointInsideShape" => Some((
+            Some(3),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops vec3 (3), pushes bool (delta -2)",
+        )),
+        "UseNavMesh_GetPointOnMesh_Y" => Some((
+            Some(4),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops vec3 + max_dy (4), pushes bool (delta -3)",
+        )),
+        "AinsMoveToPoint" => Some((
+            Some(4),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops vec3 + speed (4), pushes bool (delta -3)",
+        )),
+        "UseNavMesh_Follow" => Some((
+            Some(1),
+            3,
+            RET_NAVMESH_FOLLOW,
+            Confidence::Proven,
+            "pops lookahead (1), pushes (status, x, z) (delta +2)",
+        )),
+        "AinmGetNavMode" => Some((
+            Some(0),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "0-arg, pushes nav_mode (delta +1)",
+        )),
         "SetPropertyBool" => Some((
             Some(3),
             0,

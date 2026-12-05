@@ -75,6 +75,19 @@ pub struct AiState {
     pub in_sight: bool,
     pub last_collision_time: f32,
     pub last_enemy_collision_time: f32,
+    pub nav_mode: i32,
+    pub nav_speed: f32,
+    pub non_stop_wander: bool,
+    pub start_pos: Option<[f32; 3]>,
+    pub navmesh_active: bool,
+    pub nav_target: Option<[f32; 3]>,
+    pub nav_target_actor: Option<u32>,
+    pub goal_range: f32,
+    pub waypoint_range: f32,
+    pub terrain_collisions: bool,
+    pub body_deactive: bool,
+    pub turn_speed: f32,
+    pub move_forward_speed: f32,
 }
 
 impl Default for AiState {
@@ -94,6 +107,19 @@ impl Default for AiState {
             in_sight: false,
             last_collision_time: -1.0,
             last_enemy_collision_time: -1.0,
+            nav_mode: 0,
+            nav_speed: 0.0,
+            non_stop_wander: false,
+            start_pos: None,
+            navmesh_active: false,
+            nav_target: None,
+            nav_target_actor: None,
+            goal_range: 1.0,     // guessed default
+            waypoint_range: 1.0, // guessed default
+            terrain_collisions: true,
+            body_deactive: false,
+            turn_speed: 6.0, // guessed rad/s
+            move_forward_speed: 0.0,
         }
     }
 }
@@ -360,6 +386,7 @@ pub struct WorldHost {
     munition_impacts: BTreeMap<i32, MunitionImpact>,
     next_impact_id: i32,
     los_checker: Option<LosChecker>,
+    pub nav_world: crate::nav::NavWorld,
 }
 
 pub fn four_cc_int(s: &str) -> i32 {
@@ -422,6 +449,7 @@ impl WorldHost {
             munition_impacts: BTreeMap::new(),
             next_impact_id: 1,
             los_checker: None,
+            nav_world: crate::nav::NavWorld::default(),
         }
     }
 
@@ -1138,6 +1166,15 @@ impl WorldHost {
                 actor.position[0] += vx * dt;
                 actor.position[1] += vy * dt;
                 actor.position[2] += vz * dt;
+                self.pending_actions.push(HostAction::ActorMoved {
+                    actor: handle,
+                    position: actor.position,
+                });
+            }
+            if actor.ai.move_forward_speed.abs() > 1e-4 && !actor.dead {
+                let spd = actor.ai.move_forward_speed;
+                actor.position[0] += actor.facing[0] * spd * dt;
+                actor.position[2] += actor.facing[2] * spd * dt;
                 self.pending_actions.push(HostAction::ActorMoved {
                     actor: handle,
                     position: actor.position,
@@ -2877,6 +2914,255 @@ impl Host for WorldHost {
                     .map(|a| a.ai.last_enemy_collision_time)
                     .unwrap_or(-1.0);
                 vec![Value::Float(t)]
+            }
+            "MoveForward" => {
+                self.record_call(name, ImplKind::Real);
+                let spd = args.first().map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.move_forward_speed = spd;
+                }
+                Vec::new()
+            }
+            "MoveStop" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.move_forward_speed = 0.0;
+                    a.vel = [0.0; 3];
+                    a.move_target = None;
+                }
+                Vec::new()
+            }
+            "AinmSetNavMode" => {
+                self.record_call(name, ImplKind::Real);
+                let mode = args.first().map(Value::as_i32).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.nav_mode = mode;
+                }
+                Vec::new()
+            }
+            "AinmGetNavMode" => {
+                self.record_call(name, ImplKind::Real);
+                let mode = self.actors.get(&caller).map(|a| a.ai.nav_mode).unwrap_or(0);
+                vec![Value::Int(mode)]
+            }
+            "AinmSetNavSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let spd = args.first().map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.nav_speed = spd;
+                }
+                Vec::new()
+            }
+            "AinmSetNonStopWander" => {
+                self.record_call(name, ImplKind::Real);
+                let b = args.first().is_some_and(Value::as_bool);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.non_stop_wander = b;
+                }
+                Vec::new()
+            }
+            "AinmReset" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.nav_speed = 0.0;
+                    a.ai.move_forward_speed = 0.0;
+                    a.ai.navmesh_active = false;
+                    a.ai.nav_target = None;
+                    a.ai.nav_target_actor = None;
+                }
+                Vec::new()
+            }
+            "AinmSetStartPosition" => {
+                self.record_call(name, ImplKind::Real);
+                let pos = read_vec3(args, 0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.start_pos = Some(pos);
+                }
+                Vec::new()
+            }
+            "UseNavMesh_Init" => {
+                self.record_call(name, ImplKind::Real);
+                Vec::new()
+            }
+            "UseNavMesh_Activate" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.navmesh_active = true;
+                }
+                Vec::new()
+            }
+            "UseNavMesh_Deactivate" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.navmesh_active = false;
+                }
+                Vec::new()
+            }
+            "UseNavMesh_SetTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let pos = read_vec3(args, 0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.nav_target = Some(pos);
+                    a.ai.nav_target_actor = None;
+                }
+                Vec::new()
+            }
+            "UseNavMesh_SetTargetActor" => {
+                self.record_call(name, ImplKind::Real);
+                let tgt = args.first().map(Value::as_handle).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.nav_target_actor = (tgt != 0).then_some(tgt);
+                }
+                Vec::new()
+            }
+            "UseNavMesh_SetGoalRange" => {
+                self.record_call(name, ImplKind::Real);
+                let r = args.first().map(Value::as_f32).unwrap_or(1.0).max(0.1);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.goal_range = r;
+                }
+                Vec::new()
+            }
+            "UseNavMesh_SetWaypointRange" => {
+                self.record_call(name, ImplKind::Real);
+                let r = args.first().map(Value::as_f32).unwrap_or(1.0).max(0.1);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.waypoint_range = r;
+                }
+                Vec::new()
+            }
+            "UseNavMesh_GetPointOnMesh" => {
+                self.record_call(name, ImplKind::Real);
+                let p = read_vec3(args, 0);
+                let ok = if self.nav_world.is_empty() {
+                    true
+                } else {
+                    self.nav_world.point_on_mesh(p, 3.0).is_some()
+                };
+                vec![Value::Int(i32::from(ok))]
+            }
+            "UseNavMesh_GetPointOnMesh_Y" => {
+                self.record_call(name, ImplKind::Real);
+                let p = read_vec3(args, 0);
+                let max_dy = args.get(3).map(Value::as_f32).unwrap_or(2.0).abs();
+                let ok = if self.nav_world.is_empty() {
+                    true
+                } else {
+                    self.nav_world.point_on_mesh(p, max_dy).is_some()
+                };
+                vec![Value::Int(i32::from(ok))]
+            }
+            "UseNavMesh_Follow" => {
+                self.record_call(name, ImplKind::Real);
+                let lookahead = args.first().map(Value::as_f32).unwrap_or(1.0).max(0.25);
+                let me_pos = self.actors.get(&caller).map(|a| a.position).unwrap_or([0.0; 3]);
+                let goal_range = self.actors.get(&caller).map(|a| a.ai.goal_range).unwrap_or(1.0);
+                let target_pos = self
+                    .actors
+                    .get(&caller)
+                    .and_then(|a| {
+                        a.ai.nav_target_actor
+                            .and_then(|h| self.actors.get(&h).map(|t| t.position))
+                            .or(a.ai.nav_target)
+                    })
+                    .unwrap_or(me_pos);
+                let dx = target_pos[0] - me_pos[0];
+                let dz = target_pos[2] - me_pos[2];
+                if dx * dx + dz * dz <= goal_range * goal_range {
+                    vec![
+                        Value::Int(0),
+                        Value::Float(target_pos[0]),
+                        Value::Float(target_pos[2]),
+                    ]
+                } else if let Some(wp) = self.nav_world.next_waypoint(me_pos, target_pos, lookahead)
+                {
+                    vec![Value::Int(1), Value::Float(wp[0]), Value::Float(wp[1])]
+                } else {
+                    vec![
+                        Value::Int(1),
+                        Value::Float(target_pos[0]),
+                        Value::Float(target_pos[2]),
+                    ]
+                }
+            }
+            "AibTurnToPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let pt = read_vec3(args, 0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    let dx = pt[0] - a.position[0];
+                    let dz = pt[2] - a.position[2];
+                    if dx * dx + dz * dz > 1e-6 {
+                        let yaw = dx.atan2(dz);
+                        let rel = yaw - a.base_yaw;
+                        let dur = 0.15;
+                        a.rot_target = Some((a.rot, [a.rot[0], rel, a.rot[2]], 0.0, dur));
+                    }
+                }
+                Vec::new()
+            }
+            "AibStopTurning" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ang_vel = [0.0; 3];
+                    a.rot_target = None;
+                }
+                Vec::new()
+            }
+            "AibTurnAtSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let spd = args.first().map(Value::as_f32).unwrap_or(6.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.turn_speed = spd;
+                }
+                Vec::new()
+            }
+            "AibSetDeactive" => {
+                self.record_call(name, ImplKind::Real);
+                let b = args.first().is_some_and(Value::as_bool);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.body_deactive = b;
+                    if b {
+                        a.ai.move_forward_speed = 0.0;
+                    }
+                }
+                Vec::new()
+            }
+            "AicSetTerrainCollisions" => {
+                self.record_call(name, ImplKind::Real);
+                let b = args.first().is_some_and(Value::as_bool);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.ai.terrain_collisions = b;
+                }
+                Vec::new()
+            }
+            "AinsSetType" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "AinsGetPointInsideShape" => {
+                self.record_call(name, ImplKind::Stub);
+                let p = read_vec3(args, 0);
+                let ok = if self.nav_world.is_empty() {
+                    true
+                } else {
+                    self.nav_world.point_on_mesh(p, 3.0).is_some()
+                };
+                vec![Value::Int(i32::from(ok))]
+            }
+            "AinsMoveToPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let pt = read_vec3(args, 0);
+                let spd = args.get(3).map(Value::as_f32).unwrap_or(2.0).max(0.1);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    let dx = pt[0] - a.position[0];
+                    let dy = pt[1] - a.position[1];
+                    let dz = pt[2] - a.position[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if dist > 0.05 {
+                        a.move_target = Some((a.position, pt, 0.0, dist / spd));
+                    }
+                }
+                vec![Value::Int(1)]
             }
             "ActorIsHidden" => {
                 self.record_call(name, ImplKind::Real);

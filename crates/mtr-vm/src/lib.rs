@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod game_state;
 pub mod natives;
+pub mod nav;
 pub mod value;
 pub mod world_host;
 
