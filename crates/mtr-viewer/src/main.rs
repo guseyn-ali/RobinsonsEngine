@@ -14,6 +14,7 @@ mod cast;
 mod collide;
 mod combat;
 mod cutscene;
+mod driven;
 mod gamecam;
 mod gpu;
 mod input_script;
@@ -132,6 +133,10 @@ struct Cli {
     /// after the warm-up, before --fire-warp; the window sends it 1 s after loading.
     #[arg(long)]
     send_msg: Option<String>,
+    /// Screenshots: seconds of script time to run after --send-msg (e.g. to watch a driven
+    /// animation it started)
+    #[arg(long, default_value_t = 0.0)]
+    msg_time: f32,
     /// Before --fire-warp: use the nearest enabled interactable (the I key)
     #[arg(long)]
     interact: bool,
@@ -598,7 +603,8 @@ fn main() -> Result<()> {
             if let Some(m) = &cli.send_msg {
                 println!("debug: sending {m:?} to all");
                 s.send_debug_message(m);
-                for _ in 0..5 {
+                let frames = ((cli.msg_time * 30.0).round() as usize).max(5);
+                for _ in 0..frames {
                     s.step(1.0 / 30.0, ppos, &mut cast);
                 }
             }
@@ -1299,6 +1305,9 @@ fn screenshot(
                     p.player.vel_y = 0.0;
                     p.player.settle(&p.world);
                 }
+                // As the windowed loop does every frame: moved doors, plates and hidden
+                // props change collision, and the player rides what moved under him.
+                s.sync_scene(&mut r, scene, Some(&mut *p));
                 if let Some(filter) = &cli.ai_trace {
                     if step_idx % 15 == 0 {
                         let fl = filter.to_ascii_lowercase();

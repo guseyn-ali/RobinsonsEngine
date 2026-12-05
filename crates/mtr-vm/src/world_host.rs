@@ -377,6 +377,27 @@ pub enum HostAction {
     PlayCutScene {
         name: String,
     },
+    /// `TriggerAnimatedInstance(reset, immediate)` from `animatedinstancecontrol.sx`: run a
+    /// driven-key driver (`.dbl` `0x9A`) using the caller's `ai/driver_*` parameters.
+    TriggerAnimatedInstance {
+        actor: u32,
+        /// `ai/instanceName`: the animated hierarchy's root node.
+        instance: String,
+        /// `ai/driver_name` (e.g. `fall1`); empty for the `return_to_zero` resets.
+        driver: String,
+        /// Seconds to go from `start` to `end`.
+        duration: f32,
+        start: f32,
+        end: f32,
+        /// `ai/driver_type`: `oneshot`, `oneshotanddone`, `loop`.
+        kind: String,
+        /// `ai/driver_action`: `start` or `return_to_zero`.
+        action: String,
+        /// First argument: put the instance back to its rest pose.
+        reset: bool,
+        /// Second argument: jump straight to the end (checkpoint restore).
+        immediate: bool,
+    },
     ParticleEffectCreate {
         name: String,
         pos: [f32; 3],
@@ -3706,6 +3727,34 @@ impl Host for WorldHost {
                 let cs = args.first().map(Value::as_str).unwrap_or_default();
                 self.pending_actions
                     .push(HostAction::PlayCutScene { name: cs });
+                Vec::new()
+            }
+            "TriggerAnimatedInstance" => {
+                self.record_call(name, ImplKind::Real);
+                let flag = |i: usize| args.get(i).map(Value::as_i32).unwrap_or(0) != 0;
+                let text = |host: &mut Self, k: &str| {
+                    host.lookup_param(caller, k)
+                        .map(|v| v.as_str().trim().to_owned())
+                        .unwrap_or_default()
+                };
+                let num = |host: &mut Self, k: &str, d: f32| {
+                    host.lookup_param(caller, k)
+                        .map(|v| parse_param_float(&v))
+                        .unwrap_or(d)
+                };
+                let action = HostAction::TriggerAnimatedInstance {
+                    actor: caller,
+                    instance: text(self, "ai/instanceName"),
+                    driver: text(self, "ai/driver_name"),
+                    duration: num(self, "ai/driver_duration", 1.0),
+                    start: num(self, "ai/driver_start_value", 0.0),
+                    end: num(self, "ai/driver_end_value", 0.0),
+                    kind: text(self, "ai/driver_type"),
+                    action: text(self, "ai/driver_action"),
+                    reset: flag(0),
+                    immediate: flag(1),
+                };
+                self.pending_actions.push(action);
                 Vec::new()
             }
             "IsCutScenePlaying" => {

@@ -95,6 +95,40 @@ pub struct TriggerVolume {
     pub initially_off: bool,
 }
 
+/// A placed object whose script reacts to being stood on (`Handle_ActorOn` /
+/// `Handle_ActorOff`: pressure plates, elevators, dropping platforms, `MoveToOffset`, the
+/// Dig Dug portal). The engine tells it when Wilbur steps on and off.
+#[derive(Debug, Clone)]
+pub struct StandSurface {
+    pub handle: u32,
+    pub name: String,
+    /// `0x60` scene node, so the box follows the object when a script moves it.
+    pub node: Option<usize>,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub on: bool,
+}
+
+impl StandSurface {
+    /// 🔍 Guess: the game presumably asks which object Wilbur's ground contact belongs to.
+    /// Plates sit in recesses with no collision of their own (`a1_egypt`
+    /// `R1_PressurePlate_2`: the floor under it is lower than its mesh), so test the feet
+    /// against the object's box instead, a little wider and taller.
+    pub fn holds(&self, feet: [f32; 3], offset: [f32; 3]) -> bool {
+        const SIDE: f32 = 0.1;
+        const BELOW: f32 = 1.0;
+        const ABOVE: f32 = 0.5;
+        let lo = |i: usize| self.min[i] + offset[i];
+        let hi = |i: usize| self.max[i] + offset[i];
+        feet[0] >= lo(0) - SIDE
+            && feet[0] <= hi(0) + SIDE
+            && feet[2] >= lo(2) - SIDE
+            && feet[2] <= hi(2) + SIDE
+            && feet[1] >= lo(1) - BELOW
+            && feet[1] <= hi(1) + ABOVE
+    }
+}
+
 impl TriggerVolume {
     pub fn contains(&self, p: [f32; 3]) -> bool {
         p[0] >= self.min[0]
@@ -110,6 +144,7 @@ pub struct ScriptRuntime {
     pub world: ScriptWorld,
     pub host: WorldHost,
     pub trigger_boxes: Vec<TriggerVolume>,
+    pub stand_surfaces: Vec<StandSurface>,
     pub hidden_actors: HashSet<String>,
     pub node_index_by_name: HashMap<String, usize>,
     pub node_hidden: Vec<bool>,
@@ -120,6 +155,13 @@ pub struct ScriptRuntime {
     pub dirty_hidden_nodes: Vec<usize>,
     pub dirty_moved_nodes: Vec<usize>,
     pub dirty_collision: bool,
+    /// Collision changed while there was no play world to rebuild (e.g. the props made
+    /// solid at load time): the first play frame must rebuild it.
+    play_world_stale: bool,
+    /// The level's driven-key animation (`TriggerAnimatedInstance`).
+    pub driven: Option<crate::driven::DrivenPlayer>,
+    /// Prop collision changed while the collision overlay was hidden: upload it when shown.
+    overlay_stale: bool,
     pub player_delta: [f32; 3],
     pub actions_logged: usize,
     pub on_screen_events: Vec<String>,
@@ -197,8 +239,13 @@ impl ScriptRuntime {
         let scripts_dir = root.join("data/scripts");
         let mut world = ScriptWorld::default();
         let mut host = WorldHost::new(&stem);
+        let mut driven = None;
         if let Ok(dbl_bytes) = std::fs::read(file) {
             if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&dbl_bytes) {
+                driven = crate::driven::DrivenPlayer::load(&dbl);
+                if let Some(d) = &driven {
+                    println!("scripts: driven animation, {} drivers", d.driver_count());
+                }
                 let splines: Vec<_> = dbl
                     .chunks
                     .iter()
@@ -255,6 +302,7 @@ impl ScriptRuntime {
         let ap_path = file.with_extension("AP");
         let mut ap_count = 0usize;
         let mut trigger_boxes = Vec::new();
+        let mut stand_surfaces = Vec::new();
         // Objects with no script still carry engine components (interactables, command blocks).
         let mut unscripted: Vec<(String, Vec<(String, String)>)> = Vec::new();
         if let Ok(ap_text) = std::fs::read_to_string(&ap_path) {
@@ -285,6 +333,20 @@ impl ScriptRuntime {
                     host.register_actor(h, &sec.name, pos);
                     host.load_ap_section(h, &sec.entries);
                     ap_count += 1;
+
+                    let lower = sec.name.to_ascii_lowercase();
+                    if sx.functions.iter().any(|f| f.name == "Handle_ActorOn") {
+                        if let Some(&(min, max)) = node_bounds.get(&lower) {
+                            stand_surfaces.push(StandSurface {
+                                handle: h,
+                                name: sec.name.clone(),
+                                node: node_index_by_name.get(&lower).copied(),
+                                min,
+                                max,
+                                on: false,
+                            });
+                        }
+                    }
 
                     let is_trig = sec
                         .class()
@@ -324,7 +386,12 @@ impl ScriptRuntime {
             }
         }
 
-        let mut collision_actors: HashSet<String> = HashSet::new();
+        // Objects that are stood on (plates, elevators, dropping platforms) are solid: the
+        // level collision (0x280) leaves out moving objects, like swinging doors below.
+        let mut collision_actors: HashSet<String> = stand_surfaces
+            .iter()
+            .map(|s: &StandSurface| s.name.to_ascii_lowercase())
+            .collect();
         if let Ok(ap_text) = std::fs::read_to_string(&ap_path) {
             if let Ok(ap) = ApFile::parse(&ap_text) {
                 for sec in &ap.sections {
@@ -488,6 +555,7 @@ impl ScriptRuntime {
             world,
             host,
             trigger_boxes,
+            stand_surfaces,
             hidden_actors: HashSet::new(),
             node_index_by_name,
             node_hidden: vec![false; scene.node_positions.len()],
@@ -498,6 +566,9 @@ impl ScriptRuntime {
             dirty_hidden_nodes: Vec::new(),
             dirty_moved_nodes: Vec::new(),
             dirty_collision: added_other_collision,
+            play_world_stale: false,
+            driven,
+            overlay_stale: false,
             player_delta: [0.0; 3],
             actions_logged: 0,
             on_screen_events: Vec::new(),
@@ -618,6 +689,22 @@ impl ScriptRuntime {
                     );
                 }
             }
+            for s in &mut self.stand_surfaces {
+                let offset = s
+                    .node
+                    .and_then(|ni| self.node_moved.get(&ni))
+                    .map_or([0.0; 3], |(base, cur, _)| {
+                        [cur[0] - base[0], cur[1] - base[1], cur[2] - base[2]]
+                    });
+                let on = s.holds(pos, offset);
+                if on != s.on {
+                    s.on = on;
+                    let msg = if on { "ActorOn" } else { "ActorOff" };
+                    println!("scripts: {msg} {}", s.name);
+                    self.world
+                        .send_to_actor(s.handle, avatar, msg.into(), Value::Handle(avatar));
+                }
+            }
         }
 
         self.host.advance(dt);
@@ -630,6 +717,7 @@ impl ScriptRuntime {
         }
         let actions = self.host.apply_to_world(&mut self.world);
         self.step_ai_terrain_collision(dt, player_pos, cast);
+        self.step_driven(dt);
         for action in actions {
             match action {
                 HostAction::ActorHidden { actor, hidden } => {
@@ -699,6 +787,14 @@ impl ScriptRuntime {
                             self.dirty_moved_nodes.push(ni);
                             self.dirty_collision = true;
                         }
+                        let name = a.name.clone();
+                        self.log_once(
+                            format!("move:{name}"),
+                            format!("scripts: {name} starts moving"),
+                        );
+                        let Some(a) = self.host.actors.get(&actor) else {
+                            continue;
+                        };
                         if let Some(m) = find_cast_mut(cast, actor, &a.name) {
                             m.pos = position;
                         }
@@ -743,6 +839,42 @@ impl ScriptRuntime {
                 }
                 HostAction::StopAllSfx => {
                     self.pending_sfx.push(PendingSfx::StopAll);
+                }
+                HostAction::TriggerAnimatedInstance {
+                    instance,
+                    driver,
+                    duration,
+                    start,
+                    end,
+                    kind,
+                    action,
+                    reset,
+                    immediate,
+                    ..
+                } => {
+                    let node = self
+                        .node_index_by_name
+                        .get(&instance.to_ascii_lowercase())
+                        .map(|&n| n as u32);
+                    if let Some(d) = self.driven.as_mut() {
+                        let line = d.trigger(
+                            &instance,
+                            node,
+                            &driver,
+                            duration,
+                            (start, end),
+                            &kind,
+                            &action,
+                            reset,
+                            immediate,
+                        );
+                        if !(reset && !immediate && action.eq_ignore_ascii_case("start")) {
+                            self.log_once(
+                                format!("animinst:{instance}:{driver}:{reset}"),
+                                format!("scripts: TriggerAnimatedInstance {line}"),
+                            );
+                        }
+                    }
                 }
                 HostAction::PlayCutScene { name } => {
                     self.log_once(
@@ -1573,8 +1705,14 @@ impl ScriptRuntime {
             .zip(&self.node_collision_off)
             .map(|(&h, &c)| h || c)
             .collect();
-        if self.dirty_collision {
-            renderer.set_prop_collision(&self.collision_node_tris, &disabled, &moved_list);
+        // The overlay mesh is debug-only and costly to rebuild every frame a door moves.
+        if self.dirty_collision || self.overlay_stale {
+            if renderer.show_collision {
+                self.overlay_stale = false;
+                renderer.set_prop_collision(&self.collision_node_tris, &disabled, &moved_list);
+            } else {
+                self.overlay_stale = true;
+            }
         }
         if let Some(p) = play {
             if let Some(respawn) = self.pending_respawn.take() {
@@ -1587,8 +1725,9 @@ impl ScriptRuntime {
             } else if delta != [0.0; 3] && p.player.on_ground {
                 p.player.pos += glam::Vec3::from(delta);
             }
-            if self.dirty_collision {
+            if self.dirty_collision || self.play_world_stale {
                 self.dirty_collision = false;
+                self.play_world_stale = false;
                 // Pushed props live in the world's moving triangles: keep them out of the
                 // static rebuild and carry them (and the sidle zones) over.
                 let mut disabled = disabled;
@@ -1607,8 +1746,31 @@ impl ScriptRuntime {
                 world.carry_traversal_from(&p.world);
                 p.world = world;
             }
-        } else {
+        } else if self.dirty_collision {
             self.dirty_collision = false;
+            self.play_world_stale = true;
+        }
+    }
+
+    /// Advances driven-key animation and moves/hides the nodes it drives (triggers from this
+    /// frame's actions show next frame).
+    fn step_driven(&mut self, dt: f32) {
+        let Some(d) = self.driven.as_mut() else {
+            return;
+        };
+        d.step(dt);
+        for p in d.take_poses() {
+            self.node_moved.insert(p.node, (p.base, p.cur, p.rot));
+            self.dirty_moved_nodes.push(p.node);
+            if self.collision_node_tris.iter().any(|(n, _)| *n == p.node) {
+                self.dirty_collision = true;
+            }
+            if let Some(slot) = self.node_hidden.get_mut(p.node) {
+                if *slot == p.visible {
+                    *slot = !p.visible;
+                    self.dirty_hidden_nodes.push(p.node);
+                }
+            }
         }
     }
 

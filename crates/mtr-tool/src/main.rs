@@ -2,6 +2,7 @@ mod ai;
 mod anim;
 mod camera;
 mod campath;
+mod driven;
 mod commands;
 mod common;
 mod cut;
@@ -128,6 +129,11 @@ enum Cmd {
     Campath {
         #[command(subcommand)]
         cmd: campath::CampathCmd,
+    },
+    /// Driven-key animation (0x98 nodes, 0x99 curves, 0x9A drivers): falling floors, pillars
+    Driven {
+        #[command(subcommand)]
+        cmd: driven::DrivenCmd,
     },
     /// Survey camera volumes, actors, paths, and natives
     Camera {
@@ -329,6 +335,7 @@ fn main() -> Result<()> {
         Cmd::Sx { cmd } => sx::run(cmd),
         Cmd::Sound { cmd } => sound::run(cmd),
         Cmd::Campath { cmd } => campath::run(cmd),
+        Cmd::Driven { cmd } => driven::run(cmd),
         Cmd::Camera { cmd } => camera::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
         Cmd::Particle { cmd } => particle::run(cmd),

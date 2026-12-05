@@ -95,6 +95,7 @@ Chunk = 0x40-byte header + data
 | 0x0203 / 0x0210 | ~24 | — | camera paths (`MR_campath`) |
 | 0x0209 | ~25 | 0.9 | per-model key/value properties (`instance_index`, `texture_transform_uvel`: scrolling textures) |
 | 0x0600 / 0x0601 | ~24 | — | world sound emitters? (`fire_loop`) |
+| 0x0098 / 0x0099 / 0x009A | 8 | 3 | ✅ driven-key animation: animated nodes, curves, drivers (below); `0x009B`/`0x009C` (particle and sound events on those drivers) not decoded |
 | `0x0064–0x006D, 0x0084–0x008C` | ≤39 | 2.5 | ✅ particle systems (`data_dx/particles/*.dbl`, below) |
 
 Run `mtr dbl scan <game dir>` for the full table.
@@ -573,6 +574,36 @@ Unresolved definitions (9 / 387):
 - `a1_subbasement`: `FX_ReGlowPulse` → `RedGlowPulse`
 - `a1_subbasement3`: `Particle7` → `spark_trail_blue`, `Particle14` → `spark_trail_blue`
 - `a2_magma_interior`: `FX_Sparks`, `FX_Sparks1`..`FX_Sparks5` → `Motor_Sparks` (6)
+
+## ✅ Driven-key animation — `.dbl` chunks `0x98`, `0x99`, `0x9A`
+
+Reader: `crates/mtr-formats/src/driven.rs` (byte layout in its `//!` header). Viewer:
+`crates/mtr-viewer/src/driven.rs`. `mtr driven scan` parses the whole install with **0 problems**:
+8 levels, 181 drivers, 1,242 animated nodes, 5,964 curves, 108,300 keys.
+
+It is Maya's set-driven keys, exported. A **driver** (`0x9A`) is one number named by a Maya
+attribute path (`|DriverSets_RM003|Set14|Driver_Set14.Fall14`). An **animated node** (`0x98`) names
+a parent and a `0x60` scene node, stores its rest transform (translate, rotate in radians, scale,
+local to the parent) and lists **channels**: target (0 visibility, 1–3 translate, 4–6 rotate,
+7–9 scale), driver index and curve index. A **curve** (`0x99`) is keys of (time = driver value,
+value, in/out tangents). Levels start a driver from `.AP`: `animatedinstancecontrol.sx` calls
+`TriggerAnimatedInstance(reset, immediate)`, and `ai/driver_name` (matched to the attribute name,
+`Fall14`), `ai/driver_duration` (seconds), `ai/driver_start_value`/`ai/driver_end_value` and
+`ai/driver_type` (`oneshot`, `oneshotanddone`, `loop`) say what to play. In `a1_egypt` this drives the
+collapsing pillars, crumbling floors, shattering statues and rumbling rocks.
+
+| Claim | Status | Evidence |
+|---|---|---|
+| Offset-table layout of all three chunks; 20-byte channels; 28-byte keys | ✅ | every record of all 8 levels ends exactly at the next offset (or its `0xEE` padding); 0 problems |
+| Channel indices point into `0x99` / `0x9A`; node and parent into `0x60` | ✅ | all in range; `a1_egypt` uses all 133 drivers and all 3,835 curves |
+| Local transform is `v · S · Rx · Ry · Rz · T`, then times the parent's level matrix | ✅ | rest pose × parent = the node's own `0x60` matrix for **1,231 / 1,242** records (other rotation orders: fewer). The 11 others mostly have flag bit `0x100` (a pivot? not decoded) |
+| Target 0 is visibility | ✅ | 0/1 step curves; shattered statue pieces go 1 → 0 at the end of their fall |
+| `.AP` `ai/driver_name` = attribute after the last `.` | ✅ | 132 of 140 `a1_egypt` controllers match; the other 8 are `return_to_zero` resets that name only an instance. `Fall22` names two drivers |
+| Curve interpolation: tangent type 3 = step, 2 = cubic with stored tangents, others linear | 🔍 | fits the data (type-2 tangents are the chords between keys; keys are dense), not proven |
+| A pillar falls by eye | ✅ | `a1_egypt`, `--send-msg Go_Controller_Set1 --msg-time 9`: `PillarBig9Pcs_1` topples into pieces on the floor |
+| Bit `0x20` on some targets, `layer` 0/1 (summed), the `0x98` flags word, the curve flags word | ❓ | |
+| The `Time` driver (160 `a1_egypt` nodes) | ❓ | no controller names it; the viewer leaves it at 0 (the rest pose) |
+| Does collision follow? | ❓ | `0x280` is static and keeps `a1_egypt` Room 1's floor walkable after its pieces fall. Collision objects 1–31 sit where driven pieces are; `0x281` (not decoded) may tie them together |
 
 ## ❓ Binary formats still to decode
 

@@ -190,6 +190,15 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** `crates/mtr-formats/src/varlib.rs`, `crates/mtr-tool/src/varlib.rs`, `scripts/scan-all.sh`, `docs/formats.md`
 - **Inputs:** `data/var/weapons/weapons.lib` (`VLIB` v`0x100`, 210 records, 319 keys, 4027 fields, 37,658/37,658 bytes accounted). `mtr varlib scan` and `mtr varlib weapons` decode all 6 player weapon/upgrade definitions.
 
+### F17: Driven-key animation `0x98` / `0x99` / `0x9A` (and events `0x9B` / `0x9C`)
+- **Status:** mostly done (Claude, branch ai/S1-egypt-playable): `0x98`/`0x99`/`0x9A` decoded,
+  `mtr driven list/scan` (8 levels, 1,242 animated nodes, 5,964 curves, 0 problems), played in the
+  viewer through `TriggerAnimatedInstance`. Open: `0x9B`/`0x9C` (particle and sound events keyed to
+  drivers, `~b(curve,driver)`), the `Time` driver, flag bits, whether collision follows (`0x281`).
+  · **Size:** M
+- **Touches:** `crates/mtr-formats/src/driven.rs`, `crates/mtr-tool/src/driven.rs`,
+  `crates/mtr-viewer/src/driven.rs`, `scripts/scan-all.sh`, `docs/formats.md`
+
 ---
 
 ## Engine (viewer → game)
@@ -422,6 +431,21 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   (today only yaw is used for enemies). Then the altfuture ants can walk on walls.
 - **Check:** gate ant trace: y follows `path_grunt_gate`, no 1.6 m drop; a2_altfuture wall ants
   in a screenshot; scans, traces and enemy runs as usual.
+
+### S1: Story mode, level 1: `a1_egypt` playable start to exit
+- **Status:** in progress (Claude, branch ai/S1-egypt-playable) · **Size:** L · **Depends:** E9a, E18, F17
+- **Touches:** `crates/mtr-viewer/src/{scripts,player,driven,main}.rs`,
+  `crates/mtr-vm/src/{world_host,natives}.rs`
+- **Done:** standing on `ActorOn`/`ActorOff` objects (pressure plates) sends those messages and makes
+  them solid; Wilbur's feet bridge small gaps (the plate sits 7 cm inside its pit); the play world
+  is rebuilt once play starts, so props made solid at load count from the first frame; the
+  headless `--input` loop syncs scripts every frame like the window; the collision overlay mesh is
+  only rebuilt while shown (a moving door cost ~25 ms a frame); driven animation (F17).
+  Verified headless: plate → `Door4` rises; running (Shift) gets through before it closes; the
+  Room 1 walk-in triggers start `Fall1`, `Fall1B`, `fall4`, `fall5`, `fall9`; a pillar falls by eye.
+- **Next:** walk the rest of the route (checkpoints `CP1b_Start` → `CP2_Start` → R3 → `Final_spawn`,
+  cutscene `egy001.cut`, exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in
+  the window. Then the next story levels: `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.
 
 ## Research (original executable)
 

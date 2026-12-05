@@ -1074,7 +1074,10 @@ impl Player {
     /// Keeps the feet on the floor when walking (stairs, ramps, small drops); starts a
     /// fall when the floor drops away by more than a step.
     fn follow_ground(&mut self, world: &CollisionWorld) {
-        match world.floor(self.pos, STEP, STEP) {
+        match world
+            .floor(self.pos, STEP, STEP)
+            .or_else(|| feet_floor(world, self.pos))
+        {
             Some((y, _)) => {
                 self.pos.y = y;
                 self.vel_y = 0.0;
@@ -1344,6 +1347,28 @@ fn probe_ledge_range(
         return None;
     }
     Some((wall_pt, wall_n, Vec3::new(top_x, top_y, top_z)))
+}
+
+/// Wilbur's feet cover more than one point: with nothing right under him, he still stands
+/// on floor within [`FEET_REACH`] of his centre. Small gaps don't drop him (`a1_egypt`
+/// `R1_PressurePlate_2` sits in a pit 7 cm wider than the plate), and he leaves a ledge only
+/// once his feet are past it. Takes the highest floor found.
+const FEET_REACH: f32 = RADIUS * 0.5;
+
+fn feet_floor(world: &CollisionWorld, pos: Vec3) -> Option<(f32, Vec3)> {
+    const DIRS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.707, 0.707),
+        (0.707, -0.707),
+        (-0.707, 0.707),
+        (-0.707, -0.707),
+    ];
+    DIRS.iter()
+        .filter_map(|&(x, z)| world.floor(pos + Vec3::new(x, 0.0, z) * FEET_REACH, STEP, STEP))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// Probes for a climbable ladder wall (`surface_type == SURF_LADDER`) in front of `pos`.

@@ -1113,6 +1113,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "transform setter",
         )),
+        "TriggerAnimatedInstance" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void(reset, immediate): animatedinstancecontrol.sx pushes two ints and pops nothing after",
+        )),
         "PlayCutScene" => Some((
             Some(2),
             0,
