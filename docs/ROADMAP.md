@@ -214,10 +214,24 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Goal:** apply `texture_transform_uvel` (F5) and play `0x87` animated-texture frames.
 
 ### E5: Characters in every level
-- **Status:** open · **Size:** M (better after F1/F2)
-- **Touches:** `viewer/src/cast.rs`
+- **Status:** partial · **Size:** M (better after F1/F2)
+- **Touches:** `viewer/src/cast.rs`, `main.rs`
 - **Goal:** extend the name→model table beyond the 4 levels covered, or derive it from
   the scripts once F2 lands.
+- **Done:** the level's `.AP` is the game's own mapping: a placed actor's section gives
+  `model_name=characters/<model>.dbl` and `mdb1=characters\<anim>.mdb`. It agrees with the
+  hand-made table for every character in it (Franny, Carl, Lazlo, Grandpa Bud, Zumzats,
+  Spike, Frankie: same model, and `mdb1` is the file the bone match picked). The viewer now
+  also casts `.AP` sections run by `human.sx` or `bowlerhat.sx` with a `characters/` model,
+  playing `mdb1` first. That adds all 13 `human.sx` people (9 `a1_sciencefair` kids, 4
+  `a2_oldtown2` orphans) and the 4 `a1_sciencefair` Bowler Hat Guys, 0 load problems over
+  every level. The kids' `mdb1` covers only 30–39% of their skeleton (the rest are `ol …` /
+  `olxyz …` / `unscale …` helper bones no clip drives), so an `.AP`-named file is taken
+  whenever it animates any bone. Checked by eye with `--fly --at <node>` screenshots: the
+  kids and Bowler Hat Guy stand upright in their stance with feet on the floor.
+- **Open:** the other 203 `.AP` `characters/` models (enemies, turrets, cannons, pigeons,
+  magnifiers, …) need their AI, so they are left out; `a3_robinson` Lizzy still has no
+  fitting animation file (`no animation file fits lizzy_low`).
 
 ### E6: Load levels the way the game does
 - **Status:** open · **Size:** M
