@@ -1522,6 +1522,220 @@ impl ScriptRuntime {
             self.actions_logged
         )
     }
+
+    /// Collects active gadget-reactive actors (those handling `MunitionImpactActor` /
+    /// `Disassemble` or marked `propTargetable`) as projectile/gadget hit targets.
+    pub fn collect_hit_targets(&self, scene: &scene::Scene) -> Vec<crate::combat::HitTarget> {
+        let mut reactive = std::collections::HashSet::new();
+        for inst in &self.world.instances {
+            if inst.handles_message("MunitionImpactActor") || inst.handles_message("Disassemble") {
+                reactive.insert(inst.self_handle);
+            }
+        }
+        let mut out = Vec::new();
+        for (&handle, actor) in &self.host.actors {
+            if handle == 0 || handle == self.host.avatar_handle || actor.dead || !actor.active {
+                continue;
+            }
+            // `.AP` gives propTargetable as "True"/"TRUE"/"False"; scripts turn it off with
+            // ParmSetInt(self, "propTargetable", 0) (camerabot2.sx on death), and
+            // DisassemblerTarget.sx sets IsDisassembling while taken apart. Keys are lowercase.
+            let targetable = actor.params.get("proptargetable").and_then(param_flag);
+            let disassembled = actor
+                .params
+                .get("isdisassembling")
+                .and_then(param_flag)
+                .unwrap_or(false);
+            if targetable == Some(false) || disassembled {
+                continue;
+            }
+            if !reactive.contains(&handle) && targetable != Some(true) {
+                continue;
+            }
+            let pos = glam::Vec3::from(actor.position);
+            let bounds = scene
+                .node_bounds
+                .iter()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&actor.name))
+                .and_then(|(_, lo, hi)| {
+                    let lo = glam::Vec3::from(*lo);
+                    let hi = glam::Vec3::from(*hi);
+                    let center = (lo + hi) * 0.5;
+                    (center.distance_squared(pos) < 4.0).then_some((lo, hi))
+                })
+                .or_else(|| {
+                    self.trigger_boxes
+                        .iter()
+                        .find(|tb| tb.handle == handle)
+                        .map(|tb| (glam::Vec3::from(tb.min), glam::Vec3::from(tb.max)))
+                });
+            out.push(crate::combat::HitTarget {
+                handle,
+                pos,
+                radius: 0.75,
+                bounds,
+            });
+        }
+        out
+    }
+
+    /// Dispatches combat hits to the VM (`MunitionImpactActor` / gadget messages) and queues VFX/SFX.
+    pub fn apply_combat_hits(&mut self, hits: &[crate::combat::CombatHit]) {
+        let avatar = self.host.avatar_handle;
+        for hit in hits {
+            match hit {
+                crate::combat::CombatHit::Actor {
+                    target,
+                    four_cc,
+                    point,
+                    from_dir,
+                    damage,
+                    hit_reaction,
+                    particle,
+                    sound,
+                } => {
+                    let name = self
+                        .host
+                        .actors
+                        .get(target)
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("?");
+                    println!(
+                        "combat: MunitionImpactActor({four_cc}) -> {name} (#{target}) dmg={damage}"
+                    );
+                    let id = self
+                        .host
+                        .record_munition_impact(mtr_vm::world_host::MunitionImpact {
+                            four_cc: (*four_cc).to_string(),
+                            point: point.to_array(),
+                            from_dir: from_dir.to_array(),
+                            damage: *damage,
+                            hit_reaction: *hit_reaction,
+                            sender: avatar,
+                        });
+                    self.world.send_to_actor(
+                        *target,
+                        avatar,
+                        "MunitionImpactActor".into(),
+                        Value::Int(id),
+                    );
+                    if *damage > 0.0 {
+                        if let Some(a) = self.host.actors.get_mut(target) {
+                            if a.invulnerable_timer <= 0.0 && !a.dead {
+                                let was_alive = a.health > 0.0;
+                                a.health = (a.health - *damage).max(0.0);
+                                if was_alive && a.health <= 0.0 {
+                                    self.world.send_to_actor(
+                                        *target,
+                                        avatar,
+                                        "ManDown".into(),
+                                        Value::Handle(avatar),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !particle.is_empty() {
+                        self.pending_particles.push(PendingParticle::SpawnEffect {
+                            name: (*particle).to_string(),
+                            pos: point.to_array(),
+                        });
+                    }
+                    if !sound.is_empty() {
+                        self.pending_sfx.push(PendingSfx::Play {
+                            name: (*sound).to_string(),
+                            pos: Some(point.to_array()),
+                        });
+                    }
+                }
+                crate::combat::CombatHit::Timeout {
+                    point,
+                    particle,
+                    sound,
+                } => {
+                    if !particle.is_empty() {
+                        self.pending_particles.push(PendingParticle::SpawnEffect {
+                            name: (*particle).to_string(),
+                            pos: point.to_array(),
+                        });
+                    }
+                    if !sound.is_empty() {
+                        self.pending_sfx.push(PendingSfx::Play {
+                            name: (*sound).to_string(),
+                            pos: Some(point.to_array()),
+                        });
+                    }
+                }
+                crate::combat::CombatHit::Message {
+                    target,
+                    msg,
+                    point,
+                    particle,
+                    sound,
+                } => {
+                    let name = self
+                        .host
+                        .actors
+                        .get(target)
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("?");
+                    println!("combat: {msg} -> {name} (#{target})");
+                    self.world.send_to_actor(
+                        *target,
+                        avatar,
+                        (*msg).to_string(),
+                        Value::Handle(avatar),
+                    );
+                    if !particle.is_empty() {
+                        self.pending_particles.push(PendingParticle::SpawnEffect {
+                            name: (*particle).to_string(),
+                            pos: point.to_array(),
+                        });
+                    }
+                    if !sound.is_empty() {
+                        self.pending_sfx.push(PendingSfx::Play {
+                            name: (*sound).to_string(),
+                            pos: Some(point.to_array()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Syncs owned gadgets, selected weapon FourCC, and target lock state between GameState/WorldHost and Player.
+    pub fn sync_player_gadgets(&mut self, p: &mut crate::player::Player) {
+        let gs = &self.host.game_state;
+        let has_cg =
+            gs.has_gadget("chargeGlove1") || gs.has_gadget("chargeglove") || gs.cball_upgraded;
+        let has_hg =
+            gs.has_gadget("havoc2") || gs.has_gadget("havoc1") || gs.has_gadget("havocglove");
+        let has_disa = gs.has_gadget("disassembler1") || gs.has_gadget("disassembler");
+        let has_scan = gs.has_gadget("scannerSweep") || gs.has_gadget("scanner");
+        p.sync_owned_gadgets(has_cg, has_hg, has_disa, has_scan);
+        self.host.game_state.selected_gadget = p.active_gadget().map(|g| g.type_cc().to_string());
+        self.host.target_locked = p.target_locked;
+        let invuln = self
+            .host
+            .actors
+            .get(&self.host.avatar_handle)
+            .map_or(0.0, |a| a.invulnerable_timer);
+        p.sync_health(self.player_health, self.player_max_health, invuln, false);
+    }
+}
+
+/// Reads an actor param as a flag: ints/floats by value, strings as true/false/1/0.
+fn param_flag(v: &Value) -> Option<bool> {
+    match v {
+        Value::Int(i) => Some(*i != 0),
+        Value::Float(f) => Some(*f != 0.0),
+        Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]

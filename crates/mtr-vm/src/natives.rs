@@ -277,6 +277,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "UseNavMesh_Init"
         | "UseNavMesh_Activate"
         | "AinmReset"
+        | "DisassemblerFXReset"
         | "DisassemblerCenterBoundingSphere" => Some((
             Some(0),
             0,
@@ -305,7 +306,23 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "UnsetPersistentGlobalData"
         | "MoveAllowTurn"
         | "AimSetAiSpyText"
+        | "DisassemblerFXSetAlpha"
+        | "DisassemblerCrateCableHack"
         | "MoveAllowForward" => Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)")),
+        "SetPropertyBool" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (actor, name, bool) (3) (delta -3)",
+        )),
+        "DisassemblerFXStart" => Some((
+            Some(6),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops 6 FX params, returns none (delta -6)",
+        )),
         "AieSfxPlay" => Some((
             Some(1),
             1,
@@ -578,12 +595,53 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "pops 1 arg, pushes float (delta 0)",
         )),
-        "GetFourCCIntFromString" | "ParmExists" | "IsStringNull" | "ActorIsHidden" => Some((
+        "GetFourCCIntFromString"
+        | "ParmExists"
+        | "IsStringNull"
+        | "ActorIsHidden"
+        | "TargetSelectActive"
+        | "TargetRelativeModeActive"
+        | "GetMunitionImpactFourCCInt" => Some((
             Some(1),
             1,
             RET_INT,
             Confidence::High,
             "pops 1 arg, pushes int/bool (delta 0)",
+        )),
+        "ActorIsWeaponSelectedAndVisible" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops (actor, weapon_cc) (2), pushes bool (delta -1)",
+        )),
+        "SetInvulnerable" => Some((
+            Some(5),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (actor, enable, dur, flags, sfx) (5) (delta -5)",
+        )),
+        "GetMunitionImpactIntersection" => Some((
+            Some(1),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops impact handle (1), pushes vec3 (3) (delta +2)",
+        )),
+        "GetMunitionImpactDamage" => Some((
+            Some(1),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "pops impact handle (1), pushes damage float (delta 0)",
+        )),
+        "GetHitReactParameters" => Some((
+            Some(0),
+            6,
+            RET_NONE,
+            Confidence::High,
+            "pops nothing, pushes (angle, velMag, vel xyz, sender) (6) (delta +6)",
         )),
         "atoi" => Some((
             Some(2),

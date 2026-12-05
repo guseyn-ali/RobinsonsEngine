@@ -55,6 +55,18 @@ pub struct ActorState {
     pub slave_to: Option<SlaveLink>,
     pub health: f32,
     pub max_health: f32,
+    pub invulnerable_timer: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MunitionImpact {
+    pub four_cc: String,
+    pub point: [f32; 3],
+    pub from_dir: [f32; 3],
+    pub damage: f32,
+    pub hit_reaction: i32,
+    /// Actor that caused the impact (Wilbur for his gadgets).
+    pub sender: u32,
 }
 
 impl ActorState {
@@ -81,6 +93,7 @@ impl ActorState {
             slave_to: None,
             health: 100.0,
             max_health: 100.0,
+            invulnerable_timer: 0.0,
         }
     }
 }
@@ -294,6 +307,20 @@ pub struct WorldHost {
     pub cutscene_playing: bool,
     particle_emitters: BTreeMap<u32, (bool, f32)>,
     next_particle_handle: u32,
+    pub target_locked: bool,
+    munition_impacts: BTreeMap<i32, MunitionImpact>,
+    next_impact_id: i32,
+}
+
+pub fn four_cc_int(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut fcc = [0u8; 4];
+    for (i, dst) in fcc.iter_mut().enumerate() {
+        if let Some(&ch) = b.get(i) {
+            *dst = ch;
+        }
+    }
+    i32::from_le_bytes(fcc)
 }
 
 impl Default for WorldHost {
@@ -341,7 +368,22 @@ impl WorldHost {
             cutscene_playing: false,
             particle_emitters: BTreeMap::new(),
             next_particle_handle: 1,
+            target_locked: false,
+            munition_impacts: BTreeMap::new(),
+            next_impact_id: 1,
         }
+    }
+
+    pub fn record_munition_impact(&mut self, impact: MunitionImpact) -> i32 {
+        let id = self.next_impact_id;
+        self.next_impact_id = self.next_impact_id.wrapping_add(1).max(1);
+        self.munition_impacts.insert(id, impact);
+        // Scripts read an impact only inside the MunitionImpactActor handler that receives it,
+        // so keep just the recent ones.
+        while self.munition_impacts.len() > 64 {
+            self.munition_impacts.pop_first();
+        }
+        id
     }
 
     pub fn set_camera_pose(&mut self, eye: [f32; 3], target: [f32; 3]) {
@@ -871,6 +913,11 @@ impl WorldHost {
         }
         if dt <= 0.0 {
             return;
+        }
+        for a in self.actors.values_mut() {
+            if a.invulnerable_timer > 0.0 {
+                a.invulnerable_timer = (a.invulnerable_timer - dt).max(0.0);
+            }
         }
         if !self.delayed_commands.is_empty() {
             let mut due = Vec::new();
@@ -2481,7 +2528,10 @@ impl Host for WorldHost {
                     let dx = a.position[0] - center[0];
                     let dy = a.position[1] - center[1];
                     let dz = a.position[2] - center[2];
-                    if dx * dx + dy * dy + dz * dz <= radius * radius && dmg > 0.0 {
+                    if dx * dx + dy * dy + dz * dz <= radius * radius
+                        && dmg > 0.0
+                        && a.invulnerable_timer <= 0.0
+                    {
                         a.health = (a.health - dmg).max(0.0);
                         self.pending_actions.push(HostAction::HealthChanged {
                             actor: av,
@@ -2570,6 +2620,18 @@ impl Host for WorldHost {
                 // Right/side = cross(up, forward) = (fz, 0, -fx).
                 vec![Value::Float(f[2]), Value::Float(0.0), Value::Float(-f[0])]
             }
+            "SetPropertyBool" => {
+                // DisassemblerTarget.sx: SetPropertyBool(self, "IsDisassembling", 1) when taken
+                // apart, 0 when reassembled. Stored as an actor param so GetPropertyBool reads it.
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let key = normalize_param_key(&args.get(1).map(Value::as_str).unwrap_or_default());
+                let on = args.get(2).map(parse_param_int).unwrap_or(0) != 0;
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.params.insert(key, Value::Int(i32::from(on)));
+                }
+                Vec::new()
+            }
             "GetPropertyBool" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -2640,12 +2702,33 @@ impl Host for WorldHost {
                     || self.params.contains_key(&key);
                 vec![Value::Int(i32::from(exists))]
             }
-            "ParmSetInt" => {
+            "ParmSetInt" | "ParmSetFloat" => {
+                // Every call site passes (actor, key, value), e.g. camerabot2.sx's
+                // ParmSetInt(self, "propTargetable", 0) when it dies; same shape as ParmSetString.
                 self.record_call(name, ImplKind::Real);
-                let key = normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
-                let val = Value::Int(args.get(1).map(Value::as_i32).unwrap_or(0));
-                self.set_actor_param(caller, &key, val.clone());
-                self.params.insert(key, val);
+                let to_val = |v: Option<&Value>| {
+                    if name == "ParmSetInt" {
+                        Value::Int(v.map(Value::as_i32).unwrap_or(0))
+                    } else {
+                        Value::Float(v.map(Value::as_f32).unwrap_or(0.0))
+                    }
+                };
+                if args.len() >= 3 {
+                    let target = args[0].as_handle();
+                    let key = normalize_param_key(&args[1].as_str());
+                    let val = to_val(args.get(2));
+                    if let Some(a) = self.actors.get_mut(&target) {
+                        a.params.insert(key, val);
+                    } else {
+                        self.params.insert(key, val);
+                    }
+                } else {
+                    let key =
+                        normalize_param_key(&args.first().map(Value::as_str).unwrap_or_default());
+                    let val = to_val(args.get(1));
+                    self.set_actor_param(caller, &key, val.clone());
+                    self.params.insert(key, val);
+                }
                 Vec::new()
             }
             "Deg2Rad" => {
@@ -2667,14 +2750,90 @@ impl Host for WorldHost {
             "GetFourCCIntFromString" => {
                 self.record_call(name, ImplKind::Real);
                 let s = args.first().map(Value::as_str).unwrap_or_default();
-                let b = s.as_bytes();
-                let mut fcc = [0u8; 4];
-                for (i, dst) in fcc.iter_mut().enumerate() {
-                    if let Some(&ch) = b.get(i) {
-                        *dst = ch;
-                    }
+                vec![Value::Int(four_cc_int(&s))]
+            }
+            "ActorIsWeaponSelectedAndVisible" => {
+                self.record_call(name, ImplKind::Real);
+                let wanted = args.get(1).map(Value::as_str).unwrap_or_default();
+                let selected = self
+                    .game_state
+                    .selected_gadget
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&wanted));
+                vec![Value::Int(i32::from(selected))]
+            }
+            "TargetSelectActive" | "TargetRelativeModeActive" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(i32::from(self.target_locked))]
+            }
+            "SetInvulnerable" => {
+                // wilbur.sx: SetInvulnerable(self, 1, 4, 0, ""); a3_industries.sx:
+                // SetInvulnerable(Players_GetAvatar(), 1, 10, 0, 0).
+                self.record_call(name, ImplKind::Real);
+                let target = match args.first().map(Value::as_handle) {
+                    Some(h) if h != 0 => h,
+                    _ => caller,
+                };
+                let enable = args.get(1).map(Value::as_i32).unwrap_or(0) != 0;
+                let dur = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&target) {
+                    a.invulnerable_timer = if enable { dur.max(0.1) } else { 0.0 };
                 }
-                vec![Value::Int(i32::from_le_bytes(fcc))]
+                Vec::new()
+            }
+            "GetMunitionImpactFourCCInt" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let fcc = self
+                    .munition_impacts
+                    .get(&id)
+                    .map(|m| four_cc_int(&m.four_cc))
+                    .unwrap_or(0);
+                vec![Value::Int(fcc)]
+            }
+            "GetMunitionImpactIntersection" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let pt = self
+                    .munition_impacts
+                    .get(&id)
+                    .map(|m| m.point)
+                    .unwrap_or([0.0; 3]);
+                vec![
+                    Value::Float(pt[0]),
+                    Value::Float(pt[1]),
+                    Value::Float(pt[2]),
+                ]
+            }
+            "GetMunitionImpactDamage" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let dmg = self
+                    .munition_impacts
+                    .get(&id)
+                    .map(|m| m.damage)
+                    .unwrap_or(0.0);
+                vec![Value::Float(dmg)]
+            }
+            "GetHitReactParameters" => {
+                // Called with no arguments from wilbur.sx's React*Msg handlers, which store the
+                // six results as hitAngle, hitVelMag, hitVel (xyz) and hitSender. Reads the latest
+                // impact; angle and speed are guesses (no data for them yet).
+                self.record_call(name, ImplKind::Real);
+                let (dir, sender) = self
+                    .munition_impacts
+                    .values()
+                    .next_back()
+                    .map(|m| (m.from_dir, m.sender))
+                    .unwrap_or(([0.0, 0.0, 1.0], 0));
+                vec![
+                    Value::Float(0.0),
+                    Value::Float(1.0),
+                    Value::Float(dir[0]),
+                    Value::Float(dir[1]),
+                    Value::Float(dir[2]),
+                    Value::Handle(sender),
+                ]
             }
             "GetCurrentWorldID" => {
                 self.record_call(name, ImplKind::Stub);
@@ -3122,6 +3281,93 @@ mod tests {
         assert!(host
             .pending_actions
             .contains(&HostAction::ActorDied { actor: 1 }));
+    }
+
+    #[test]
+    fn parm_set_and_property_bool_take_actor_key_value() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(5, "Cambot1", [0.0; 3]);
+        // camerabot2.sx Die: ParmSetInt(self, "propTargetable", 0)
+        let args = [
+            Value::Handle(5),
+            Value::Str("propTargetable".into()),
+            Value::Int(0),
+        ];
+        host.call_native(5, "ParmSetInt", &args, &signature("ParmSetInt", -3))
+            .unwrap();
+        let key = normalize_param_key("propTargetable");
+        assert_eq!(host.actors[&5].params.get(&key), Some(&Value::Int(0)));
+        let args = [
+            Value::Handle(5),
+            Value::Str("speed".into()),
+            Value::Float(2.5),
+        ];
+        host.call_native(5, "ParmSetFloat", &args, &signature("ParmSetFloat", -3))
+            .unwrap();
+        let key = normalize_param_key("speed");
+        assert_eq!(host.actors[&5].params.get(&key), Some(&Value::Float(2.5)));
+        let args = [
+            Value::Handle(5),
+            Value::Str("IsDisassembling".into()),
+            Value::Int(1),
+        ];
+        host.call_native(
+            5,
+            "SetPropertyBool",
+            &args,
+            &signature("SetPropertyBool", -3),
+        )
+        .unwrap();
+        let r = host
+            .call_native(
+                5,
+                "GetPropertyBool",
+                &[Value::Handle(5), Value::Str("isdisassembling".into())],
+                &signature("GetPropertyBool", -1),
+            )
+            .unwrap();
+        assert_eq!(r, vec![Value::Int(1)]);
+    }
+
+    #[test]
+    fn set_invulnerable_targets_its_actor_and_hit_react_reads_latest_impact() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "player", [0.0; 3]);
+        host.register_actor(9, "level", [0.0; 3]);
+        host.set_avatar(1);
+        // a3_industries.sx: SetInvulnerable(Players_GetAvatar(), 1, 10, 0, 0) from the level script.
+        let args = [1, 1, 10, 0, 0].map(Value::Int);
+        let mut args = args.to_vec();
+        args[0] = Value::Handle(1);
+        host.call_native(
+            9,
+            "SetInvulnerable",
+            &args,
+            &signature("SetInvulnerable", -5),
+        )
+        .unwrap();
+        assert_eq!(host.actors[&1].invulnerable_timer, 10.0);
+        assert_eq!(host.actors[&9].invulnerable_timer, 0.0);
+
+        host.record_munition_impact(MunitionImpact {
+            four_cc: "cg".into(),
+            point: [0.0; 3],
+            from_dir: [1.0, 0.0, 0.0],
+            damage: 25.0,
+            hit_reaction: 0,
+            sender: 1,
+        });
+        let r = host
+            .call_native(
+                9,
+                "GetHitReactParameters",
+                &[],
+                &signature("GetHitReactParameters", 6),
+            )
+            .unwrap();
+        assert_eq!(r.len(), 6);
+        assert_eq!(r[2], Value::Float(1.0));
+        assert_eq!(r[5], Value::Handle(1));
     }
 
     #[test]

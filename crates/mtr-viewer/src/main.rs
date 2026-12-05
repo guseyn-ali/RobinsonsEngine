@@ -12,6 +12,7 @@
 
 mod cast;
 mod collide;
+mod combat;
 mod cutscene;
 mod gamecam;
 mod gpu;
@@ -186,6 +187,9 @@ fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
         run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
         jump: held(KeyCode::Space),
         interact: held(KeyCode::KeyE),
+        fire: held(KeyCode::KeyJ),
+        cycle_gadget: held(KeyCode::KeyK),
+        target_lock: held(KeyCode::Tab),
     }
 }
 
@@ -511,7 +515,17 @@ fn main() -> Result<()> {
             None => eprintln!("no node named {at}"),
         }
     }
-    if let Some(p) = &play {
+    if let Some(p) = play.as_mut() {
+        for spec in &cli.give {
+            let item = spec.split_once('=').map(|(k, _)| k).unwrap_or(spec).trim();
+            match item.to_ascii_lowercase().as_str() {
+                "chargeglove1" | "weapon:chargeglove1" => p.player.give_gadget(player::GadgetKind::ChargeGlove),
+                "havoc2" | "havoc1" | "weapon:havoc2" => p.player.give_gadget(player::GadgetKind::HavocGlove),
+                "disassembler1" | "weapon:disassembler1" => p.player.give_gadget(player::GadgetKind::Disassembler),
+                "scannersweep" | "weapon:scannersweep" => p.player.give_gadget(player::GadgetKind::Scanner),
+                _ => {}
+            }
+        }
         println!(
             "playing as {} at {:.2?} ({}); {} collision triangles",
             p.model_name,
@@ -684,6 +698,7 @@ fn main() -> Result<()> {
         debug_msg,
         scripts,
         cutscene,
+        combat: combat::CombatSystem::default(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -1129,6 +1144,7 @@ fn screenshot(
         let dt = 1.0 / 60.0;
         let steps = (duration * 60.0).round() as usize;
         let mut got = 0;
+        let mut combat = combat::CombatSystem::default();
         for step_idx in 0..steps {
             let t = step_idx as f32 * dt;
             let keys = input_seq
@@ -1140,12 +1156,32 @@ fn screenshot(
                     s.interact_nearest(p.player.pos.to_array());
                 }
             }
+            if let Some(s) = scripts.as_mut() {
+                s.sync_player_gadgets(&mut p.player);
+            }
             let intent = if cut_player.is_some() {
                 player::Intent::default()
             } else {
                 intent_from_keys(&keys, &cam)
             };
             p.step(dt, intent);
+            let targets = scripts
+                .as_ref()
+                .map(|s| s.collect_hit_targets(scene))
+                .unwrap_or_default();
+            if let Some(fire) = p.player.take_fired() {
+                let owner = scripts.as_ref().map_or(0, |s| s.host.avatar_handle);
+                let upgraded = scripts
+                    .as_ref()
+                    .is_some_and(|s| s.host.game_state.cball_upgraded);
+                combat.fire_aimed(fire, owner, upgraded, &targets, &p.world, p.player.target_locked);
+            }
+            let hits = combat.step(dt, &p.world, &targets);
+            if !hits.is_empty() {
+                if let Some(s) = scripts.as_mut() {
+                    s.apply_combat_hits(&hits);
+                }
+            }
             for (ni, base, cur) in p.moved_nodes.drain(..) {
                 r.set_node_transform(ni, scene, base, cur, [0.0; 3]);
             }
@@ -1413,6 +1449,7 @@ struct App {
     collected: std::collections::BTreeMap<String, u32>,
     scripts: Option<scripts::ScriptRuntime>,
     cutscene: Option<cutscene::CutscenePlayer>,
+    combat: combat::CombatSystem,
     /// `--send-msg` in the window: the message and the seconds left before it is sent (the
     /// scripts get a moment to run their Init first, like the screenshot path's warm-up).
     debug_msg: Option<(String, f32)>,
@@ -1813,6 +1850,7 @@ impl ApplicationHandler for App {
                                     );
                                 }
                                 self.collected.clear();
+                                self.combat = combat::CombatSystem::default();
                             }
                         }
                     }
@@ -1860,12 +1898,44 @@ impl ApplicationHandler for App {
                 }
                 match self.play.as_mut() {
                     Some(p) if !self.fly => {
+                        if let Some(sc) = self.scripts.as_mut() {
+                            sc.sync_player_gadgets(&mut p.player);
+                        }
                         let intent = if self.cutscene.is_some() {
                             player::Intent::default()
                         } else {
                             intent_from_keys(&s.keys, &s.camera)
                         };
                         p.step(dt, intent);
+                        let targets = self
+                            .scripts
+                            .as_ref()
+                            .map(|sc| sc.collect_hit_targets(&self.scene))
+                            .unwrap_or_default();
+                        if let Some(fire) = p.player.take_fired() {
+                            let owner = self
+                                .scripts
+                                .as_ref()
+                                .map_or(0, |sc| sc.host.avatar_handle);
+                            let upgraded = self
+                                .scripts
+                                .as_ref()
+                                .is_some_and(|sc| sc.host.game_state.cball_upgraded);
+                            self.combat.fire_aimed(
+                                fire,
+                                owner,
+                                upgraded,
+                                &targets,
+                                &p.world,
+                                p.player.target_locked,
+                            );
+                        }
+                        let hits = self.combat.step(dt, &p.world, &targets);
+                        if !hits.is_empty() {
+                            if let Some(sc) = self.scripts.as_mut() {
+                                sc.apply_combat_hits(&hits);
+                            }
+                        }
                         for (ni, base, cur) in p.moved_nodes.drain(..) {
                             s.renderer
                                 .set_node_transform(ni, &self.scene, base, cur, [0.0; 3]);

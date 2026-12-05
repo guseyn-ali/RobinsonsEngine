@@ -187,6 +187,11 @@ impl ScriptInstance {
         self.routes.insert(msg, func);
     }
 
+    /// Returns true if this script instance has a handler for `msg`.
+    pub fn handles_message(&self, msg: &str) -> bool {
+        self.routes.contains_key(msg) || self.func_by_name.contains_key(&format!("Handle_{msg}"))
+    }
+
     /// Dispatches a message to a registered route or `Handle_<msg>`, running it synchronously
     /// up to `max_steps`. Does not overwrite the main coroutine's PC/frames if it returns cleanly.
     pub fn dispatch_message(

@@ -19,6 +19,7 @@ mod sound;
 mod sx;
 mod tables;
 mod tex;
+mod varlib;
 mod vm;
 mod world;
 
@@ -135,6 +136,11 @@ enum Cmd {
     Tables {
         #[command(subcommand)]
         cmd: tables::TablesCmd,
+    },
+    /// Work with VLIB compiled .var libraries (weapons.lib)
+    Varlib {
+        #[command(subcommand)]
+        cmd: varlib::VarlibCmd,
     },
 }
 
@@ -297,5 +303,6 @@ fn main() -> Result<()> {
         Cmd::Vm { cmd } => vm::run(cmd),
         Cmd::Particle { cmd } => particle::run(cmd),
         Cmd::Tables { cmd } => tables::run(cmd),
+        Cmd::Varlib { cmd } => varlib::run(cmd),
     }
 }

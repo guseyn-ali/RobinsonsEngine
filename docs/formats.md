@@ -1135,3 +1135,13 @@ Not decoded yet; this is what a first look shows (41 screen sets):
   (`u:\frontend\…\*.tga`). Presumably the full layout: image sprites, menus, animation ❓.
 - `.sc7` (41): binary with the same header, then data that looks like 128×128 textures
   with palettes ❓.
+
+## ✅ Compiled `.var` libraries — `data/var/weapons/weapons.lib` (`VLIB`, F16)
+
+Reader: `crates/mtr-formats/src/varlib.rs`; CLI: `mtr varlib list|scan`. Checked with `mtr varlib scan`: **1** `VLIB` file (`weapons.lib`, 37,658/37,658 bytes accounted for), **210** records, **4,027** fields, **319** keys, **0 problems**.
+
+- ✅ **Header (`0x18` bytes):** `b"VLIB"`, `u32 version` (`0x100`), `u32 record_count` (`210`), `u32 records_size` (`33,546`), `u32 key_count` (`319`), `u32 keys_size` (`4,088`). `0x18 + records_size + keys_size == file_size`.
+- ✅ **Records (`0x18..0x8322`):** each starts with `u16 record_len` (bytes after `u16`), NUL-terminated `path` (e.g. `var/weapons/weapon0.var`, `proj*.var`, `expfx*.var`), then packed `(u16 tag, value)` fields until `record_end`.
+- 🔍 **Tag & value types (`tag & 0x0FFF` = key index into key table; `tag >> 12` = value type):**
+  - `0` → `u8` (1,754 fields: bools/small ints), `1` → `i16` (129 fields), `3` → `f32` (406 fields), `4` → NUL-terminated string (1,545 fields), `6` → `[u8; 3]` RGB (115 fields), `7` → `[u8; 4]` RGBA (62 fields), `8` → `[f32; 3]` Vec3 (16 fields).
+- ✅ **Key table (`0x8322..0x931A`):** 319 NUL-terminated ASCII/Latin-1 key names (`0..318`).
