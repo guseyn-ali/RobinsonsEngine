@@ -356,7 +356,7 @@ still open.
 | `AnimFrame(layer)` | `ftol(layer.time × 30 + 0.5)`, i.e. 30 fps rounded to the nearest frame. Layers are `0x108` bytes apart, time at `+0x1fc`. |
 | `AipGetAtLeastOneStimulis()` | `AiPerception` (by name, `0x54a300`): 1 if one of the two stimulus times (`+0x12c`/`+0x130`) is set and perception is not deactivated (`+0x204`). See below. |
 
-### AiBodyControl ✅ (except the part of `AibTurnToPoint` behind SecuROM)
+### AiBodyControl ✅
 
 Component `"AiBodyControl"` (factory `0x549320`, `0x84` bytes, vtable `0x6c57a8`). Init
 (`0x5491c0`) caches the movement interface (`+0x10`), another interface (`+0x14`) and the
@@ -366,7 +366,7 @@ speed, param) and sets the auto flag `+0x1d`.
 
 | Native | Handler | What it does |
 |---|---|---|
-| `AibTurnToPoint(p)` | `0x5494b0(p, 0, 0, 0)` | Partly SecuROM (`jmpl *0xf871b0`); the readable end calls `0x5492b0`: unless `p` has the actor's own x/z, face `p` through the controller at full turn input (max turn speed). |
+| `AibTurnToPoint(p)` | `0x5494b0(p, 0, 0, 0)` | Channel 0: store target, mode 1, head-look at `p` (`0x549240`), then face `p` at full turn input (`0x5492b0`). The SecuROM part is only a stolen block. |
 | `AibTurnAtSpeed(v)` | `0x549590(v, 0, 0)` | Channel 0 mode 3. If max turn < `|v|`, saves it at `+0x80` and raises it to `|v|`. Sets the turn input to `v` (slot 7): **a continuous spin at v rad/s** until stopped. |
 | `AibStopTurning()` | `0x549130(0)` | Zeroes every controller input (slot 14), channel 0 mode 0. The saved max turn is not restored here. |
 
