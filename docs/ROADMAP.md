@@ -398,6 +398,31 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Open:** real body sizes (per model?); NPCs without `Aib*` (human.sx, encounterNPC*) are
   not solid; no push-back/knock-back feel.
 
+### E26: Path followers walk on `path_name`, lean by `orien_path`
+- **Status:** open (found 2026-12-05 in the owner's window test; owner: do later) · **Size:** S (step 1) + M (step 2) · **Depends:** E24
+- **Touches:** `crates/mtr-vm/src/world_host.rs` (`AttachComponent` PathFollower setup, path
+  follower update), maybe `crates/mtr-viewer/src/scripts.rs` / renderer for pitch and roll
+- **Symptom:** the a2_oldtown gate ant (`antsmall.sx`) appears in the air, walks along about
+  1.2 m above its path, hangs there at the end, and drops to the street when it charges.
+- **Cause:** our `AttachComponent("PathFollower")` prefers `.AP` `orien_path` over
+  `path_name`, so the actor walks on the orientation path.
+- **Evidence:** every actor with `orien_path` also has `path_name` (40 of 40 in all `.AP`
+  files). Each pair has the same point count and lies at a small offset that points to the
+  actor's head:
+  - straight up 1.19 m: a2_oldtown gate and roof (`path_grunt_*` / `pathorient_grunt_*`),
+    and chargeball (`AntPath*_curve` / `AntPath*_orient`, 1.05 m);
+  - sideways about 0.4 m: a2_altfuture `GP_WallPath*`, ants walking on a wall;
+  - turning from tilted to upright: a2_altfuture_warehouse(2) `GruntAntPath*` /
+    `WH2_AntPath*`, ants coming down onto the floor.
+- **Step 1:** follow `path_name`; keep `orien_path` only for orientation. At the gate the ant
+  then walks at y = 0.44. The street there is at 0.01; whether 0.44 is a curb or the gate's
+  base isn't checked.
+- **Step 2:** orient the body: up = normalise(orient point − path point) at the same
+  distance along the path, forward = path tangent. Needs full pitch and roll for actors
+  (today only yaw is used for enemies). Then the altfuture ants can walk on walls.
+- **Check:** gate ant trace: y follows `path_grunt_gate`, no 1.6 m drop; a2_altfuture wall ants
+  in a screenshot; scans, traces and enemy runs as usual.
+
 ## Research (original executable)
 
 ### R1: Study Wilbur.exe (notes only)
