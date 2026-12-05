@@ -95,8 +95,10 @@ for every name and delta `mtr sx natives` reports.
 
 All 67 that differ have the same net stack change as ours (`pushes − pops`; checked by
 script). For example `GetHitReactParameters` is `0/6` in ours and `1/7` in the exe, +6
-both ways. So in all 67 our VM keeps the stack balanced but splits it wrongly between arguments and
-results. The host then sees the wrong arguments, and the script gets a leftover argument
+both ways. So in all 67 the *signature* had the right net change but split it wrongly between
+arguments and results. (R2 found one more effect: our VM pushed whatever the host returned,
+whatever the signature said, so host-implemented ones such as `Path_PointFromT` really did
+leak stack slots.) The host then sees the wrong arguments, and the script gets a leftover argument
 instead of the result.
 
 **Hand-checked** (straight-line handlers, no branches):
@@ -135,6 +137,32 @@ The full list is in [exe-natives.md](exe-natives.md) (status ❌).
   A ❌ with that flag deserves a manual look before we change our signature.
 - SecuROM-routed handlers (❓) need another source of evidence.
 
+## R2: Checking handlers in an emulator ✅
+
+a local study script (not published) runs one native handler from the local unpacked exe in the
+unicorn CPU emulator. Only `.text`, `.rdata`, `.data` and `.data1` are mapped; the run stops
+with an error if execution leaves `.text`, so SecuROM is never executed. The handler gets a
+fake script context whose stack holds the typed arguments, and the script prints what it
+pushed. This is only useful for self-contained handlers (math, vectors, strings).
+
+Checked this way, each with 25 random inputs against our `WorldHost`: `min`, `max`, `Clamp`,
+`SameSign`, `MoveToZero`, `LinearMap`, `LinearMapClamped`, `SmoothMap`, `InterpolateCubic`,
+`InterpolateCubicVec3`, `InterpolateCubicDerivativeVec3`, `Vector3CrossProduct`,
+`Vector3Rotate`, `Vector3RotateAxisAngle`, `Matrix3x3Multiply`, `MultiplyVector`,
+`SetRow0/1/2`, `GetFacingVector`, `Matrix3x3Rotate`, `AngleDelta`. Formulas found:
+
+| Native | Result |
+|---|---|
+| `LinearMap(x, a0, a1, b0, b1)` | `b0 + (x − a0)/(a1 − a0)·(b1 − b0)`; `Clamped` clamps to the output range |
+| `SmoothMap` | as `LinearMap`, with t clamped to [0, 1] and smoothstep `t²(3 − 2t)` |
+| `InterpolateCubic(a, b, t)` | `a + (b − a)·smoothstep(t)`; the derivative is `(b − a)·6t(1 − t)` |
+| `Vector3Rotate(v, angles)` | `v × E(angles)`, E from the Euler builder at `0x4F2530` |
+| `Vector3RotateAxisAngle(v, axis, deg)` | quaternion `(axis·sin(θ/2), cos(θ/2))`, θ in degrees, axis not normalised |
+| `Matrix3x3Rotate(M, ax, ay, az)` | `M × (Ry·Rx·Rz)`, the only order of the six that matched |
+| `MultiplyVector(M, v)` | row vector `v × M` |
+| `GetFacingVector(M)` | row 2 |
+| `SpawnerGetHeadingFromLookAtPoint(from, to)` | `atan2(dx, dz)` |
+
 ## K4a: VM opcodes ✅
 
 The interpreter is `0x57F8A0`. It dispatches `movzwl (pc)` through a 51-entry jump table at
@@ -159,10 +187,10 @@ above 0, the interpreter returns without running anything.
 
 | Op | Our table / VM | Exe (handler) |
 |---|---|---|
-| `0x07` | `-1/+0`, approximate, pops | **store-and-keep**, `0/0` (`0x57FB3F`): assigns the top value to the variable and leaves it on the stack. Used for `a = b = v` and `(n = F()) > 0`, 12 sites. **Our VM pops: wrong.** |
+| `0x07` | `-1/+0`, approximate, pops | **store-and-keep**, `0/0` (`0x57FB3F`): assigns the top value to the variable and leaves it on the stack. Used for `a = b = v` and `(n = F()) > 0`, 12 sites. Our VM popped; fixed in R2. |
 | `0x06` | `store_var` | assigns through `0x57ECD0` and then pops ✅ |
-| `0x1A` | not in our table (unused by scripts) | arithmetic shift right on ints; non-ints give 0 (`0x580598`) |
-| `0x21` | approximate, value passes through | **bitwise NOT `~x`** on ints; non-ints give 0 (`0x58077B`) |
+| `0x1A` | not in our table (unused by scripts) | arithmetic shift right on ints; non-ints give 0 (`0x580598`); implemented in R2 |
+| `0x21` | approximate, value passes through | **bitwise NOT `~x`** on ints; non-ints give 0 (`0x58077B`); our VM fixed in R2 |
 | `0x1B` / `0x1C` | "to_bool" / "or_bool", `-1/+1` | logical **AND** / **OR** of the top two, `-2/+1` (`0x5803EA` / `0x58047C`) |
 | `0x24` / `0x25` | `jnz_or` / `jz_and`, `-1/+0` | **peek**: jump if true / false, never pop, `0/0` (`0x5808EE` / `0x580953`) |
 | `0x22`, `0x23` | `jcc_22`, `jz` | jump if true / jump if false; both pop on either path ✅ |

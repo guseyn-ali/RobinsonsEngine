@@ -434,9 +434,9 @@ impl ScriptInstance {
                     let v = self.pop(pc)?;
                     self.write_var(pc, w1, 0, v)?;
                 }
+                // Store and keep (Wilbur.exe 0x57FB3F): `a = b = v`, `(n = F()) > 0`.
                 0x0007 => {
-                    self.approximate_ops += 1;
-                    let v = self.pop(pc)?;
+                    let v = self.peek(pc)?;
                     self.write_var(pc, w1, 0, v)?;
                 }
                 0x0008 => {
@@ -507,6 +507,17 @@ impl ScriptInstance {
                     self.stack
                         .push(Value::Int(lhs.wrapping_shl(rhs as u32 & 31)));
                 }
+                // Arithmetic shift right; 0 unless both are ints (Wilbur.exe 0x580598). No
+                // script in the install uses it.
+                0x001A => {
+                    let rhs = self.pop(pc)?;
+                    let lhs = self.pop(pc)?;
+                    let r = match (lhs, rhs) {
+                        (Value::Int(a), Value::Int(b)) => a.wrapping_shr(b as u32 & 31),
+                        _ => 0,
+                    };
+                    self.stack.push(Value::Int(r));
+                }
                 // 0x1B ends every `&&` chain and 0x1C every `||` chain (all 590 `||` chains in the
                 // install land just after a 0x1C): both only normalise to 0/1. Negating there
                 // would give a different answer on the short-circuit path than on the fall-through.
@@ -533,10 +544,15 @@ impl ScriptInstance {
                     let lhs = self.pop(pc)?.as_i32();
                     self.stack.push(Value::Int(lhs ^ rhs));
                 }
+                // Bitwise not on ints; anything else gives 0 (Wilbur.exe 0x58077B).
                 0x0021 => {
-                    self.approximate_ops += 1;
                     let x = self.pop(pc)?;
-                    self.stack.push(x);
+                    let r = match x {
+                        Value::Int(i) => !i,
+                        Value::Handle(h) => !(h as i32),
+                        _ => 0,
+                    };
+                    self.stack.push(Value::Int(r));
                 }
                 0x0022 => {
                     let c = self.pop(pc)?;
@@ -918,6 +934,27 @@ mod tests {
         assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
         assert_eq!(vm.var(0).unwrap().as_f32(), 2.5);
         assert_eq!(vm.var(1).unwrap().as_f32(), 3.0);
+    }
+
+    #[test]
+    fn op_0x07_stores_and_keeps_and_0x21_is_bitwise_not() {
+        // Wilbur.exe: 0x07 assigns without popping (`a = b = 7`), 0x21 is `~x` on ints.
+        let words = [
+            0x0002, 0, 7, 0x0007, 0, 0x0006, 1, // v1 = v0 = 7
+            0x0002, 0, 5, 0x0021, 0x0006, 2, // v2 = ~5
+            0x0003, 0x3FC0, 0x0000, 0x0021, 0x0006, 3, // v3 = ~1.5 (not an int: 0)
+            0x002E,
+        ];
+        let sx = make_script(&words, vec![var("v0"), var("v1"), var("v2"), var("v3")]);
+        let mut vm = ScriptInstance::new("store_keep.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+        assert_eq!(vm.var(0).unwrap().as_i32(), 7);
+        assert_eq!(vm.var(1).unwrap().as_i32(), 7);
+        assert_eq!(vm.var(2).unwrap().as_i32(), -6);
+        assert_eq!(vm.var(3).unwrap().as_i32(), 0);
+        assert_eq!(vm.approximate_ops, 0);
     }
 
     #[test]

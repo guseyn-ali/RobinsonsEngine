@@ -430,6 +430,9 @@ pub struct WorldHost {
     pub time: f32,
     pub last_dt: f32,
     rng_state: u64,
+    /// Script float arrays (`ArrayCreate`..): id -> values; ids start at 1.
+    arrays: BTreeMap<i32, Vec<f32>>,
+    next_array: i32,
     pub world_name: String,
     pub avatar_handle: u32,
     pub game_state: GameState,
@@ -504,6 +507,8 @@ impl WorldHost {
             time: 0.0,
             last_dt: 1.0 / 30.0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            arrays: BTreeMap::new(),
+            next_array: 1,
             world_name: world_name.into(),
             avatar_handle: 0,
             game_state: GameState::new(),
@@ -1851,6 +1856,257 @@ impl Host for WorldHost {
                 let fmt = args.first().map(Value::as_str).unwrap_or_default();
                 let rest = if args.len() > 1 { &args[1..] } else { &[] };
                 vec![Value::Str(format_sprintf(&fmt, rest))]
+            }
+            // Math natives below: formulas read from their Wilbur.exe handlers and checked by
+            // running the handlers in an emulator (R2, docs/exe-notes.md).
+            "min" | "max" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let b = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let r = if name == "min" {
+                    if a < b {
+                        a
+                    } else {
+                        b
+                    }
+                } else if a > b {
+                    a
+                } else {
+                    b
+                };
+                vec![Value::Float(r)]
+            }
+            "Clamp" => {
+                self.record_call(name, ImplKind::Real);
+                let x = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let lo = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let hi = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let r = if x < lo {
+                    lo
+                } else if x > hi {
+                    hi
+                } else {
+                    x
+                };
+                vec![Value::Float(r)]
+            }
+            "SameSign" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let b = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Int(i32::from((a < 0.0) == (b < 0.0)))]
+            }
+            "MoveToZero" => {
+                self.record_call(name, ImplKind::Real);
+                let v = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Float(move_to_zero(v, d))]
+            }
+            "LinearMap" | "LinearMapClamped" | "SmoothMap" => {
+                self.record_call(name, ImplKind::Real);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (x, in0, in1, out0, out1) = (f(0), f(1), f(2), f(3), f(4));
+                let mut t = (x - in0) / (in1 - in0);
+                if name == "SmoothMap" {
+                    t = smoothstep(t.clamp(0.0, 1.0));
+                }
+                let mut r = out0 + t * (out1 - out0);
+                if name == "LinearMapClamped" {
+                    let (lo, hi) = if out0 < out1 {
+                        (out0, out1)
+                    } else {
+                        (out1, out0)
+                    };
+                    r = if r < lo {
+                        lo
+                    } else if r > hi {
+                        hi
+                    } else {
+                        r
+                    };
+                }
+                vec![Value::Float(r)]
+            }
+            "InterpolateCubic" => {
+                self.record_call(name, ImplKind::Real);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (a, b, t) = (f(0), f(1), f(2));
+                vec![Value::Float(a + (b - a) * smoothstep(t))]
+            }
+            "InterpolateCubicVec3" | "InterpolateCubicDerivativeVec3" => {
+                self.record_call(name, ImplKind::Real);
+                let (a, b) = read_two_vec3(args);
+                let t = args.get(6).map(Value::as_f32).unwrap_or(0.0);
+                let k = if name == "InterpolateCubicVec3" {
+                    smoothstep(t)
+                } else {
+                    6.0 * t * (1.0 - t)
+                };
+                let base = if name == "InterpolateCubicVec3" {
+                    a
+                } else {
+                    [0.0; 3]
+                };
+                vec3_values([
+                    base[0] + (b[0] - a[0]) * k,
+                    base[1] + (b[1] - a[1]) * k,
+                    base[2] + (b[2] - a[2]) * k,
+                ])
+            }
+            "Vector3CrossProduct" => {
+                self.record_call(name, ImplKind::Real);
+                let (a, b) = read_two_vec3(args);
+                vec3_values([
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ])
+            }
+            "Vector3Rotate" => {
+                self.record_call(name, ImplKind::Real);
+                let (v, ang) = read_two_vec3(args);
+                vec3_values(vec_mul_mat(v, &euler_matrix(ang)))
+            }
+            "Vector3RotateAxisAngle" => {
+                self.record_call(name, ImplKind::Real);
+                let (v, axis) = read_two_vec3(args);
+                let deg = args.get(6).map(Value::as_f32).unwrap_or(0.0);
+                vec3_values(vec_mul_mat(v, &axis_angle_matrix(axis, deg)))
+            }
+            "Matrix3x3Multiply" => {
+                self.record_call(name, ImplKind::Real);
+                let (m, n) = (read_mat3(args, 0), read_mat3(args, 9));
+                let mut r = [[0.0f32; 3]; 3];
+                for (i, row) in r.iter_mut().enumerate() {
+                    *row = vec_mul_mat(m[i], &n);
+                }
+                mat3_values(&r)
+            }
+            "Matrix3x3MultiplyVector" => {
+                self.record_call(name, ImplKind::Real);
+                let m = read_mat3(args, 0);
+                vec3_values(vec_mul_mat(read_vec3(args, 9), &m))
+            }
+            "Matrix3x3SetRow0" | "Matrix3x3SetRow1" | "Matrix3x3SetRow2" => {
+                self.record_call(name, ImplKind::Real);
+                let mut m = read_mat3(args, 0);
+                let row = (name.as_bytes()[name.len() - 1] - b'0') as usize;
+                m[row] = read_vec3(args, 9);
+                mat3_values(&m)
+            }
+            "Matrix3x3GetFacingVector" => {
+                self.record_call(name, ImplKind::Real);
+                vec3_values(read_mat3(args, 0)[2])
+            }
+            "Matrix3x3Rotate" => {
+                self.record_call(name, ImplKind::Real);
+                // M x (Ry . Rx . Rz): a different order from Vector3Rotate's builder; found by
+                // running the handler on random inputs (only order that matches).
+                let m = read_mat3(args, 0);
+                let a = read_vec3(args, 9);
+                let r = mat_mul(
+                    &mat_mul(&axis_rot(1, a[1]), &axis_rot(0, a[0])),
+                    &axis_rot(2, a[2]),
+                );
+                let mut out = [[0.0f32; 3]; 3];
+                for (i, row) in out.iter_mut().enumerate() {
+                    *row = vec_mul_mat(m[i], &r);
+                }
+                mat3_values(&out)
+            }
+            // Its handler calls engine helpers outside plain math (1 script call): returns the
+            // matrix unrotated, like before the signature fix.
+            "Matrix3x3RotateAxisAngle" => {
+                self.record_call(name, ImplKind::Stub);
+                mat3_values(&read_mat3(args, 0))
+            }
+            "StrChar" => {
+                self.record_call(name, ImplKind::Real);
+                let s = args.first().map(Value::as_str).unwrap_or_default();
+                let i = args.get(1).map(Value::as_i32).unwrap_or(0);
+                let c = usize::try_from(i)
+                    .ok()
+                    .and_then(|i| s.as_bytes().get(i))
+                    .map_or(0, |&b| b as i8 as i32);
+                vec![Value::Int(c)]
+            }
+            "SpawnerGetHeadingFromLookAtPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let (from, to) = read_two_vec3(args);
+                vec![Value::Float((to[0] - from[0]).atan2(to[2] - from[2]))]
+            }
+            // Orientation as a 3x3 row matrix: right, up, forward. Built from the actor's
+            // facing (yaw only), matching the exe's Euler matrix for a pure yaw.
+            "ActorGetOrientation" | "ActorGetBodyToWorld" | "InstanceGetBodyToWorld" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = self.actors.get(&h).map_or([0.0, 0.0, 1.0], |a| a.facing);
+                let len = (f[0] * f[0] + f[2] * f[2]).sqrt();
+                let fw = if len > 1e-6 {
+                    [f[0] / len, 0.0, f[2] / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                mat3_values(&[[fw[2], 0.0, -fw[0]], [0.0, 1.0, 0.0], fw])
+            }
+            // Float arrays (handlers 0x4A2870..0x4A2C30). ArrayCreate/Destroy/Remove run
+            // through SecuROM code, so their details are guesses: ids from 1, ordered removal.
+            "ArrayCreate" => {
+                self.record_call(name, ImplKind::Real);
+                let id = self.next_array;
+                self.next_array += 1;
+                self.arrays.insert(id, Vec::new());
+                vec![Value::Int(id)]
+            }
+            "ArrayDestroy" | "ArrayClear" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                if name == "ArrayDestroy" {
+                    self.arrays.remove(&id);
+                } else if let Some(a) = self.arrays.get_mut(&id) {
+                    a.clear();
+                }
+                Vec::new()
+            }
+            "ArrayAdd" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let v = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let ok = self.arrays.get_mut(&id).map(|a| a.push(v)).is_some();
+                vec![Value::Int(i32::from(ok))]
+            }
+            "ArrayGet" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let i = args.get(1).map(Value::as_i32).unwrap_or(-1);
+                let v = self
+                    .arrays
+                    .get(&id)
+                    .and_then(|a| usize::try_from(i).ok().and_then(|i| a.get(i)))
+                    .copied();
+                vec![
+                    Value::Int(i32::from(v.is_some())),
+                    Value::Float(v.unwrap_or(0.0)),
+                ]
+            }
+            "ArraySize" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let n = self.arrays.get(&id).map_or(0, Vec::len);
+                vec![Value::Int(n as i32)]
+            }
+            "ArrayRemove" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let i = args.get(1).map(Value::as_i32).unwrap_or(-1);
+                let ok = match (self.arrays.get_mut(&id), usize::try_from(i)) {
+                    (Some(a), Ok(i)) if i < a.len() => {
+                        a.remove(i);
+                        true
+                    }
+                    _ => false,
+                };
+                vec![Value::Int(i32::from(ok))]
             }
             "Vector3Add" => {
                 self.record_call(name, ImplKind::Real);
@@ -3920,10 +4176,7 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Int(1)]
             }
-            "StartStreamedActorCreation"
-            | "EndStreamedActorCreation"
-            | "SpawnerGetHeadingFromLookAtPoint"
-            | "ParamaterSet_Free" => {
+            "StartStreamedActorCreation" | "EndStreamedActorCreation" | "ParamaterSet_Free" => {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
@@ -4233,17 +4486,19 @@ impl Host for WorldHost {
                 vec![Value::Float(dmg)]
             }
             "GetHitReactParameters" => {
-                // Called with no arguments from wilbur.sx's React*Msg handlers, which store the
-                // six results as hitAngle, hitVelMag, hitVel (xyz) and hitSender. Reads the latest
-                // impact; angle and speed are guesses (no data for them yet).
+                // `GetHitReactParameters(data)` (Wilbur.exe 0x41DF00) reads the hit record the
+                // message's data points to and pushes reactType, angle, velMag, vel (xyz),
+                // sender; wilbur.sx's React*Msg handlers store all seven. We read the latest
+                // impact instead of the record; angle and speed are guesses (no data yet).
                 self.record_call(name, ImplKind::Real);
-                let (dir, sender) = self
+                let (dir, sender, react) = self
                     .munition_impacts
                     .values()
                     .next_back()
-                    .map(|m| (m.from_dir, m.sender))
-                    .unwrap_or(([0.0, 0.0, 1.0], 0));
+                    .map(|m| (m.from_dir, m.sender, m.hit_reaction))
+                    .unwrap_or(([0.0, 0.0, 1.0], 0, 0));
                 vec![
+                    Value::Int(react),
                     Value::Float(0.0),
                     Value::Float(1.0),
                     Value::Float(dir[0]),
@@ -4606,6 +4861,100 @@ fn read_two_vec3(args: &[Value]) -> ([f32; 3], [f32; 3]) {
     (read_vec3(args, 0), read_vec3(args, 3))
 }
 
+fn vec3_values(v: [f32; 3]) -> Vec<Value> {
+    v.iter().map(|&x| Value::Float(x)).collect()
+}
+
+fn read_mat3(args: &[Value], offset: usize) -> [[f32; 3]; 3] {
+    [
+        read_vec3(args, offset),
+        read_vec3(args, offset + 3),
+        read_vec3(args, offset + 6),
+    ]
+}
+
+fn mat3_values(m: &[[f32; 3]; 3]) -> Vec<Value> {
+    m.iter().flatten().map(|&x| Value::Float(x)).collect()
+}
+
+/// Row vector times row-major 3x3 matrix.
+fn vec_mul_mat(v: [f32; 3], m: &[[f32; 3]; 3]) -> [f32; 3] {
+    let mut r = [0.0; 3];
+    for (j, out) in r.iter_mut().enumerate() {
+        *out = v[0] * m[0][j] + v[1] * m[1][j] + v[2] * m[2][j];
+    }
+    r
+}
+
+/// Rotation matrix from angles (radians) as built by Wilbur.exe 0x4F2530.
+fn euler_matrix(ang: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sa, ca) = ang[0].sin_cos();
+    let (sb, cb) = ang[1].sin_cos();
+    let (sc, cc) = ang[2].sin_cos();
+    [
+        [cc * cb, sc, -cc * sb],
+        [sa * sb - ca * cb * sc, ca * cc, sa * cb + ca * sb * sc],
+        [ca * sb + sa * sc * cb, -sa * cc, ca * cb - sa * sb * sc],
+    ]
+}
+
+/// `Vector3RotateAxisAngle`: quaternion (axis * sin(θ/2), cos(θ/2)) with θ in degrees and
+/// the axis used as given (not normalised), through the unit-quaternion matrix formula.
+fn axis_angle_matrix(axis: [f32; 3], deg: f32) -> [[f32; 3]; 3] {
+    let (s, w) = (deg.to_radians() * 0.5).sin_cos();
+    let (x, y, z) = (axis[0] * s, axis[1] * s, axis[2] * s);
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + w * z),
+            2.0 * (x * z - w * y),
+        ],
+        [
+            2.0 * (x * y - w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + w * x),
+        ],
+        [
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+fn mat_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    [
+        vec_mul_mat(a[0], b),
+        vec_mul_mat(a[1], b),
+        vec_mul_mat(a[2], b),
+    ]
+}
+
+/// Single-axis rotation (0 = x, 1 = y, 2 = z), same sign convention as `euler_matrix`.
+fn axis_rot(axis: usize, ang: f32) -> [[f32; 3]; 3] {
+    let (s, c) = ang.sin_cos();
+    match axis {
+        0 => [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]],
+        1 => [[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]],
+        _ => [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]],
+    }
+}
+
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Moves `v` toward 0 by `d` without crossing it (Wilbur.exe 0x498B60).
+fn move_to_zero(v: f32, d: f32) -> f32 {
+    if v > 0.0 {
+        (v - d).max(0.0)
+    } else if v < 0.0 {
+        (v + d).min(0.0)
+    } else {
+        v
+    }
+}
+
 /// Minimal `sprintf` formatter supporting `%%`, `%d`, `%i`, `%u`, `%x`, `%X`, `%f`, `%.Nf`, `%s`.
 pub fn format_sprintf(fmt: &str, args: &[Value]) -> String {
     let mut out = String::with_capacity(fmt.len());
@@ -4881,13 +5230,158 @@ mod tests {
             .call_native(
                 9,
                 "GetHitReactParameters",
-                &[],
+                &[Value::Int(0)],
                 &signature("GetHitReactParameters", 6),
             )
             .unwrap();
-        assert_eq!(r.len(), 6);
-        assert_eq!(r[2], Value::Float(1.0));
-        assert_eq!(r[5], Value::Handle(1));
+        assert_eq!(r.len(), 7);
+        assert_eq!(r[3], Value::Float(1.0));
+        assert_eq!(r[6], Value::Handle(1));
+    }
+
+    /// Calls `name` with float args through its real signature.
+    fn call_f(host: &mut WorldHost, name: &str, args: &[f32]) -> Vec<f32> {
+        let args: Vec<Value> = args.iter().map(|&x| Value::Float(x)).collect();
+        let sig = signature(name, 0);
+        assert_eq!(sig.arity, Some(args.len()), "{name} arity");
+        let r = host.call_native(1, name, &args, &sig).unwrap();
+        assert_eq!(r.len(), sig.ret, "{name} result count");
+        r.iter().map(Value::as_f32).collect()
+    }
+
+    fn close(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    #[test]
+    fn math_natives_match_wilbur_exe() {
+        // Expected values come from running the original handlers in an emulator (R2).
+        let mut h = WorldHost::new("test");
+        let cases: &[(&str, &[f32], &[f32])] = &[
+            ("max", &[2.0, 5.0], &[5.0]),
+            ("min", &[2.0, 5.0], &[2.0]),
+            ("Clamp", &[7.0, 0.0, 5.0], &[5.0]),
+            ("LinearMap", &[5.0, 0.0, 10.0, 100.0, 200.0], &[150.0]),
+            (
+                "LinearMapClamped",
+                &[20.0, 0.0, 10.0, 200.0, 100.0],
+                &[100.0],
+            ),
+            ("SmoothMap", &[2.5, 0.0, 10.0, 100.0, 200.0], &[115.625]),
+            ("SmoothMap", &[20.0, 0.0, 10.0, 100.0, 200.0], &[200.0]),
+            ("InterpolateCubic", &[10.0, 20.0, 0.25], &[11.5625]),
+            ("MoveToZero", &[5.0, 2.0], &[3.0]),
+            ("MoveToZero", &[-1.0, 2.0], &[0.0]),
+            ("SameSign", &[-1.0, 2.0], &[0.0]),
+            ("SameSign", &[0.0, 2.0], &[1.0]),
+            (
+                "Vector3CrossProduct",
+                &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0.0, 0.0, 1.0],
+            ),
+            (
+                "Vector3Rotate",
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+                &[0.877_582_55, 0.479_425_55, 0.0],
+            ),
+            (
+                "Vector3RotateAxisAngle",
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 90.0],
+                &[-3.0, 2.0, 0.0],
+            ),
+            (
+                "InterpolateCubicVec3",
+                &[1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 0.25],
+                &[2.40625, 4.8125, 7.21875],
+            ),
+            (
+                "InterpolateCubicDerivativeVec3",
+                &[1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 0.25],
+                &[10.125, 20.25, 30.375],
+            ),
+            (
+                "SpawnerGetHeadingFromLookAtPoint",
+                &[5.0, 0.0, 5.0, 6.0, 3.0, 5.0],
+                &[std::f32::consts::FRAC_PI_2],
+            ),
+        ];
+        for (name, args, want) in cases {
+            let got = call_f(&mut h, name, args);
+            assert!(close(&got, want), "{name}{args:?} = {got:?}, want {want:?}");
+        }
+        let m = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let n = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0];
+        let got = call_f(&mut h, "Matrix3x3Multiply", &[m, n].concat());
+        assert!(close(&got[..3], &[300.0, 360.0, 420.0]), "{got:?}");
+        let got = call_f(
+            &mut h,
+            "Matrix3x3MultiplyVector",
+            &[&m[..], &[1.0, 10.0, 100.0]].concat(),
+        );
+        assert!(close(&got, &[741.0, 852.0, 963.0]), "{got:?}");
+        let got = call_f(
+            &mut h,
+            "Matrix3x3Rotate",
+            &[&m[..], &[0.0, 0.0, 0.5]].concat(),
+        );
+        assert!(
+            close(&got[..3], &[-0.081_268_55, 2.234_590_5, 3.0]),
+            "{got:?}"
+        );
+        let got = call_f(
+            &mut h,
+            "Matrix3x3SetRow1",
+            &[&m[..], &[-1.0, -2.0, -3.0]].concat(),
+        );
+        assert!(
+            close(&got, &[1.0, 2.0, 3.0, -1.0, -2.0, -3.0, 7.0, 8.0, 9.0]),
+            "{got:?}"
+        );
+        assert!(close(
+            &call_f(&mut h, "Matrix3x3GetFacingVector", &m),
+            &[7.0, 8.0, 9.0]
+        ));
+    }
+
+    #[test]
+    fn script_arrays_and_str_char() {
+        let mut h = WorldHost::new("test");
+        let call = |h: &mut WorldHost, name: &str, args: &[Value]| {
+            h.call_native(1, name, args, &signature(name, 0)).unwrap()
+        };
+        let id = call(&mut h, "ArrayCreate", &[])[0].clone();
+        assert_eq!(
+            call(&mut h, "ArrayAdd", &[id.clone(), Value::Float(2.5)]),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(&mut h, "ArrayGet", &[id.clone(), Value::Int(0)]),
+            vec![Value::Int(1), Value::Float(2.5)]
+        );
+        assert_eq!(
+            call(&mut h, "ArrayGet", &[id.clone(), Value::Int(3)]),
+            vec![Value::Int(0), Value::Float(0.0)]
+        );
+        assert_eq!(
+            call(&mut h, "ArraySize", std::slice::from_ref(&id)),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(
+                &mut h,
+                "StrChar",
+                &[Value::Str("abc".into()), Value::Int(1)]
+            ),
+            vec![Value::Int(98)]
+        );
+        assert_eq!(
+            call(
+                &mut h,
+                "StrChar",
+                &[Value::Str("abc".into()), Value::Int(9)]
+            ),
+            vec![Value::Int(0)]
+        );
     }
 
     #[test]

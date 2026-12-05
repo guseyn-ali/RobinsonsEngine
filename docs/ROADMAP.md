@@ -414,7 +414,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   movement, animation, combat and perception guesses.
 
 ### R2: Fix native signatures from the exe table
-- **Status:** open · **Size:** M · **Depends:** R1 K3
+- **Status:** done (R2 branch `ai/R2-vm-from-exe`) · **Size:** M · **Depends:** R1 K3
 - **Touches:** `crates/mtr-vm/src/natives.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/vm.md`
 - Correct the 67 ❌ entries in [exe-natives.md](exe-natives.md). Most are math, path and
   vector helpers (`min`/`max`/`Clamp`/`LinearMap`, `Path_*`, `Vector3*`, `Matrix3x3*`,
@@ -426,3 +426,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - Mark the signatures the exe confirms as `Proven`.
 - Check: `mtr vm` scans (0 faults), player traces unchanged, enemy runs (ant, hoplight)
   unchanged.
+- **Result:** the 67 are set from the exe (`exe_signature()`), the 3 missing natives are
+  no-ops, and the opcodes `0x07` (store and keep), `0x21` (bitwise NOT) and `0x1A` (shift
+  right) follow the exe. 23 math natives are implemented and match the original handler in a
+  CPU emulator (25 random inputs each). Checks: 191 tests, `mtr vm` 247 clean / 0 faults,
+  unknown native calls 122,804 -> 74,159, all scans ok, player traces on 5 levels and the
+  ant/hoplight combat logs byte-identical to main, baseline screenshot md5 unchanged.
+- **Left:** `Matrix3x3RotateAxisAngle` (stub), actor orientation matrices (yaw-only guess),
+  the 141 natives that run through SecuROM, guarded-block cleanup, typed variables.
