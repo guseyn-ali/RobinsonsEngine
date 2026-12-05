@@ -141,7 +141,7 @@ The full list is in [exe-natives.md](exe-natives.md) (status ❌).
 
 a local study script (not published) runs one native handler from the local unpacked exe in the
 unicorn CPU emulator. Only `.text`, `.rdata`, `.data` and `.data1` are mapped; the run stops
-with an error if execution leaves `.text`, so SecuROM is never executed. The handler gets a
+with an error if execution leaves `.text`. The handler gets a
 fake script context whose stack holds the typed arguments, and the script prints what it
 pushed. This is only useful for self-contained handlers (math, vectors, strings).
 
