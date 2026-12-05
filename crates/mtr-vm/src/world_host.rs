@@ -4319,6 +4319,7 @@ impl Host for WorldHost {
                 let motion = args.first().map(Value::as_str).unwrap_or_default();
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.current_motion = Some(motion.clone());
+                    a.action_start_time = self.time;
                 }
                 self.pending_actions.push(HostAction::StartMotion {
                     actor: caller,
