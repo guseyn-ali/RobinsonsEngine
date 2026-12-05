@@ -137,6 +137,10 @@ struct Cli {
     /// animation it started)
     #[arg(long, default_value_t = 0.0)]
     msg_time: f32,
+    /// Headless autopilot: level-space waypoints "x,z;x,z;..." Wilbur walks through in order
+    /// (runs with --run; other --input keys such as Space still apply; time from --walk)
+    #[arg(long)]
+    goto: Option<String>,
     /// Before --fire-warp: use the nearest enabled interactable (the I key)
     #[arg(long)]
     interact: bool,
@@ -1183,6 +1187,12 @@ fn screenshot(
             .map(input_script::InputScript::parse)
             .transpose()
             .map_err(|e| anyhow::anyhow!("bad --input: {e}"))?;
+        let mut goto = cli
+            .goto
+            .as_deref()
+            .map(input_script::Waypoints::parse)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("bad --goto: {e}"))?;
         let mut trace = cli
             .trace_player
             .as_ref()
@@ -1213,11 +1223,30 @@ fn screenshot(
             if let Some(s) = scripts.as_mut() {
                 s.sync_player_gadgets(&mut p.player);
             }
-            let intent = if cut_player.is_some() {
+            let mut intent = if cut_player.is_some() {
                 player::Intent::default()
             } else {
                 intent_from_keys(&keys, &cam)
             };
+            if let Some(w) = goto.as_mut() {
+                let (dir, reached) = w.steer(p.player.pos.to_array());
+                for i in reached {
+                    let at = p.player.pos;
+                    println!(
+                        "goto: waypoint {}/{} reached at {t:.2}s [{:.2}, {:.2}, {:.2}]",
+                        i + 1,
+                        w.len(),
+                        at.x,
+                        at.y,
+                        at.z
+                    );
+                }
+                if cut_player.is_none() {
+                    intent.direction = dir.map(Vec3::from).unwrap_or(Vec3::ZERO);
+                    intent.run |= cli.run;
+                    intent.jump |= w.stuck(p.player.pos.to_array(), t);
+                }
+            }
             p.step(dt, intent);
             block_player_by_bodies(p, scripts.as_ref());
             let targets = scripts

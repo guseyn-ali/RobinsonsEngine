@@ -435,7 +435,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 
 ### S1: Story mode, level 1: `a1_egypt` playable start to exit
 - **Status:** in progress (Claude, branch ai/S1-egypt-playable) · **Size:** L · **Depends:** E9a, E18, F17
-- **Touches:** `crates/mtr-viewer/src/{scripts,player,driven,main}.rs`,
+- **Touches:** `crates/mtr-viewer/src/{scripts,player,driven,main,input_script}.rs`,
   `crates/mtr-vm/src/{world_host,natives}.rs`
 - **Done:** standing on `ActorOn`/`ActorOff` objects (pressure plates) sends those messages and makes
   them solid; Wilbur's feet bridge small gaps (the plate sits 7 cm inside its pit); the play world
@@ -446,7 +446,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   Room 1 walk-in triggers start `Fall1`, `Fall1B`, `fall4`, `fall5`, `fall9`; a pillar falls by eye.
   Animated pieces are solid (Room 1's breakable tiles have no level collision under them;
   without this, walking on them dropped Wilbur into `Death_Area1`, found in the owner's window
-  test); a chunk that falls takes Wilbur with it.
+  test); a chunk that falls takes Wilbur with it. Collision layers (`0x280` slots switched by
+  `collisiontoggle.sx`): the rotunda's layer 2 starts off, which frees the way from the stairs to
+  `CP1b` (owner's test was walled in). Headless autopilot `--goto "x,z;..."` (jumps when stuck):
+  `--at Trigger_Set2 --goto "20,-12;30,-12;38,-12;40.5,-5.5;46,-5.5"` reaches `CP1b` and x 45.
 - **Open:** `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
 - **Next:** walk the rest of the route (checkpoints `CP1b_Start` → `CP2_Start` → R3 → `Final_spawn`,
   cutscene `egy001.cut`, exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in

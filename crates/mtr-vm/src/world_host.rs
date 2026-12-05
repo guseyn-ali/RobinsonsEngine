@@ -374,6 +374,12 @@ pub enum HostAction {
         volume: f32,
     },
     StopAllSfx,
+    /// `EnableCollisionLayer` / `DisableCollisionLayer(layer)` (`collisiontoggle.sx`): turn a
+    /// `.dbl` `0x280` collision object (by slot, `ai/nLayer`) on or off.
+    CollisionLayer {
+        layer: u32,
+        on: bool,
+    },
     PlayCutScene {
         name: String,
     },
@@ -3708,6 +3714,17 @@ impl Host for WorldHost {
                     caller: actor,
                     name: sfx,
                 });
+                Vec::new()
+            }
+            "EnableCollisionLayer" | "DisableCollisionLayer" => {
+                self.record_call(name, ImplKind::Real);
+                let layer = args.first().map(Value::as_i32).unwrap_or(-1);
+                if let Ok(layer) = u32::try_from(layer) {
+                    self.pending_actions.push(HostAction::CollisionLayer {
+                        layer,
+                        on: name == "EnableCollisionLayer",
+                    });
+                }
                 Vec::new()
             }
             "AieSfxStopAll" => {

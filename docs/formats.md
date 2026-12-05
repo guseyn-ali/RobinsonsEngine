@@ -203,6 +203,16 @@ collision floor is 0.24 below `Start_Position` in `a1_robinson`, and 1.5 cm from
 base. It is much coarser than the visible mesh: stairs are ramps, for example.
 
 Object 0 is the level itself (`a1_egypt`: 7,040 triangles); the others are small separate pieces.
+
+**Collision layers.** Each object's slot (1–31) is a *layer* that scripts switch on and off:
+`collisiontoggle.sx` reads `ai/nLayer` (the slot), `ai/nInitOn` and `ai/strMsgOn`/`ai/strMsgOff`, and
+calls `EnableCollisionLayer(layer)` / `DisableCollisionLayer(layer)` (101 toggles across the
+install; `HoloMiniHamster.sx` also calls them). 🔍 Slot = layer is shown by `a1_egypt`: slot 2 is a
+ring of 12 m invisible walls around Room 1's rotunda (x 11–21), its toggle
+`CollisionTriggerVolume_001` has `nInitOn=0`, and `WalkInTrigger_OnCol2` (active only after
+`EnableSet3`, just past `CP1b`) sends its `OnColl2`. With the layer always on, Wilbur was walled in
+at the foot of the stairs (owner's window test); with it off he walks through to `CP1b`. Layers no
+toggle names stay on (a guess).
 `0x283` holds two bounding boxes covering the collision; `0x281` is not decoded yet. `0x284` is
 the AI navmesh (see the navmesh section below).
 

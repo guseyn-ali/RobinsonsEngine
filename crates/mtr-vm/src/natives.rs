@@ -1113,6 +1113,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "transform setter",
         )),
+        "EnableCollisionLayer" | "DisableCollisionLayer" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void(layer): collisiontoggle.sx pushes ai/nLayer (a .dbl 0x280 object slot) and pops nothing after",
+        )),
         "TriggerAnimatedInstance" => Some((
             Some(2),
             0,

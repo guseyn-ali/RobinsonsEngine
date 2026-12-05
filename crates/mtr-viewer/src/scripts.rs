@@ -155,6 +155,12 @@ pub struct ScriptRuntime {
     pub dirty_hidden_nodes: Vec<usize>,
     pub dirty_moved_nodes: Vec<usize>,
     pub dirty_collision: bool,
+    /// `0x280` collision slots switched off by `DisableCollisionLayer` (`collisiontoggle.sx`).
+    collision_layers_off: Vec<u32>,
+    /// `collision_layers_off` changed since `layer_objects` was built.
+    layers_changed: bool,
+    /// The level's collision objects without the switched-off layers; `None` while all are on.
+    layer_objects: Option<Vec<mtr_formats::collision::CollisionObject>>,
     /// Collision changed while there was no play world to rebuild (e.g. the props made
     /// solid at load time): the first play frame must rebuild it.
     play_world_stale: bool,
@@ -572,6 +578,9 @@ impl ScriptRuntime {
             dirty_hidden_nodes: Vec::new(),
             dirty_moved_nodes: Vec::new(),
             dirty_collision: added_other_collision,
+            collision_layers_off: Vec::new(),
+            layers_changed: false,
+            layer_objects: None,
             play_world_stale: false,
             driven,
             overlay_stale: false,
@@ -842,6 +851,25 @@ impl ScriptRuntime {
                 }
                 HostAction::SetSfxVolume { name, volume } => {
                     self.pending_sfx.push(PendingSfx::SetVolume(name, volume));
+                }
+                HostAction::CollisionLayer { layer, on } => {
+                    let was_off = self.collision_layers_off.contains(&layer);
+                    if on == was_off {
+                        if on {
+                            self.collision_layers_off.retain(|&l| l != layer);
+                        } else {
+                            self.collision_layers_off.push(layer);
+                        }
+                        self.layers_changed = true;
+                        self.dirty_collision = true;
+                    }
+                    self.log_once(
+                        format!("collayer:{layer}:{on}"),
+                        format!(
+                            "scripts: collision layer {layer} {}",
+                            if on { "on" } else { "off" }
+                        ),
+                    );
                 }
                 HostAction::StopAllSfx => {
                     self.pending_sfx.push(PendingSfx::StopAll);
@@ -1744,8 +1772,22 @@ impl ScriptRuntime {
                     }
                     disabled[b.node] = true;
                 }
+                if std::mem::take(&mut self.layers_changed) {
+                    self.layer_objects = (!self.collision_layers_off.is_empty()).then(|| {
+                        scene
+                            .collision_objects
+                            .iter()
+                            .filter(|o| !self.collision_layers_off.contains(&(o.slot as u32)))
+                            .cloned()
+                            .collect()
+                    });
+                }
+                let objects = self
+                    .layer_objects
+                    .as_deref()
+                    .unwrap_or(&scene.collision_objects);
                 let mut world = crate::collide::CollisionWorld::with_node_props(
-                    &scene.collision_objects,
+                    objects,
                     &self.collision_node_tris,
                     &disabled,
                     &moved_list,

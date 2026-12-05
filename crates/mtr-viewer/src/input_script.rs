@@ -177,3 +177,92 @@ mod tests {
         assert!(InputScript::parse("BogusKey@0.5").is_err());
     }
 }
+
+/// Headless autopilot (`--goto "x,z;x,z"`): steers Wilbur through level-space waypoints in
+/// order, so a route can be replayed without working out camera-relative keys.
+#[derive(Debug, Clone, Default)]
+pub struct Waypoints {
+    points: Vec<[f32; 2]>,
+    next: usize,
+    /// Position and time of the last progress check, for [`Waypoints::stuck`].
+    check: Option<([f32; 3], f32)>,
+}
+
+impl Waypoints {
+    /// Within this many metres (horizontally) a waypoint counts as reached.
+    const REACHED: f32 = 0.6;
+
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut points = Vec::new();
+        for raw in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let v: Vec<f32> = raw
+                .split(',')
+                .map(|n| n.trim().parse::<f32>())
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("waypoint {raw:?}: {e}"))?;
+            match v.as_slice() {
+                [x, z] => points.push([*x, *z]),
+                _ => return Err(format!("waypoint {raw:?}: want x,z")),
+            }
+        }
+        Ok(Waypoints {
+            points,
+            next: 0,
+            check: None,
+        })
+    }
+
+    /// Unit direction (y = 0) towards the next waypoint from `pos`, moving on past any that
+    /// are reached (returned so the caller can log them); `None` once all are reached.
+    pub fn steer(&mut self, pos: [f32; 3]) -> (Option<[f32; 3]>, Vec<usize>) {
+        let mut reached = Vec::new();
+        while let Some(p) = self.points.get(self.next) {
+            let (dx, dz) = (p[0] - pos[0], p[1] - pos[2]);
+            let d = (dx * dx + dz * dz).sqrt();
+            if d > Self::REACHED {
+                return (Some([dx / d, 0.0, dz / d]), reached);
+            }
+            reached.push(self.next);
+            self.next += 1;
+        }
+        (None, reached)
+    }
+
+    /// True (at most every half second) when Wilbur has moved under 0.4 m since the last
+    /// check while steering: the autopilot then jumps, to get up ledges.
+    pub fn stuck(&mut self, pos: [f32; 3], t: f32) -> bool {
+        let Some((p, t0)) = self.check else {
+            self.check = Some((pos, t));
+            return false;
+        };
+        if t - t0 < 0.5 {
+            return false;
+        }
+        self.check = Some((pos, t));
+        let moved = ((pos[0] - p[0]).powi(2) + (pos[2] - p[2]).powi(2)).sqrt();
+        moved < 0.4 && self.next < self.points.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+}
+
+#[cfg(test)]
+mod waypoint_tests {
+    use super::Waypoints;
+
+    #[test]
+    fn steers_to_each_waypoint_in_turn() {
+        let mut w = Waypoints::parse("3,0; 3,4").unwrap();
+        let (d, r) = w.steer([0.0, 0.0, 0.0]);
+        assert_eq!(d, Some([1.0, 0.0, 0.0]));
+        assert!(r.is_empty());
+        let (d, r) = w.steer([3.0, 5.0, 0.2]);
+        assert_eq!(r, vec![0]);
+        let d = d.unwrap();
+        assert!(d[0].abs() < 1e-6 && (d[2] - 1.0).abs() < 1e-6);
+        assert_eq!(w.steer([3.0, 0.0, 4.0]), (None, vec![1]));
+        assert!(Waypoints::parse("1,2,3").is_err());
+    }
+}
