@@ -137,8 +137,76 @@ The full list is in [exe-natives.md](exe-natives.md) (status ❌).
   A ❌ with that flag deserves a manual look before we change our signature.
 - SecuROM-routed handlers (❓) need another source of evidence.
 
-## K4: Open guesses
+## K4a: VM opcodes ✅
 
-Not started. Next: the VM opcodes (`0x07`, `0x2A..0x2D`) via the interpreter loop at
-`0x57F8A0`, then the movement, animation, combat and perception natives from their handlers in
-[exe-natives.md](exe-natives.md).
+The interpreter is `0x57F8A0`. It dispatches `movzwl (pc)` through a 51-entry jump table at
+`0x580C7C` (opcodes `0x00..0x32`).
+
+**Context fields** (offsets from the context pointer):
+
+| Offset | Field |
+|---|---|
+| `+0x18` | pc in words, saved on exit |
+| `+0x1C` | pointer to the stack top |
+| `+0x20` | call depth; return addresses are at `+0x0C` |
+| `+0x24` / `+0x10` | pending-jump stack, used by the guarded blocks below |
+| `+0x28` / `+0x14` | guarded-block records |
+| `+0x2C` | wait timer |
+| `+0x38` | re-entry counter |
+
+**Entry:** if the wait timer is above 0, the caller's `dt` is subtracted. While it's still
+above 0, the interpreter returns without running anything.
+
+**What each open opcode really does:**
+
+| Op | Our table / VM | Exe (handler) |
+|---|---|---|
+| `0x07` | `-1/+0`, approximate, pops | **store-and-keep**, `0/0` (`0x57FB3F`): assigns the top value to the variable and leaves it on the stack. Used for `a = b = v` and `(n = F()) > 0`, 12 sites. **Our VM pops: wrong.** |
+| `0x06` | `store_var` | assigns through `0x57ECD0` and then pops ✅ |
+| `0x1A` | not in our table (unused by scripts) | arithmetic shift right on ints; non-ints give 0 (`0x580598`) |
+| `0x21` | approximate, value passes through | **bitwise NOT `~x`** on ints; non-ints give 0 (`0x58077B`) |
+| `0x1B` / `0x1C` | "to_bool" / "or_bool", `-1/+1` | logical **AND** / **OR** of the top two, `-2/+1` (`0x5803EA` / `0x58047C`) |
+| `0x24` / `0x25` | `jnz_or` / `jz_and`, `-1/+0` | **peek**: jump if true / false, never pop, `0/0` (`0x5808EE` / `0x580953`) |
+| `0x22`, `0x23` | `jcc_22`, `jz` | jump if true / jump if false; both pop on either path ✅ |
+| `0x29` | `return` | pops the return address (`+0x0C[depth]`); with no caller left, leaves the interpreter (`0x580A41`) |
+| `0x2E` | `ret` | leaves the interpreter **without advancing the pc**, so the thread stays parked on it (`0x580C5E`) |
+| `0x2F` | `wait(t)` | pops t into the wait timer, advances, and **leaves the interpreter right away** (`0x580C3F`) |
+| `0x32` | `yield` | **no-op**: advances one word (`0x57F910`). The yield happens in `0x2F`. |
+| `0x31` | approximate | re-dispatches the same word (would loop forever); never emitted |
+| `0x30` | `debug_log` | pops argc, then argc values ✅ (`0x580A96`) |
+| `0x2B` | guessed `try_begin` | **guard begin** (`0x580B52`): pushes the record {this pc, cleanup pc = operand, call depth} |
+| `0x2C` | guessed `catch` | **guard end, normal path** (`0x580B9A`): pushes "no pending jump" (-1), drops the record, falls into the cleanup code |
+| `0x2D` | guessed `try_end` | **end of cleanup** (`0x580BC1`): if the pending entry is -1, drops it and continues. Otherwise it jumps to the pending target, first running the cleanup of any enclosing guard (same call depth) whose range the target leaves. |
+
+How a guard works in the scripts (e.g. `receptionist.sx`):
+
+```
+0x2B cleanup; <body with waits>; 0x2C; cleanup: <cleanup code>; 0x2D
+```
+
+The body loops while an action plays; the cleanup kills its particle emitter. When a
+state change interrupts the body, the engine queues the new target and runs the cleanup first
+🔍. The code that queues it, `0x57F300`, partly runs through SecuROM.
+
+Our model of `&&`/`||` (peek jump keeps the value on the jump path, pops on fall-through; then
+`0x1B`/`0x1C` normalise one value) gives the same values and stack depth as the exe. The
+compiler always pairs them (2,290 `jz_and` = 2,290 `0x1B`; 704 `jnz_or` = 704 `0x1C`), so
+only the names in our docs are wrong.
+
+**Variables are typed** (`0x57ECD0`). Assigning keeps the variable's current tag:
+
+| Variable is | Value stored | Result |
+|---|---|---|
+| int | float | truncated (`0x62A740`) |
+| int | string | 0 |
+| float | int | converted to float |
+| float | string | the constant at `0x6A6498` |
+| string | anything but a string | null |
+
+Only an int-tagged variable receiving an int, or a string variable receiving a string, copies
+the value as is. ❓ Where a variable's initial tag comes from (the `0x4C` table, or the first
+value stored) is still open. Our VM stores the value's own type.
+
+## K4b: Movement, animation, combat, perception
+
+Not started.
