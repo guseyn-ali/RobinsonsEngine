@@ -228,7 +228,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   every level. The kids' `mdb1` covers only 30–39% of their skeleton (the rest are `ol …` /
   `olxyz …` / `unscale …` helper bones no clip drives), so an `.AP`-named file is taken
   whenever it animates any bone. Checked by eye with `--fly --at <node>` screenshots: the
-  kids and Bowler Hat Guy stand upright in their stance with feet on the floor.
+  kids and Bowler Hat Guy stand upright in their stance with feet on the floor; the owner
+  also checked the `a1_sciencefair` kids in the window with `--scripts` (walk, stop, idle).
 - **Open:** the other 203 `.AP` `characters/` models (enemies, turrets, cannons, pigeons,
   magnifiers, …) need their AI, so they are left out; `a3_robinson` Lizzy still has no
   fitting animation file (`no animation file fits lizzy_low`).
