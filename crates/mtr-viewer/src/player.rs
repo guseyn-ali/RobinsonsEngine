@@ -20,6 +20,15 @@ const GRAVITY: f32 = -22.0;
 const MAX_FALL_SPEED: f32 = -20.0;
 /// Guessed: the game's jump speed comes from Wilbur's jump clips.
 const JUMP_SPEED: f32 = 6.5;
+/// `JumpTo` in `wilbur.sx`: forward speed 5 m/s, times 0.7 for jumps under 1.75 m.
+const JUMP_TO_SPEED: f32 = 5.0;
+const JUMP_TO_SHORT: f32 = 1.75;
+/// The jump scanner (in the packed exe) is guessed: it looks this far ahead for a landing
+/// spot past a gap, or a raised floor up to `JUMP_UP_MAX` above the feet.
+const JUMP_SCAN_MAX: f32 = 4.0; // guessed (the script's untargeted jump goes 3 m)
+const JUMP_GAP_START_MAX: f32 = 1.5; // guessed: how near the edge he must be
+const JUMP_UP_MAX: f32 = 1.0; // guessed
+const JUMP_DROP_MAX: f32 = 1.0; // guessed: a drop deeper than this is a gap
 /// How fast he turns to face where he walks (radians per second).
 const TURN_RATE: f32 = 12.0;
 /// Heights above the feet of the two wall-collision spheres (body and chest).
@@ -424,6 +433,8 @@ pub struct Player {
     fall_start_y: f32,
     landing_kind: LandingKind,
     spawn: Vec3,
+    /// Horizontal velocity of a `JumpTo` jump, kept until he lands.
+    jump_vel: Option<Vec3>,
 }
 
 impl Player {
@@ -470,6 +481,7 @@ impl Player {
             fall_start_y: spawn.y,
             landing_kind: LandingKind::Small,
             spawn,
+            jump_vel: None,
         }
     }
 
@@ -575,6 +587,9 @@ impl Player {
             self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
         }
         self.update_gadgets(dt, intent);
+        if self.on_ground || !matches!(self.state, PlayerState::Ground | PlayerState::Air) {
+            self.jump_vel = None;
+        }
         match self.state {
             PlayerState::LedgeHang | PlayerState::LedgeShimmy => {
                 self.update_ledge_hang(dt, intent, world);
@@ -671,7 +686,12 @@ impl Player {
         }
         let speed = if intent.run { RUN_SPEED } else { WALK_SPEED } * dir.length();
         let before = self.pos;
-        let total = dir.normalize_or_zero() * speed * dt;
+        let mut total = dir.normalize_or_zero() * speed * dt;
+        if let Some(v) = self.jump_vel {
+            // A `JumpTo` arc keeps its own heading and speed (`MoveForwardNormalized`).
+            total = v * dt;
+            dir = v.normalize_or_zero();
+        }
         let steps = (total.length() / MAX_STEP_MOVE).ceil().max(1.0) as usize;
         for _ in 0..steps {
             self.pos += total / steps as f32;
@@ -735,8 +755,36 @@ impl Player {
                     }
                 }
             }
-            self.vel_y = JUMP_SPEED;
-            self.on_ground = false;
+            // No free jump: the game's jump button sends `JumpTo` only when its scanner
+            // finds somewhere to jump to (owner: pressing jump in the open does nothing).
+            let fwd = if dir.length() > 0.1 {
+                dir.normalize()
+            } else {
+                self.forward()
+            };
+            // `JumpToLedge`: a grabbable ledge above climbing height gets a jump straight up,
+            // caught by the in-air ledge grab below.
+            let ledge = probe_ledge_range(
+                self.pos,
+                fwd,
+                world,
+                self.grab_any,
+                CLIMB_HIGH_MAX_H,
+                LEDGE_MAX_GRAB_HEIGHT + 1.0, // guessed: about the jump's peak
+                &[1.0, 1.6, 2.2],
+            );
+            if ledge.is_some() {
+                self.vel_y = JUMP_SPEED;
+                self.on_ground = false;
+                self.fall_start_y = self.pos.y;
+            } else if let Some(target) = scan_jump_target(self.pos, fwd, world) {
+                let (vel, vy) = jump_to_velocity(self.pos, target);
+                self.jump_vel = Some(vel);
+                self.vel_y = vy;
+                self.on_ground = false;
+                self.facing = vel.x.atan2(vel.z);
+                self.fall_start_y = self.pos.y;
+            }
         }
         if !self.on_ground {
             self.fall_start_y = self.fall_start_y.max(self.pos.y);
@@ -1377,6 +1425,74 @@ fn feet_floor(world: &CollisionWorld, pos: Vec3) -> Option<(f32, Vec3)> {
         .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// Stand-in for the engine's jump scanner: the landing point ahead along `fwd`, past a gap
+/// (no floor within `JUMP_DROP_MAX` below the feet) that starts within `JUMP_GAP_START_MAX`,
+/// or on a raised floor (more than a step, up to `JUMP_UP_MAX`) that close. The landing must
+/// stay solid for 0.4 m and nothing may block the way at chest height. Guessed throughout.
+fn scan_jump_target(pos: Vec3, fwd: Vec3, world: &CollisionWorld) -> Option<Vec3> {
+    let fwd = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or_zero();
+    if fwd.length_squared() < 0.5 {
+        return None;
+    }
+    let floor_at = |s: f32| {
+        let p = pos + fwd * s + Vec3::Y * JUMP_UP_MAX;
+        world
+            .floor(p, 0.0, JUMP_UP_MAX + JUMP_DROP_MAX)
+            .map(|(y, _)| y)
+    };
+    let mut gap = false;
+    let mut s = 0.3;
+    while s <= JUMP_SCAN_MAX {
+        match floor_at(s) {
+            None => {
+                if !gap && s > JUMP_GAP_START_MAX {
+                    return None;
+                }
+                gap = true;
+            }
+            Some(y) => {
+                let raised = y > pos.y + STEP;
+                if raised && s > JUMP_GAP_START_MAX {
+                    return None;
+                }
+                if gap || raised {
+                    let solid = floor_at(s + 0.4).is_some_and(|y2| (y2 - y).abs() < 0.3);
+                    if !solid {
+                        return None;
+                    }
+                    let target = Vec3::new(pos.x, y, pos.z) + fwd * (s + 0.3);
+                    let chest = Vec3::Y * 1.0;
+                    let from = pos + chest + Vec3::Y * (y - pos.y).max(0.0);
+                    if world.ray(from, target + chest).is_some() {
+                        return None;
+                    }
+                    return Some(target);
+                }
+                if s > JUMP_GAP_START_MAX {
+                    return None;
+                }
+            }
+        }
+        s += 0.1;
+    }
+    None
+}
+
+/// `JumpTo` in `wilbur.sx`: forward at 5 m/s (3.5 under 1.75 m), timed to reach the target,
+/// with the upward speed that lands at the same height (`0.5 * time * gravity`). The height
+/// change term and the minimum time (still rising at the target misses a raised floor) are
+/// ours: the script's arc assumes level ground.
+fn jump_to_velocity(pos: Vec3, target: Vec3) -> (Vec3, f32) {
+    let flat = Vec3::new(target.x - pos.x, 0.0, target.z - pos.z);
+    let d = flat.length();
+    let speed = JUMP_TO_SPEED * if d < JUMP_TO_SHORT { 0.7 } else { 1.0 };
+    let dy = target.y - pos.y;
+    let t_min = (2.0 * dy.max(0.0) / -GRAVITY).sqrt() + 0.05;
+    let t = (d / speed).max(t_min);
+    let vy = dy / t - 0.5 * GRAVITY * t;
+    (flat / t, vy)
+}
+
 /// Probes for a climbable ladder in front of `pos`: a ladder path (`world.ladders`) or a
 /// ladder wall (`surface_type == SURF_LADDER`). Returns the point on the ladder and its
 /// outward normal.
@@ -1630,26 +1746,71 @@ mod tests {
     }
 
     #[test]
-    fn jumps_and_comes_back_down() {
+    fn jump_in_the_open_does_nothing() {
         let w = CollisionWorld::from_tris(floor(0.0));
         let mut p = Player::new(Vec3::ZERO, 0.0);
         p.settle(&w);
-        p.update(
-            DT,
-            Intent {
-                jump: true,
-                ..Default::default()
-            },
-            &w,
-        );
-        assert_eq!(p.motion(), Motion::Air);
-        let mut peak = 0.0f32;
-        for _ in 0..120 {
-            p.update(DT, Intent::default(), &w);
-            peak = peak.max(p.pos.y);
+        let jump = Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump: true,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            p.update(DT, jump, &w);
+            assert!(p.on_ground && p.pos.y == 0.0, "left the floor at {}", p.pos);
         }
-        assert!(peak > 0.9 && peak < 1.2, "jump height {peak}");
-        assert!(p.on_ground && p.pos.y == 0.0);
+    }
+
+    #[test]
+    fn jumps_a_gap_and_lands_on_the_far_side() {
+        // Floor for z < 2 and z > 3.2: a 1.2 m gap with a deep drop.
+        let slab = |z0: f32, z1: f32| {
+            let (a, b, c, d) = (
+                Vec3::new(-5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z1),
+                Vec3::new(-5.0, 0.0, z1),
+            );
+            [
+                Tri {
+                    a,
+                    b: d,
+                    c: b,
+                    n: Vec3::Y,
+                    surface_type: 0,
+                },
+                Tri {
+                    a: b,
+                    b: d,
+                    c,
+                    n: Vec3::Y,
+                    surface_type: 0,
+                },
+            ]
+        };
+        let mut tris: Vec<Tri> = slab(-5.0, 2.0).into();
+        tris.extend(slab(3.2, 9.0));
+        tris.extend(floor(-10.0));
+        let w = CollisionWorld::from_tris(tris);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 0.0), 0.0);
+        p.settle(&w);
+        let jump = Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump: true,
+            ..Default::default()
+        };
+        let mut jumped_at = None;
+        for _ in 0..70 {
+            p.update(DT, jump, &w);
+            if !p.on_ground && jumped_at.is_none() {
+                jumped_at = Some(p.pos.z);
+            }
+        }
+        let z = jumped_at.expect("never jumped");
+        assert!(z > 0.4 && z < 2.0, "jumped from z {z}, not near the edge");
+        assert!(p.pos.y == 0.0 && p.pos.z > 3.5, "ended at {}", p.pos);
     }
 
     #[test]

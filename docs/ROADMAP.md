@@ -463,7 +463,18 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   `Ladder_room2` now climbs to the `CP2_Start` ledge: `--at CP1b_Start --goto
   "161.8,-126.3;161.2,-128.2;160.8,-129.0;159.3,-129.9,3" --walk 16 --screenshot …` climbs y 1.3 →
   6.5, steps onto the ledge and enters `CP2_Start` (screenshot checked).
-- **Open:** `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
+  Controls as in the game (owner): Wilbur always runs (no run button), and jump only acts where
+  there is something to jump to. `wilbur.sx` `JumpTo` jumps at a target the engine picks (its
+  scanner is in the packed exe): forward 5 m/s (3.5 under 1.75 m), timed to land on it,
+  `JumpSmall`/`JumpBig`/`JumpLedge`; `biped.var` gravity -22 matches ours. The viewer's scanner
+  (guessed): a gap starting within 1.5 m with floor past it (up to 4 m), a raised floor up to
+  1 m, a climb, or a ledge to jump up and grab; else nothing. Room 3's gaps are real: the static
+  floor has 1 m holes at x 70.5 and 76.5 under `Egypt_Room2_BrokenFloor7`, whose `Fall14` keys
+  drop at 1.0–1.5 s, before Wilbur can get there; `R1_WalkinTrigger12` (x 69.7) sends
+  `Tutorial jump`. Checked headless: holding Space from x 65 jumps exactly at both gaps and
+  reaches x 99; Room 1's 0.75/0.85 m ledges are climbed (`ClimbLow`).
+- **Open:** the jump scanner's ranges are guesses; the `Tutorial` messages show no hint yet.
+  `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
   `Sand_Ladder` tips over (`event1` on `R3_Camera2_go`, which also drops layer 31) but nothing in
   the `.AP` sends that message, and its ladder path stays climbable.
 - **Next:** walk the rest of the route (R3 from `CP2_Start`, where the floor falls behind you

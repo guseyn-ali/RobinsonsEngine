@@ -1,7 +1,8 @@
 //! Real-time viewer for Meet the Robinsons models, levels and animations.
 //!
 //! Levels open in play mode: Wilbur at the spawn point, W/A/S/D to walk (relative to the
-//! camera), Shift to run, Space to jump, mouse to orbit the camera (click to capture it),
+//! camera; he always runs, as in the game), Space to jump or climb where there is something to
+//! jump to or climb, mouse to orbit the camera (click to capture it),
 //! scroll to zoom, R to respawn, F to switch to a free-flying camera and back.
 //!
 //! Free camera: move the mouse to look · W/A/S/D move · E/Q up/down · Shift faster · scroll
@@ -105,7 +106,7 @@ struct Cli {
     /// Screenshots in play mode: hold W for this many seconds first
     #[arg(long, default_value_t = 0.0)]
     walk: f32,
-    /// Screenshots in play mode: run (hold Shift) while walking
+    /// Screenshots in play mode: run while walking (no effect now: Wilbur always runs)
     #[arg(long)]
     run: bool,
     /// Headless input script (e.g. "W:0-1.5,Shift:0-1.5,Space@0.6,E@2.0")
@@ -200,7 +201,8 @@ fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
     }
     player::Intent {
         direction: dir.normalize_or_zero(),
-        run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
+        // The game has no run button: Wilbur always runs (owner, who knows the PC game).
+        run: true,
         jump: held(KeyCode::Space),
         interact: held(KeyCode::KeyE),
         fire: held(KeyCode::KeyJ),
@@ -1659,7 +1661,7 @@ impl App {
                 format!(" — {}", got.join(", "))
             };
             return format!(
-                "{name}{got} — WASD walk, Shift run, Space jump, click + mouse to look, F free camera"
+                "{name}{got} — WASD run, Space jump/climb, click + mouse to look, F free camera"
             );
         }
         match self.clip {
