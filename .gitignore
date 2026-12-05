@@ -9,3 +9,9 @@
 *.dba
 *.bik
 *.ogg
+
+# Original executable study (R1): binaries and analysis projects stay local
+*.exe
+*.dll
+*.gpr
+*.rep/

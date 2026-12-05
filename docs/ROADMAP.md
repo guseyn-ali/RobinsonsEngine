@@ -397,3 +397,32 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
     unchanged, scans equal to main, clippy per file equal to main, 188 tests.
 - **Open:** real body sizes (per model?); NPCs without `Aib*` (human.sx, encounterNPC*) are
   not solid; no push-back/knock-back feel.
+
+## Research (original executable)
+
+### R1: Study Wilbur.exe (notes only)
+- **Status:** in progress (Claude, branch ai/R1-exe-study): K1–K3 done, K4 next · **Size:** L
+- **Touches:** `docs/exe-notes.md`, `docs/exe-natives.md`, `.gitignore`
+- **Rules:** see [exe-notes.md](exe-notes.md). Unpacked images, disassembly and Ghidra
+  projects stay in `extracted/`; nothing decompiled goes into the repo; SecuROM code is not
+  run, patched or traced.
+- **Done:**
+  - K3: 1,222 natives with handler addresses. 837 of the 840 that scripts call are
+    registered. Pop/push counts were compared with our `signature()`: 470 agree, 159 agree on
+    one path, 141 can't be read statically, 67 differ, 3 aren't in the exe.
+- **Next (K4):** VM opcodes from the interpreter loop (`0x57F8A0`), then the open
+  movement, animation, combat and perception guesses.
+
+### R2: Fix native signatures from the exe table
+- **Status:** open · **Size:** M · **Depends:** R1 K3
+- **Touches:** `crates/mtr-vm/src/natives.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/vm.md`
+- Correct the 67 ❌ entries in [exe-natives.md](exe-natives.md). Most are math, path and
+  vector helpers (`min`/`max`/`Clamp`/`LinearMap`, `Path_*`, `Vector3*`, `Matrix3x3*`,
+  `ActorGetOrientation`…) plus `GetHitReactParameters` (1/7, not 0/6),
+  `IsStreamedActorDataReady` (1/1) and `SpawnerGetHeadingFromLookAtPoint` (6/1). Hand-check
+  the ones flagged `indirect-call` first.
+- Make the three natives missing from the exe (`ChangeAvatarClothes`, `ResetAvatarClothes`,
+  `Participant_GetTeam`) explicit no-ops.
+- Mark the signatures the exe confirms as `Proven`.
+- Check: `mtr vm` scans (0 faults), player traces unchanged, enemy runs (ant, hoplight)
+  unchanged.

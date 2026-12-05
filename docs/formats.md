@@ -11,8 +11,7 @@ Status key: ✅ decoded and tested · 🔍 partly understood · ❓ not started
 | Audio | DirectSound | `kira` / `cpal` + `lewton` (Ogg) |
 | Video | Bink (`binkw32.dll`, `.bik`) | ❓ |
 
-`Wilbur.exe` is packed (sections `rr01`/`rr02`, almost no readable strings), so static
-disassembly of this copy isn't practical. Work from the data first.
+[exe-notes.md](exe-notes.md) has what the executable shows (R1). Data files stay the primary evidence.
 
 ## ✅ `.hog` — archive
 
