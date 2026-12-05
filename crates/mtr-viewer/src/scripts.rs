@@ -470,10 +470,18 @@ impl ScriptRuntime {
             &scene.collision_objects,
         ));
         let collision_world = los_world.clone();
+        let ground_world = los_world.clone();
         host.set_los_checker(move |from, to| {
             los_world
                 .ray(glam::Vec3::from(from), glam::Vec3::from(to))
                 .is_none()
+        });
+        // `GetGroundHeightBelowPointExclude` casts 1000 m straight down (Wilbur.exe 0x53fc7e).
+        host.set_ground_checker(move |p| {
+            let from = glam::Vec3::from(p);
+            ground_world
+                .ray(from, from - glam::Vec3::Y * 1000.0)
+                .map(|t| p[1] - t)
         });
 
         Some(Self {

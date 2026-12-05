@@ -70,6 +70,14 @@ pub struct ActorState {
     pub script_vel: [f32; 3],
     /// `ActorScale` / `ActorGetScale` (Wilbur.exe `actor+0xb8`). Stored only; not rendered.
     pub scale: [f32; 3],
+    /// `AiCbTargets` component (`AicbtAddTarget` / `AicbtRemoveTarget` / `AicbtReset`):
+    /// target handles; adding one already listed does nothing (Wilbur.exe `0x45ad40`).
+    pub cb_targets: Vec<u32>,
+    /// `SniperAntController` hover points (`SniperAntHoverPoint`, Wilbur.exe `0x450ea0`):
+    /// (point, value compared with the squared XZ distance), at most 5.
+    pub hover_points: Vec<([f32; 3], f32)>,
+    /// Hover point selected by `SniperAntMoveToId`.
+    pub hover_index: i32,
 }
 
 /// Stand-in for the game's action layer. In the game an action runs in the actor's
@@ -328,6 +336,9 @@ impl ActorState {
             motion_ends_at: None,
             script_vel: [0.0; 3],
             scale: [1.0; 3],
+            cb_targets: Vec::new(),
+            hover_points: Vec::new(),
+            hover_index: 0,
         }
     }
 }
@@ -521,6 +532,15 @@ pub enum HostAction {
 
 struct LosChecker(Box<dyn Fn([f32; 3], [f32; 3]) -> bool + Send + Sync>);
 
+/// Height of the first static collision surface straight below a point, if any.
+struct GroundChecker(Box<dyn Fn([f32; 3]) -> Option<f32> + Send + Sync>);
+
+impl std::fmt::Debug for GroundChecker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroundChecker(..)")
+    }
+}
+
 impl std::fmt::Debug for LosChecker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LosChecker(..)")
@@ -582,6 +602,7 @@ pub struct WorldHost {
     munition_impacts: BTreeMap<i32, MunitionImpact>,
     next_impact_id: i32,
     los_checker: Option<LosChecker>,
+    ground_checker: Option<GroundChecker>,
     pub nav_world: crate::nav::NavWorld,
     pub weapon_lib: Option<mtr_formats::varlib::VarLib>,
     pub named_points: BTreeMap<String, [f32; 3]>,
@@ -655,6 +676,7 @@ impl WorldHost {
             munition_impacts: BTreeMap::new(),
             next_impact_id: 1,
             los_checker: None,
+            ground_checker: None,
             nav_world: crate::nav::NavWorld::default(),
             weapon_lib: None,
             named_points: BTreeMap::new(),
@@ -670,6 +692,15 @@ impl WorldHost {
         F: Fn([f32; 3], [f32; 3]) -> bool + Send + Sync + 'static,
     {
         self.los_checker = Some(LosChecker(Box::new(f)));
+    }
+
+    /// Sets the downward ray used by `GetGroundHeightBelowPointExclude` (the viewer passes
+    /// its collision world; without one the native returns the point's own height).
+    pub fn set_ground_checker<F>(&mut self, f: F)
+    where
+        F: Fn([f32; 3]) -> Option<f32> + Send + Sync + 'static,
+    {
+        self.ground_checker = Some(GroundChecker(Box::new(f)));
     }
 
     pub fn check_los(&self, from: [f32; 3], to: [f32; 3]) -> bool {
@@ -5036,6 +5067,114 @@ impl Host for WorldHost {
                 });
                 vec![Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]
             }
+            // AiCbTargets (handlers 0x41d790 / 0x41d8a0 / 0x41d920). Add skips a target already
+            // listed and always pushes 0. Remove runs through SecuROM: returning whether the
+            // target was listed is a guess.
+            "AicbtAddTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let t = args.first().map(Value::as_handle).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    if !a.cb_targets.contains(&t) {
+                        a.cb_targets.push(t);
+                    }
+                }
+                vec![Value::Int(0)]
+            }
+            "AicbtRemoveTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let t = args.first().map(Value::as_handle).unwrap_or(0);
+                let removed = self.actors.get_mut(&caller).is_some_and(|a| {
+                    let n = a.cb_targets.len();
+                    a.cb_targets.retain(|&x| x != t);
+                    a.cb_targets.len() != n
+                });
+                vec![Value::Int(i32::from(removed))]
+            }
+            "AicbtReset" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.cb_targets.clear();
+                }
+                Vec::new()
+            }
+            // SniperAntController (handlers 0x41d1c0 / 0x41d250 / 0x41d280). The id argument
+            // is only checked (< 5); points are stored in call order. The last argument is
+            // compared with the squared XZ distance as it is (scripts pass 1.5).
+            "SniperAntHoverPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let point = read_vec3(args, 1);
+                let value = args.get(7).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    if id < 5 && a.hover_points.len() < 5 {
+                        a.hover_points.push((point, value));
+                    }
+                }
+                Vec::new()
+            }
+            "SniperAntMoveToId" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.hover_index = id;
+                }
+                Vec::new()
+            }
+            "SniperAntIsAtHoverPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let at = self.actors.get(&caller).is_none_or(|a| {
+                    let Some(&(p, value)) = usize::try_from(a.hover_index)
+                        .ok()
+                        .and_then(|i| a.hover_points.get(i))
+                    else {
+                        return a.hover_points.is_empty();
+                    };
+                    let (dx, dz) = (p[0] - a.position[0], p[2] - a.position[2]);
+                    dx * dx + dz * dz <= value
+                });
+                vec![Value::Int(i32::from(at))]
+            }
+            // Ray from the point 1000 m straight down (handler 0x53fc10); the hit height, or
+            // the point's own height on a miss. We test static collision only and ignore the
+            // excluded category.
+            "GetGroundHeightBelowPointExclude" => {
+                self.record_call(name, ImplKind::Real);
+                let p = read_vec3(args, 0);
+                let y = self
+                    .ground_checker
+                    .as_ref()
+                    .and_then(|g| (g.0)(p))
+                    .unwrap_or(p[1]);
+                vec![Value::Float(y)]
+            }
+            // Needs the navigation mesh, which we don't load: report the point as valid and
+            // unchanged (the exe returns the input point when the test fails).
+            "NavMeshTestPoint" => {
+                self.record_call(name, ImplKind::Stub);
+                let p = read_vec3(args, 0);
+                vec![
+                    Value::Int(1),
+                    Value::Float(p[0]),
+                    Value::Float(p[1]),
+                    Value::Float(p[2]),
+                ]
+            }
+            // Needs the skeleton: the actor's position stands in for the bone's.
+            "GetBonePosition" => {
+                self.record_call(name, ImplKind::Stub);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let p = self.actors.get(&h).map_or([0.0; 3], |a| a.position);
+                vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
+            }
+            // Positional audio stream update and the camera-bot spotlight: no effect here.
+            "StreamUpdatePosition" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "CameraBotUpdateSpotlight" => {
+                self.record_call(name, ImplKind::Stub);
+                vec![Value::Int(0)]
+            }
             "ActorSetVelocity" | "ActorScale" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -6005,6 +6144,70 @@ mod tests {
         assert_eq!(f("floor", &[-2.5]), vec![-3.0]);
         assert_eq!(f("ceil", &[-2.5]), vec![-2.0]);
         assert_eq!(f("sincos", &[0.0]), vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn r3_natives_targets_hover_points_and_ground() {
+        let mut h = WorldHost::new("test");
+        h.actors.insert(1, ActorState::new("Ant", [0.0, 0.0, 0.0]));
+        let call = |h: &mut WorldHost, name: &str, args: &[Value]| {
+            h.call_native(1, name, args, &signature(name, 0)).unwrap()
+        };
+        let t = Value::Handle(7);
+        assert_eq!(
+            call(&mut h, "AicbtRemoveTarget", std::slice::from_ref(&t)),
+            vec![Value::Int(0)]
+        );
+        let add = [t.clone(), Value::Int(0), Value::Float(1.0)];
+        assert_eq!(call(&mut h, "AicbtAddTarget", &add), vec![Value::Int(0)]);
+        call(&mut h, "AicbtAddTarget", &add);
+        assert_eq!(h.actors[&1].cb_targets, vec![7]);
+        assert_eq!(
+            call(&mut h, "AicbtRemoveTarget", std::slice::from_ref(&t)),
+            vec![Value::Int(1)]
+        );
+
+        // No hover points: "at the point".
+        assert_eq!(
+            call(&mut h, "SniperAntIsAtHoverPoint", &[]),
+            vec![Value::Int(1)]
+        );
+        let f = Value::Float;
+        let hover = |x: f32| {
+            [
+                Value::Int(0),
+                f(x),
+                f(5.0),
+                f(0.0),
+                f(0.0),
+                f(0.0),
+                f(1.0),
+                f(1.5),
+            ]
+        };
+        call(&mut h, "SniperAntHoverPoint", &hover(1.0));
+        call(&mut h, "SniperAntHoverPoint", &hover(3.0));
+        // Point 0 is 1 m away: 1 <= 1.5 (squared distance against the value as given).
+        assert_eq!(
+            call(&mut h, "SniperAntIsAtHoverPoint", &[]),
+            vec![Value::Int(1)]
+        );
+        call(&mut h, "SniperAntMoveToId", &[Value::Int(1)]);
+        assert_eq!(
+            call(&mut h, "SniperAntIsAtHoverPoint", &[]),
+            vec![Value::Int(0)]
+        );
+
+        let ground = [f(1.0), f(4.0), f(2.0), Value::Str("X".into())];
+        assert_eq!(
+            call(&mut h, "GetGroundHeightBelowPointExclude", &ground),
+            vec![f(4.0)]
+        );
+        h.set_ground_checker(|p| Some(p[1] - 3.5));
+        assert_eq!(
+            call(&mut h, "GetGroundHeightBelowPointExclude", &ground),
+            vec![f(0.5)]
+        );
     }
 
     #[test]

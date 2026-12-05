@@ -180,6 +180,17 @@ fn exe_signature(name: &str) -> Option<NativeSig> {
         "sincos" => (1, &[F, F], "Wilbur.exe handler 0x682bf0"),
         "pow" => (2, &[F], "Wilbur.exe handler 0x682c30"),
         "mod" => (2, &[F], "Wilbur.exe handler 0x682d30"),
+        // R3 natives (docs/exe-notes.md "R3"). Script call sites leave the same stack
+        // change; the heuristic had split arguments and results wrongly for most.
+        "AicbtRemoveTarget" => (1, &[I], "Wilbur.exe handler 0x41d8a0"),
+        "CameraBotUpdateSpotlight" => (6, &[I], "Wilbur.exe handler 0x4206e0 (6/1 path)"),
+        "NavMeshTestPoint" => (3, &[I, F, F, F], "Wilbur.exe handler 0x41ead0"),
+        "GetGroundHeightBelowPointExclude" => (4, &[F], "Wilbur.exe handler 0x53fc10"),
+        "StreamUpdatePosition" => (2, &[], "Wilbur.exe handler 0x57e2f0"),
+        "GetBonePosition" => (2, &[F, F, F], "Wilbur.exe handler 0x53a520"),
+        "SniperAntHoverPoint" => (8, &[], "Wilbur.exe handler 0x41d1c0"),
+        "SniperAntMoveToId" => (1, &[], "Wilbur.exe handler 0x41d250"),
+        "SniperAntIsAtHoverPoint" => (0, &[I], "Wilbur.exe handler 0x41d280"),
         _ => return None,
     };
     Some(NativeSig {

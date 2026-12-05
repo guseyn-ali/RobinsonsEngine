@@ -625,3 +625,62 @@ Wilbur's ground movement is split across four components plus `data/avatars/wilb
   - `curve[2..5]` (`+0x140`, `+0x164`, `+0x188`, `+0x1ac`) are **R, G, B, A**.
   - `Curve4` `head == 3` (`0x4d7dbd`) means evaluate at spawn (`t = 0`) only and skip per-frame curve evaluation.
 - **`.sc` binary UI screens:** registration list (`screens/*.sc`) is in `.securom` (`0x1205xxx`); screen widget lookup is `0x604c10` (`GetWidgetById`), parser remains ❓.
+
+
+### Applied to the engine (R4, branch `ai/R4-apply-exe-behaviour`)
+- Checked again in review:
+  - `SetGroundMaxSpeeds` (`0x5db330`) and the `TetherCamHelper` switch (`0x5469e0`) both call
+    `0x5d0c10(forward, side, max)`, so normal mode is forward 6, side 3, max 6.
+  - The `Controller` settings object (`0x5452c0`) has max speed `+0x68`, min speed `+0x6c`,
+    max acceleration time `+0x70`, min acceleration time `+0x74`. Where the acceleration times
+    are read wasn't found, so Wilbur still has no acceleration.
+  - The name `maxSlopeAngle` is ours; the exe has no such string. The 65° test is ✅.
+  - `SniperAntHoverPoint(id, point, facing, value)` (`0x41d1c0` → `0x450ea0`):
+    - stores up to 5 points in call order; the id is only checked to be < 5;
+    - the facing is stored with y = 0;
+    - `IsAtHoverPoint` compares the squared XZ distance with `value` as given (scripts pass
+      1.5).
+    - `SniperAntMoveToId` (`0x450d70`) saves the old index and sets the new one.
+  - `AicbtAddTarget(target, int, float)` (`0x41d790` → `0x45ad40`) skips a target already
+    listed and always pushes 0. `AicbtRemoveTarget`'s list code is behind SecuROM.
+  - `GetBonePosition(actor, bone)`, `StreamUpdatePosition(stream, actor)` and
+    `NavMeshTestPoint(point)` pop in that order. `NavMeshTestPoint` returns the input point
+    when the test fails.
+- **Player (`player.rs`, `collide.rs`):**
+  - gravity −22 with fall speed capped at −20;
+  - surfaces up to 65° are walkable (was 60°);
+  - run speed 5 already matched `maxControllerSpeed`;
+  - the jump speed (6.5) is still a guess: the game's comes from the jump clips. With the new
+    gravity the jump peaks about 0.1 m lower.
+- **Camera (`main.rs`, `play.rs`, `gamecam.rs`), from `tethercam.var`:**
+  - distance 2.7 m, default pitch 0.087 rad, focus 1.6 m above the feet;
+  - pitch range −0.65..1.2;
+  - manual turn 1.5 rad/s;
+  - distance filter 0.25 s.
+  - Not done: auto-centring behind Wilbur (`autoCenterTime`, `preferredYaw/PitchTurnRate`)
+    and collision push-in, whose update code is behind SecuROM.
+- **VM natives:**
+  - New exe signatures for the seven natives and the sniper-ant ones. The old heuristic had
+    split the arguments of `GetGroundHeightBelowPointExclude`, `NavMeshTestPoint`,
+    `GetBonePosition` and `CameraBotUpdateSpotlight` wrongly, which shifted the script stack.
+  - Real code:
+    - `Aicbt*` target lists;
+    - sniper-ant hover points;
+    - `GetGroundHeightBelowPointExclude`, using a 1000 m ray down through the viewer's static
+      collision.
+  - Stubs with the right stack effect: `NavMeshTestPoint` (valid, point unchanged; we don't
+    load the navmesh), `GetBonePosition` (actor position), `StreamUpdatePosition`,
+    `CameraBotUpdateSpotlight` (0).
+- **Not applied: moving actors by `ActorSetVelocity`.** Enemies switch `VelocityController` on
+  for knockback and launches, set a `gravity` property (−11 to −70), and switch it off once
+  `GroundFollower` says they landed. Integrating without ground following would drop them
+  through floors, so the velocity is still stored only.
+- **Checks:**
+  - 197 tests; clippy and all 21 scans unchanged.
+  - `mtr vm scan` level unknowns 28,123 → 6,633, 0 faults.
+  - Player traces on 5 levels: same paths and end points; only the jump arc differs.
+  - Ant runs: same AI actions.
+  - a2_magma: the Screwball spawn-fall now gets a real ground height and a correct stack, so
+    its reactions and the hoplight fight shift in time. Hits on Wilbur are 2 vs 1 and 5 vs 5,
+    with the same respawn.
+  - a1_robinson screenshot checked by eye: the closer, lower camera.

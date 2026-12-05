@@ -13,8 +13,8 @@ use crate::scene::{GpuVertex, Scene};
 
 /// Key time units per second (10 per frame at 30 frames per second).
 const TICKS_PER_SECOND: f32 = 300.0;
-/// The camera looks at this point above the feet.
-const FOCUS_HEIGHT: f32 = 1.1;
+/// The camera looks at this point above the feet: `focalYAdjust` in `tethercam.var`.
+const FOCUS_HEIGHT: f32 = 1.6;
 
 pub struct Play {
     pub player: Player,

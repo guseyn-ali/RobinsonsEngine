@@ -10,10 +10,15 @@ pub const RADIUS: f32 = 0.3;
 /// Heights that count as a step rather than a wall: walked up or down without falling.
 pub const STEP: f32 = 0.45;
 /// Walk and run speeds (m/s): the `MotionRate` of Wilbur's walk and run animations, so
-/// his feet match the ground.
+/// his feet match the ground. The run speed is also Wilbur.exe's `maxControllerSpeed`
+/// (`0x5452c0`, `controller.var`: 5.0).
 pub const WALK_SPEED: f32 = 2.5;
 pub const RUN_SPEED: f32 = 5.0;
-const GRAVITY: f32 = -20.0;
+/// Wilbur.exe `SimpleGroundController`: gravity -22 m/s² (`0x5d0e82`) and the fastest fall
+/// -20 m/s (`0x5d0f47`).
+const GRAVITY: f32 = -22.0;
+const MAX_FALL_SPEED: f32 = -20.0;
+/// Guessed: the game's jump speed comes from Wilbur's jump clips.
 const JUMP_SPEED: f32 = 6.5;
 /// How fast he turns to face where he walks (radians per second).
 const TURN_RATE: f32 = 12.0;
@@ -736,7 +741,7 @@ impl Player {
         if !self.on_ground {
             self.fall_start_y = self.fall_start_y.max(self.pos.y);
             let old_y = self.pos.y;
-            self.vel_y += GRAVITY * dt;
+            self.vel_y = (self.vel_y + GRAVITY * dt).max(MAX_FALL_SPEED);
             self.pos.y += self.vel_y * dt;
             if self.vel_y <= 0.0 {
                 // Land on the highest floor between where we were and where we are now.

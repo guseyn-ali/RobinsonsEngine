@@ -501,3 +501,19 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Still open:** `tethercam` update body / collision push-in (behind SecuROM), `.sc` binary UI screen
   parser (`screens/*.sc` table in `.securom`), `0x203`/`0x210` camera path chunk loader, and `0x281`/save
   format loaders.
+
+### R4: Apply the R3 findings
+- **Status:** done (branch `ai/R4-apply-exe-behaviour`, on R3) · **Size:** M · **Depends:** R3
+- **Touches:** `crates/mtr-viewer/src/{player,collide,play,gamecam,main,scripts}.rs`,
+  `crates/mtr-vm/src/{natives,world_host}.rs`, `docs/exe-notes.md`
+- **Done:**
+  - Player gravity −22, fall cap −20, 65° walkable slope.
+  - Tether camera values from `tethercam.var`.
+  - Exe signatures and host code for the R3 natives and the sniper-ant hover points; level
+    unknown calls 28,123 → 6,633.
+- **Left:**
+  - Moving actors by velocity (`VelocityController` + `GroundFollower` landing).
+  - Camera auto-centre and push-in.
+  - Controller acceleration.
+  - Jump speeds from the clips.
+  - Navmesh and bone positions.
