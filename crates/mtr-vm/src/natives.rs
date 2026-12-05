@@ -36,6 +36,7 @@ const RET_FLOAT: &[RetType] = &[RetType::Float];
 const RET_STR: &[RetType] = &[RetType::Str];
 const RET_HANDLE: &[RetType] = &[RetType::Handle];
 const RET_VEC3: &[RetType] = &[RetType::Float, RetType::Float, RetType::Float];
+const RET_NAVMESH_FOLLOW: &[RetType] = &[RetType::Int, RetType::Float, RetType::Float];
 
 /// Looks up a native's `(arity, ret)` signature, falling back to `stack_delta` heuristics.
 pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
@@ -195,7 +196,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             1,
             RET_FLOAT,
             Confidence::High,
-            "pops (a, b) (2), pushes wrapped a - b (delta -1)",
+            "pops (from, to) (2), pushes wrapped to - from (delta -1)",
         )),
         "NormalAngle" | "Sign" => Some((
             Some(1),
@@ -276,6 +277,11 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "LookUpActorsForAllCollectibles"
         | "UseNavMesh_Init"
         | "UseNavMesh_Activate"
+        | "UseNavMesh_Deactivate"
+        | "AibStopTurning"
+        | "AieParticleKill"
+        | "IsStreamedActorDataReady"
+        | "StartStreamedActorCreation"
         | "AinmReset"
         | "DisassemblerFXReset"
         | "DisassemblerCenterBoundingSphere" => Some((
@@ -302,13 +308,216 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "SetAnimationRate"
         | "EndGroupActions" => Some((Some(2), 0, RET_NONE, Confidence::High, "void (delta -2)")),
         "AibSetDeactive"
+        | "AibTurnAtSpeed"
+        | "AiwSelectWeapon"
+        | "AiwUseWeaponForRounds"
+        | "AiwWeaponControlEnabled"
+        | "AiwAllowFriendlyFire"
+        | "AieLoopedSoundStop"
+        | "SniperAntSetMode"
+        | "AinmSetNavMode"
+        | "AinmSetNavSpeed"
+        | "AinmSetNonStopWander"
+        | "AicSetTerrainCollisions"
+        | "AinsSetType"
+        | "UseNavMesh_SetGoalRange"
+        | "UseNavMesh_SetWaypointRange"
+        | "UseNavMesh_SetTargetActor"
+        | "MoveForward"
         | "InitializeComponents"
         | "UnsetPersistentGlobalData"
         | "MoveAllowTurn"
         | "AimSetAiSpyText"
+        | "AimSetAiSpySubText"
         | "DisassemblerFXSetAlpha"
         | "DisassemblerCrateCableHack"
         | "MoveAllowForward" => Some((Some(1), 0, RET_NONE, Confidence::High, "void (delta -1)")),
+        "UseNavMesh_SetTarget"
+        | "AinmSetStartPosition"
+        | "AibTurnToPoint"
+        | "AiwSetTargetPosition" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops vec3 (3), returns none (delta -3)",
+        )),
+        "AiwAddWeapon"
+        | "AiwAddSecondaryWeapon"
+        | "AiwUseWeaponAtWill"
+        | "AieSfxSetVolume"
+        | "AieLoopedSoundPlay"
+        | "EndStreamedActorCreation" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops 2 args, returns none (delta -2)",
+        )),
+        "AiwSetTargetActorWithOffset" | "AiwSetTargetActorPredictWithOffset" => Some((
+            Some(4),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (actor, ox, oy, oz) (4), returns none (delta -4)",
+        )),
+        "AiwCreateAoe" => Some((
+            Some(8),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (name, pos3, dir3, owner) (8), returns none (delta -8)",
+        )),
+        "AiwGetSelectedWeaponsMaxRange" => Some((
+            Some(0),
+            1,
+            RET_FLOAT,
+            Confidence::Proven,
+            "0-arg, pushes max range float (delta +1)",
+        )),
+        "AieSetParticle" => Some((
+            Some(5),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops 5 args, pushes handle (delta -4)",
+        )),
+        "AieSetVelocitySound" => Some((
+            Some(6),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops 6 args, returns none (delta -6)",
+        )),
+        "UseNavMesh_GetPointOnMesh" | "AinsGetPointInsideShape" => Some((
+            Some(3),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops vec3 (3), pushes bool (delta -2)",
+        )),
+        "UseNavMesh_GetPointOnMesh_Y" => Some((
+            Some(4),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops vec3 + max_dy (4), pushes bool (delta -3)",
+        )),
+        "AinsMoveToPoint" => Some((
+            Some(4),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops vec3 + speed (4), pushes bool (delta -3)",
+        )),
+        "UseNavMesh_Follow" => Some((
+            Some(1),
+            3,
+            RET_NAVMESH_FOLLOW,
+            Confidence::Proven,
+            "pops lookahead (1), pushes (status, x, z) (delta +2)",
+        )),
+        "AinmGetNavMode" | "VectorList_Create" => Some((
+            Some(0),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "0-arg, pushes int/id (delta +1)",
+        )),
+        "VectorList_Free" | "ParamaterSet_Free" | "ActorMarkForDeathForced" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops handle/id (1), returns none (delta -1)",
+        )),
+        "VectorList_Add" => Some((
+            Some(4),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (id, x, y, z) (4), returns none (delta -4)",
+        )),
+        "VectorList_Get" => Some((
+            Some(2),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops (id, idx) (2), pushes vec3 (3) (delta +1)",
+        )),
+        "VectorList_Count"
+        | "ActorList_Count"
+        | "DoesNamedPointExistByName"
+        | "IsActorEligibleForStreaming"
+        | "SpawnerGetRandomSpawnLocation"
+        | "ActorGetParamaterSetCopy" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops 1 arg, pushes int/id (delta 0)",
+        )),
+        "GetNamedPoint" => Some((
+            Some(1),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops name (1), pushes vec3 (3) (delta +2)",
+        )),
+        "ActorList_Add" | "ActorList_Remove" | "ActorList_Get" | "ActorList_Contains"
+        | "GetActorIntData" | "GetPropertyInt" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops 2 args, pushes int/handle (delta -1)",
+        )),
+        "SetActorIntData" | "SetPropertyInt" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (actor, key, val) (3), returns none (delta -3)",
+        )),
+        "SpawnerGetModelName" => Some((
+            Some(3),
+            1,
+            RET_STR,
+            Confidence::Proven,
+            "pops (spawner, param_set, prefix) (3), pushes model_name (delta -2)",
+        )),
+        "RegisterSpawnedActor" | "SpawnerGetHeadingFromLookAtPoint" => Some((
+            Some(5),
+            if name == "RegisterSpawnedActor" { 1 } else { 0 },
+            if name == "RegisterSpawnedActor" {
+                RET_INT
+            } else {
+                RET_NONE
+            },
+            Confidence::Proven,
+            "pops 5 args",
+        )),
+        "ActorCreateFromParameterSet" => Some((
+            Some(7),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops 7 args, pushes spawned handle (delta -6)",
+        )),
+        "ActorCreateFromParameterSetWithScale" => Some((
+            Some(10),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops 10 args, pushes spawned handle (delta -9)",
+        )),
+        "ActorCreateFromParametersWithPrefixWithScale" => Some((
+            Some(11),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops 11 args, pushes spawned handle (delta -10)",
+        )),
         "SetPropertyBool" => Some((
             Some(3),
             0,
@@ -581,7 +790,21 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "0-arg float (delta +1)",
         )),
-        "ActorGetSideVector" | "ActorGetAngularVelocity" => Some((
+        "AieKillVelocitySound" => Some((
+            Some(0),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "0-arg void (delta 0)",
+        )),
+        "SetGroundMaxTurnSpeed" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (actor, speed) (2), returns none (delta -2)",
+        )),
+        "ActorGetSideVector" | "ActorGetUpVector" | "ActorGetAngularVelocity" => Some((
             Some(1),
             3,
             RET_VEC3,
@@ -678,16 +901,61 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "ActorSetPositiveInclude"
         | "ActorSetCategoryBits"
         | "SetGroundMaxForwardSpeed"
-        | "SetGroundMaxTurnSpeed"
         | "ActorSetInstanceVisRegionStatic"
         | "AipSetHearingRadius"
         | "AipSetVisualRadius"
+        | "AipSetMinAggroRadius"
+        | "AipSetFov"
         | "AipSetAlert" => Some((
             Some((-stack_delta).max(0) as usize),
             0,
             RET_NONE,
             Confidence::High,
-            "engine/AI setter stub",
+            "engine/AI setter",
+        )),
+        "AipReset" => Some((
+            Some(0),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "0-arg void (delta 0)",
+        )),
+        "AipGetTargetPosition" => Some((
+            Some(0),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "0-arg, pushes target vec3 (delta +3)",
+        )),
+        "AipDistanceSqrd" | "AipGetLastKnownDot" | "AipLastCollisionTime" | "AipGetHeadingTo" => {
+            Some((
+                Some(0),
+                1,
+                RET_FLOAT,
+                Confidence::Proven,
+                "0-arg, pushes float (delta +1)",
+            ))
+        }
+        "AipInsight" | "AipGetAtLeastOneStimulis" => Some((
+            Some(0),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "0-arg, pushes bool/int (delta +1)",
+        )),
+        "AipTargetHandle" => Some((
+            Some(0),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "0-arg, pushes handle (delta +1)",
+        )),
+        "AipGetRecentContact" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops max_age, pushes bool (delta 0)",
         )),
         "SetProceduralPosition" | "RotateToPoint" | "RotateAtConstantVelocity" => Some((
             Some((-stack_delta).max(0) as usize),

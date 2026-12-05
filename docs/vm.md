@@ -9,7 +9,7 @@
   - `ScriptInstance::new(name, &SxScript, self_handle)` initializes `0x4C` global/local slots and `0x5C` function map.
   - Entry point: every script begins at `word 0` (`<entry_0>` when unnamed, or the `0x5C` function at word 0 in 32 of 247 scripts).
   - Cooperative coroutines: `wait` (`0x2F`) suspends for `dt` seconds; `yield` (`0x32`) suspends until the next `step(dt)`.
-  - Calls and frames: supports `call` (`0x27`), `return` (`0x29`), `ret` (`0x2E`), negative `i16` parameter slots, `load_array`/`store_array` (`0x01`/`0x08`), and `i2f` (`0x18`).
+  - Calls and frames: supports `call` (`0x27`), `return` (`0x29`), `ret` (`0x2E`), negative `i16` parameter slots, `load_array`/`store_array` (`0x01`/`0x08`), and `abs` (`0x18`; it was read as `i2f` before E24 K10).
   - Approximate opcodes (`0x07`, `0x2A..0x2D`): execute with their proven stack effects and increment `approximate_ops` instead of guessing semantics. `0x0A` is `swap` (E17; see docs/formats.md).
   - **Opcode fixes (E17, proven, see docs/formats.md):** `0x0D` is `<=` and `0x0E` is `>` (they were swapped), and `0x1C` ends `||` chains without negating (it was run as `!`). Before this, every `||` condition in the game ran inverted. One visible effect: the science fair kids in `human.sx` hid themselves in lockers right after appearing (9 hide/unhide pairs at `--time 3`; now only the 3 story kids, `sciencegeek1`/`2` and `hallpasskid`, hide).
   - **States (E17, high confidence):** a message handler or state loop that returns the name of a function in the same script switches the script's main thread to that function; `""` means stay. Across the install, handlers returning a string return `""` 300 times and a same-script function name 344 times (1 other). Trigger scripts depend on it: `walkintrigger.sx` returns `"Busy"` to start polling `TriggerBox_ActorCount`.
@@ -21,7 +21,7 @@
   - Top 50 natives by call count have explicit signatures (`Proven` or `High` confidence).
 - **`world_host.rs` (`WorldHost`, `HostAction`, `ImplKind`)**:
   - Implements real host behavior for core natives: `GameTime`, `GetWorldName`, `Players_GetAvatar`/`Players_GetActor`/`Players_GetActorHandle`, `GetRandomReal`/`GetRandomInt`, `sprintf` (`%d`, `%i`, `%u`, `%x`, `%X`, `%f`, `%.Nf`, `%s`, `%%`), `Vector3*` math (`Add`, `Sub`, `Scale`, `Normalize`, `Length`, `LengthSquared`, `DotProduct`, `Cross`), `Set/Get/UnsetPersistentGlobalData`, `ParameterSetString`/`ParmGet*`, `ActorGetPosition`/`ActorSetPosition`/`ActorGetFacingVector`/`ActorHide`/`MoveTo*`/`RotateToPoint`/`RotateAtConstantVelocity`/`FindActorByInstanceName`, `GetHealth`/`GetMaxHealth`/`AddHealth`/`Kill`/`DamageRadius`, `SetupCheckpoint`/`StartCheckpoint`, `RouteMessageToFunction`/`SendMessageToActor`/`SendMessageToAll`, `SfxPlay`/`AieSfxPlay`/`Speak`, `StartAction`/`SetAction`/`GetAction`/`StartMotion`/`ActorLoadMotion`.
-  - Fixed-value placeholders (`IsMultiPlayer`, `IsComponentActive`, `MoveForwardAllowed`, `MoveSideAllowed`, `AreBlastersFullyEnergized`, `ActorGetNetMaster`, `AipLastEnemyCollisionTime`, `MotionEnded`, `GetCurrentWorldID`) are classified honestly as `ImplKind::Stub`.
+  - Fixed-value placeholders (`IsMultiPlayer`, `IsComponentActive`, `MoveForwardAllowed`, `MoveSideAllowed`, `AreBlastersFullyEnergized`, `ActorGetNetMaster`, `AipLastEnemyCollisionTime`, `GetCurrentWorldID`) are classified honestly as `ImplKind::Stub`.
   - Tracks call-weighted coverage (`real`, `stub`, `unknown`).
   - **Argument order fixes (E17, proven from the only callers):** `DamageRadius(source, x, y, z, radius, damage, "")` (`robotscrewball.sx`) and `SetupCheckpoint(0, position xyz, facing xyz)` (`checkpoint.sx`). E16 read both one argument early (checkpoints were saved at the wrong place). `AddHealth(actor, amount)` was right.
 - **`commands.rs` (`Command`, `CmdTarget`, `Interactable`), E17:** `.AP` command blocks, the engine-side actions placed objects carry (3,516 objects in the 27 `.AP` files). A block is `<prefix>/commandType` (+ `commandTarget`, `message`, `instanceName`, optional `commandDelayed`/`commandDelay`) with sub-commands `<prefix>/subN=True` → `<prefix>/subN/...` (N up to 11).
@@ -113,6 +113,56 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
 - **Prometheus `General` arena camera (E20 K10–K11):** `a2_prometheus.sx` calls `SetGeneralCamPositionAndTarget(0, "General", ...)` in `Init` and every frame in `Main` (`Async__SetCameraPos`) without ever calling `SetMainCameraByName("General")`, while `[trigger_volume]` (`entrycmd/message=gocamera`) starts `[camera]` (`pathfollowercam.sx`, `gm_intropath`, `6 m/s`, `end delay 0 s`). `GameCamera` now activates `ScriptedMode::General` on `SetGeneralCamPositionAndTarget` and evaluates `path_cam` before `scripted` so `gm_intropath` plays first and `General` takes over cleanly afterward. 🔍 **This is a guess, not a decoded mechanism:** no script or data was found that switches the game to the General camera here. Evidence against it as a general rule: `a3_industries.sx` (`GameOverCamera`) calls `SetMainCameraByName(0, "General")` *before* setting the pose. In practice the rule only changes `a2_prometheus`: the other callers either switch explicitly first (`a3_industries` game over, `actionfigureviewer`) or are never called (`a3_industries` `UpdateCamera`).
 - **Cutscenes (E20 K8):** `PlayCutScene(path, skippable)` triggers `CutscenePlayer` (skipping cleanly if the `.cut` file is absent, as with `guardian_bighit.cut` / `guardian_defeated.cut`), locks gameplay input (`Enter` skips), and `IsCutScenePlaying()` returns `1` while playing / `0` when finished or skipped.
 
+## Enemy AI (`mtr ai survey`, E24 K1)
+
+Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawner `stN/ai=...` placements), and `data/var/weapons/weapons.lib`:
+
+| Script | Placements | States / Dispatch | AI / Nav Natives | Weapons (`AiwAddWeapon` → `weapons.lib`) | `.AP ai/*` keys |
+|---|---|---|---|---|---|
+| `antsmall.sx` | 75 (`a2_altfuture` 34, `a2_altfuture_warehouse` 14, `a2_oldtown` 13, `a2_lizzy` 6, `a2_altfuture_warehouse2` 5, `chargeball` 2, `a2_oldtown2` 1) | `ChangeState` / `StatePicker` (19 top-level fns, 10 `Handle_*`) | 41 (`Aip*`, `Aib*`, `Aic*`, `Aie*`, `Aim*`, `Aiw*`, `UseNavMesh_*`) | `sniperant` → `var/weapons/weapon23.var` (`proj=snipeshot`, `rof=0.75`, `speed=7`, `fuse=2`, `dmg=25`) | `ai/overridefade` (75: `0`) |
+| `armyant.sx` | 45 (`a2_altfuture` 15, `a2_lizzy` 14, `a2_oldtown2` 11, `a2_altfuture_warehouse2` 4, `a2_oldtown` 1) | `ChangeState` / `StatePicker` (17 top-level fns, 15 `Handle_*`) | 38 (`Aip*`, `Aib*`, `Aic*`, `Aie*`, `Aim*`, `Aiw*`, `UseNavMesh_*`) | `antspit` → `weapon24.var` (`proj=spittal`, `speed=20`, `dmg=25`), `lantspit` → `weapon53.var` (`proj=lspittal`, `speed=20`, `dmg=25`) | `ai/overridefade` (45: `0`) |
+| `sentry.sx` | 22 (`a1_subbasement2` 16, `a1_subbasement` 3, `a1_subbasement3` 3) | `ChangeState` / `SwitchToSubstate` (29 top-level fns, 12 `Handle_*`) | 38 (`Aip*`, `Aib*`, `Aic*`, `Aie*`, `Aim*`, `AiwCreateAoe`/`AiwAllowFriendlyFire`, `UseNavMesh_*`) | none (`AiwCreateAoe` melee/taser) | `ai/overridefade` (22: `0`) |
+| `hoplight.sx` | 10 (`a2_magma_interior` 6, `a2_magma` 4) | `ChangeState` / `StatePicker` (29 top-level fns, 6 `Handle_*`) | 34 (`Aip*`, `Aib*`, `Aic*`, `Aie*`, `Aim*`, `Aiw*`, `UseNavMesh_*`) | `cannon` → `var/weapons/weapon42.var` (`proj=cannonball`, `rof=0.75`, `speed=20`, `fuse=2`, `dmg=25`) | `ai/overridefade` (10: `0`) |
+| `zumzat.sx` | 14 (`a1_robinsonhouse_ext` 9, `a1_robinson` 5) | `ChangeState` / `SwitchToSubstate` (22 top-level fns, 5 `Handle_*`) | 25 (`Aip*`, `Aib*`, `Aic*`, `Aie*`, `Aim*`, `UseNavMesh_*`) | none | `ai/overridefade` (14: `0`) |
+| `bug.sx` | 38 (`a2_lizzy` 38) | `ChangeState` (27 top-level fns, 9 `Handle_*`) | 11 (`Aip*`, `Aib*`, `Aim*`, `Ains*`) | none | none |
+| `spike.sx` | 26 (`a1_robinson` 8, `a2_robinson` 8, `a3_robinson` 8, `a1_robinsonhouse_ext` 2) | 9 `*__Enter` states (`Cutscene`, `React_*`, `Wait`, `Yell`, `YellWait`) | 4 (`AinmSetNavSpeed`, `AipSetAlert`, `AipSetHearingRadius`, `AipSetVisualRadius`) | none | `ai/missionName` (`dimitri`, `spike`), `ai/npcSubType` (`0..1`) |
+| `robotscrewball.sx` | 15 (`a2_magma` 9, `a2_magma_interior` 6) | 50 `*__Enter` states (`Patrol`, `Attack*`, `Combat_*`, `React*`, `Explode*`, `TubeControl`) | 8 (`AimSetAiSpyText`, `Aiw*`) | `rsb_cannon_lobbed` → `weapon62.var` (`proj=rsb_cannon_aoe`, `rof=0.1`, `dmg=50`, `rad=1`) | 15 `ai/*` keys (`attackDrillSpeed=6`, `attackDrillTime=2`, `attackInnerRadius=2`, `attackOuterRadius=7`, `deathMessage*`, etc.) |
+
+## E24 additions (Enemy AI, navmesh, spawners & AI weapons)
+
+- **Perception (`Aip*`):** `AipSetAlert`, `AipSetVisualRadius`, `AipSetHearingRadius`, `AipSetMinAggroRadius`, `AipSetFov`, `AipSetDeactive`, `AipReset`, `AipInsight` (radius + FOV + `CollisionWorld` eye-level LOS), `AipDistanceSqrd`, `AipGetTargetPosition`, `AipTargetHandle`, `AipGetLastKnownDot`, `AipGetRecentContact`, `AipLastCollisionTime`, `AipLastEnemyCollisionTime`, `AipGetHeadingTo`, `AipGetAtLeastOneStimulis`.
+- **Navigation (`UseNavMesh_*`, `Ainm*`, `Aib*`, `Aic*`, `Ains*`):** `NavWorld` (`crates/mtr-vm/src/nav.rs`) backed by `0x0284` world navmesh triangles/adjacency (A* corridor waypoint steering in `WorldHost::advance`); `MoveForward`, `MoveStop`, `UseNavMesh_Init/Activate/Deactivate/SetTarget/SetTargetActor/SetGoalRange/SetWaypointRange/GetPointOnMesh/GetPointOnMesh_Y`, `Ainm*`, `AibSetDeactive/SetGroundMaxTurnSpeed/StopTurning`, `AicSetTerrainCollisions`, `Ains*`; `ScriptRuntime::step_ai_terrain_collision` resolves wall `push_out`, floor gravity/snap, and enemy-player contact.
+- **AI weapons & combat (`Aiw*`, `Aie*`, `CombatSystem`):** `VarLib::lookup_weapon` parses `weapons.lib` projectile/damage/ROF/range fields; `AiwAddWeapon`, `AiwSelectWeapon`, `AiwWeaponControlEnabled`, `AiwSetTargetActorWithOffset`, `AiwUseWeaponForRounds`, `AiwUseWeaponAtWill`, `AiwCreateAoe`, `AiwAllowFriendlyFire`, `AiwEnableTargetTracking`, `AieSfxPlay`; `CombatSystem::fire_enemy_projectile` / `fire_enemy_aoe` damage Wilbur (`MunitionImpactActor(ai)`).
+- **Spawners, death, & animation/path fixes:** `Spawner*` + `ActorCreateFromParameters*` spawn dynamic enemies (`spawn_with_handle`), `take_new_cast` loads `model_name` DBL + `.mdb` per handle (`actor_handle`), `ActorMarkForDeath` / `ActorMarkForDeathForced` trigger death, `AttachComponent("PathFollower")` binds `orien_path`/`path_name` + `path_target_speed` and stops open paths at endpoint, `AnimFrame` tracks 30 fps elapsed action/motion frames, and `AimSetAiSpyText` / `--ai-trace <pattern>` trace AI state headless.
+- **K10 fixes (review):**
+  - `0x18` is `abs`; `AngleDelta(from, to)` returns `wrap(to - from)` (Prometheus.sx and
+    robotscrewball.sx compute `end = start + AngleDelta(start, end)`).
+  - **Action layer (stand-in for anim scripts).** The `.AP` `anim1` scripts
+    (`data/characters/*.sx`) are not run. They hold one function per action, e.g. `fn BlAr`:
+    `SG_StartMotion("BACKLEFT_ACROSSRIGHT", 0, 0, 0)`, wait for `MotionEnded`, then
+    `EndAction("BlAr")`. `sx_ops::action_start_motions` reads that table statically: in all 50
+    anim scripts, 368 of the 559 `SG_StartMotion` call sites pass a literal motion. The other
+    191 are shared helpers that pass a variable (7 per file). `StartAction` plays that motion
+    (else the `RegisterActionAnim` one), and the action stays in progress for the clip's length
+    (`ActionInProgress`, `EndAction`, `EndGroupActions`, `MotionEnded` are real). Without a clip
+    it lasts 0.5 s (guess). Wilbur is excluded.
+  - `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed (scripts pass variables named
+    `speed`, `Roam__speed`, `navSpeed`). Unit read as m/s (guess).
+  - `AibSetDeactive(0)` turns the actor toward its AI target at `SetGroundMaxTurnSpeed`
+    (scripts pass 0.01–10; read as rad/s, guess). hoplight.sx "Pivot" relies on this.
+  - `ActorGetUpVector` returns `(0, 1, 0)`; `AiwCreateAoe` uses the `weapons.lib` radius and
+    damage (fallback 2.0 / 20, guesses).
+  - Viewer guesses: enemy-player contact is edge-triggered within 0.85 m; enemy body radius
+    0.45 m; enemy fall speed 9.8 m/s; Wilbur gets 1 s of invulnerability after an AI hit
+    (wilbur.sx sets none itself).
+  - Not modelled: root motion (pivot animations rotating the body), actor-actor collision
+    (a still Wilbur can end up inside an ant).
+  - After K10, `mtr vm scan`: 247/247 clean, 0 problems; standalone natives called
+    `351,623 → 333,562` (real 288,848, stub 20,014, unknown 24,700). Fewer calls, because
+    actions and motions now end, so wait-loops on `MotionEnded` / `ActionInProgress` finish. 27
+    levels: real 3,008,815, stub 191,728, unknown 122,804, 0 faults.
+- **`mtr vm scan`:** `247 scripts: 247 clean (1 finished, 246 running), 0 problems`; standalone `unknown` fell `28,918 → 26,347`; across 27 levels: `real=2,980,694`, `stub=219,340`, `unknown=122,437` (down from `191,522`), `0 problems`.
+
 ## Still open
 
 - **Remaining `.AP` command types:** `eopcmd`, `trigcmd`, `activateCmd`, `allReceivedCmd`, and `commandN` edge cases.
@@ -120,4 +170,4 @@ Stepping all 247 `.sx` scripts (600 frames) and all **27 levels** (900 frames ea
 - **`.var` parameter preloading:** `ParmGet*` keys not in `.AP` (e.g. `WalkToRun`) still fall back to defaults (`~36.7%` of `ParmGet*` calls).
 - **Cutscenes:** `PlayCutScene` is logged only (needs F11).
 - **Combat & gadget natives (E9b):** `ActorIsWeaponSelectedAndVisible`, `TargetSelectActive`, `TargetRelativeModeActive`, `SetInvulnerable`, `GetMunitionImpactFourCCInt`, `GetMunitionImpactIntersection`, `GetMunitionImpactDamage`, `GetHitReactParameters`, plus logged `DisassemblerFX*` stubs (`DisassemblerFXStart`, `DisassemblerFXReset`, `DisassemblerFXSetAlpha`, `DisassemblerCrateCableHack`).
-- **Remaining `unknown` natives (`7.2%`):** mostly AI navigation (`Ains*`, `UseNavMesh_*`) and minigame-specific helpers (`CBHud*`, `DigDug*`).
+- **Remaining `unknown` natives (`3.7%` across levels; `26,347` standalone):** mostly minigame-specific helpers (`CBHud*`, `DigDug*`) and remaining character-specific natives.

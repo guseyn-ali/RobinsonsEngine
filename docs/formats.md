@@ -203,7 +203,8 @@ collision floor is 0.24 below `Start_Position` in `a1_robinson`, and 1.5 cm from
 base. It is much coarser than the visible mesh: stairs are ramps, for example.
 
 Object 0 is the level itself (`a1_egypt`: 7,040 triangles); the others are small separate pieces.
-`0x283` holds two bounding boxes covering the collision; `0x281` and `0x284` are not decoded yet.
+`0x283` holds two bounding boxes covering the collision; `0x281` is not decoded yet. `0x284` is
+the AI navmesh (see the navmesh section below).
 
 ## ✅ Level layout — `.dbl` chunk `0x60`
 
@@ -615,8 +616,8 @@ cover them yet.
   often articulated (`DiningChair11seat`, `…chairback`). The level collision (`0x280`) leaves them
   out; a1_robinson has no collision triangles at the dining table. The viewer adds the props'
   render triangles to the collision world, turning their normals to face up, so the player
-  bumps into furniture and can stand on it. The 11 `0x284` chunks look like small convex hulls
-  (vertex, face and edge tables). They aren't decoded yet and may be the game's own prop shapes.
+  bumps into furniture and can stand on it. (`0x284` chunks are the AI navmesh, not prop
+  shapes; see the navmesh section.)
 - **Glass.** Node flag `0x04` marks windows, glass and reflection shells (`dr_window1`,
   `N_Foyer_glass`, `teletube_reflect*`). Their texture is often plain black (`black.tga`), and
   their vertex alpha is 0xFF. Drawing them additively makes them see-through, which matches the
@@ -842,7 +843,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | `0x0B` | 1 | `-0/+1` | — | 5,175 | `push_self` (high: first arg to `AttachComponent`, etc.) |
 | `0x0C..0x11` | 1 | `-2/+1` | — | 9,285 | `<`, `<=`, `>`, `>=`, `==`, `!=` (E17 fix: `0x0D` is `<=` and `0x0E` is `>`, they were swapped). Proven by a counting loop `for (i = 47; i 0x0D 52; i++)` that only runs if `0x0D` is `<=`, and by `GetHealth() 0x0D 0` guarding "don't play / abort when dead" code. Frequencies fit too: strict `<` / `>` are common (1,674 / 1,500), non-strict `<=` / `>=` rare (282 / 551) |
 | `0x12..0x16` | 1 | `-2/+1` | — | 2,547 | `+`, `-`, `*`, `/`, `%` (`0x16` int-only; `0x12` in `i++`) |
-| `0x17`, `0x18` | 1 | `-1/+1` | — | 1,019 | `neg` (`-x`, 141×), `i2f` (878×, int→float before `f32` ops) |
+| `0x17`, `0x18` | 1 | `-1/+1` | — | 1,019 | `neg` (`-x`, 141×), `abs` (878×). E24 K10 fix: `0x18` is `abs`, not int→float. Proven by `abs(AngleDelta(a, b)) > 2°` in MiniSentry.sx and `abs(angle) < 10` in Prometheus.sx, where the operand is already a float and can be negative; it is also applied to speeds and `a - b` differences |
 | `0x19`, `0x1E..0x20` | 1 | `-2/+1` | — | 335 | `shl` (2×), `bit_and` (`& ~0x80`), `bit_or` (`\| 0x80`), `bit_xor` (`^ 1`) |
 | `0x1B`, `0x1C`, `0x1D` | 1 | `-1/+1` | — | 4,864 | `to_bool` (ends each `&&` chain: 2,290 = 2,290 `jz_and`), `or_bool` (ends each `\|\|` chain: 704 = 704 `jnz_or`), `lnot` (`!`). E17 fix: `0x1C` only converts to 0/1; it is **not** a negation (proven: every `\|\|` chain lands just after it, so a negation would give different answers on the short-circuit and fall-through paths) |
 | `0x22..0x25` | 2 | `-1/+0` | `word` | 14,614 | `jcc_22` (24×), `jz` (11,596×), `jnz_or` (704×), `jz_and` (2,290×) |
@@ -1145,3 +1146,13 @@ Reader: `crates/mtr-formats/src/varlib.rs`; CLI: `mtr varlib list|scan`. Checked
 - 🔍 **Tag & value types (`tag & 0x0FFF` = key index into key table; `tag >> 12` = value type):**
   - `0` → `u8` (1,754 fields: bools/small ints), `1` → `i16` (129 fields), `3` → `f32` (406 fields), `4` → NUL-terminated string (1,545 fields), `6` → `[u8; 3]` RGB (115 fields), `7` → `[u8; 4]` RGBA (62 fields), `8` → `[f32; 3]` Vec3 (16 fields).
 - ✅ **Key table (`0x8322..0x931A`):** 319 NUL-terminated ASCII/Latin-1 key names (`0..318`).
+
+## ✅ Navigation mesh — chunk `0x0284` (E24 K2)
+
+Reader: `crates/mtr-formats/src/navmesh.rs`; CLI: `mtr navmesh list|scan`. Checked with `mtr navmesh scan`: **18** level `.DBL`s, **138** `0x0284` chunks, **10,099** triangles, **7,074** vertices, **531,106 / 532,576** bytes accounted (the remaining 1,470 bytes are alignment padding after odd-sized leaf arrays), **0 problems**. Verified visually by drawing `0x0284` triangle edges over `--collision` on `a2_oldtown.DBL`: green navmesh triangles align cleanly with the walkable street floor.
+
+- ✅ **Header (`0x20` bytes):** `u32 off_tris` (`0x20`), `u32 off_verts` (`off_tris + tri_count * 16`), `u32 off_tree` (`off_verts + vert_count * 12`), `u16 tri_count`, `u16 vert_count`, `4 × f32` bounding sphere `(cx, cy, cz, r)`.
+- ✅ **Triangles (`off_tris..off_verts`, 16 B each):** `u32 flags`, `[u16; 3] neighbors` (`0xFFFF` = boundary edge, else `< tri_count`), `[u16; 3] verts` (`< vert_count`).
+- ✅ **Vertices (`off_verts..off_tree`, 12 B each):** `[f32; 3]` world-space positions (Y-up).
+- 🔍 **Spatial tree (`off_tree..len`, 36 B nodes):** internal nodes (`tag != 0x80000000`, 8 × `i32` child offsets / `-1`) and leaf nodes (`tag == 0x80000000`, `nt`, `ne`, `off_tri_list` → `u16[nt]`, `off_edge_tris` → `u8[ne]`, `off_edge_mask` → `u8[ne]`).
+- **Still open:** exact bit meanings of `NavMeshTri::flags` and the quadtree split axes/edge mask semantics.

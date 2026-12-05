@@ -9,6 +9,17 @@ use mtr_vm::{HostAction, ScriptWorld, Value, WorldHost};
 
 use crate::{cast, music, scene};
 
+/// Distance between an enemy and Wilbur that counts as touching (`AipLastEnemyCollisionTime`),
+/// in metres. Guess.
+const AI_CONTACT_DISTANCE: f32 = 0.85;
+/// Radius used to push walking enemies out of walls, in metres. Guess.
+const AI_BODY_RADIUS: f32 = 0.45;
+/// Speed at which an enemy above the floor drops onto it, in m/s. Guess.
+const AI_FALL_SPEED: f32 = 9.8;
+/// After an enemy hit, Wilbur can't be hurt again for this long (seconds). His scripts only
+/// call `SetInvulnerable` on respawn, so the game must do this in engine code. Guess.
+const PLAYER_HIT_COOLDOWN: f32 = 1.0;
+
 #[derive(Debug, Clone)]
 pub enum PendingSfx {
     Play {
@@ -48,6 +59,24 @@ pub enum PendingParticle {
     },
     Kill {
         handle: u32,
+    },
+}
+
+pub enum PendingAiAttack {
+    Projectile {
+        owner: u32,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        weapon: String,
+    },
+    Aoe {
+        owner: u32,
+        pos: [f32; 3],
+        radius: f32,
+        damage: f32,
+        hit_reaction: i32,
+        particle: String,
+        sound: String,
     },
 }
 
@@ -105,7 +134,14 @@ pub struct ScriptRuntime {
     pub pending_particles: Vec<PendingParticle>,
     pub pending_cam: Vec<crate::gamecam::CameraEvent>,
     pub pending_cast: Vec<(String, String)>,
+    pub pending_ai_attacks: Vec<PendingAiAttack>,
+    pub pending_spawned_actors: Vec<(u32, String, String, String, [f32; 3], f32)>,
     pending_motions: HashMap<String, (String, f32)>,
+    /// `data/` of the game install, for loading animation scripts.
+    data_dir: PathBuf,
+    /// Per animation script (`.AP` `anim1`, lower-case): action -> the motion its function
+    /// starts (`sx_ops::action_start_motions`). Stands in for running the anim scripts.
+    anim_tables: HashMap<String, HashMap<String, String>>,
     /// What each `pathfollowercam.sx` camera's Init set up (target actor or point, time),
     /// used when it is activated.
     path_cam_setup: HashMap<u32, PathCamSetup>,
@@ -116,6 +152,7 @@ pub struct ScriptRuntime {
     forced_inside: Option<(u32, f32)>,
     logged_once: HashSet<String>,
     triggers_uploaded: bool,
+    collision_world: std::sync::Arc<crate::collide::CollisionWorld>,
 }
 
 fn find_script_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -131,6 +168,18 @@ fn find_script_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn find_cast_mut<'a>(
+    cast: &'a mut [cast::CastMember],
+    handle: u32,
+    name: &str,
+) -> Option<&'a mut cast::CastMember> {
+    if let Some(i) = cast.iter().position(|m| m.actor_handle == Some(handle)) {
+        return Some(&mut cast[i]);
+    }
+    cast.iter_mut()
+        .find(|m| m.actor_handle.is_none() && m.node.eq_ignore_ascii_case(name))
 }
 
 impl ScriptRuntime {
@@ -394,6 +443,36 @@ impl ScriptRuntime {
             .min_by_key(|(r, _)| *r)
             .map(|(_, p)| p)
             .unwrap_or([0.0; 3]);
+        let weapons_path = root.join("data/var/weapons/weapons.lib");
+        if let Ok(bytes) = std::fs::read(&weapons_path) {
+            if let Ok(vl) = mtr_formats::varlib::VarLib::parse(&bytes) {
+                host.weapon_lib = Some(vl);
+            }
+        }
+        for (k, p) in &node_pos {
+            host.named_points.insert(k.clone(), *p);
+        }
+        if let Ok(bytes) = std::fs::read(file) {
+            if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
+                for ch in &dbl.chunks {
+                    if ch.kind == mtr_formats::navmesh::CHUNK_NAVMESH {
+                        if let Ok(nm) = mtr_formats::navmesh::NavMeshChunk::parse(ch.data) {
+                            host.nav_world.chunks.push(nm);
+                        }
+                    }
+                }
+            }
+        }
+        let los_world = std::sync::Arc::new(crate::collide::CollisionWorld::new(
+            &scene.collision_objects,
+        ));
+        let collision_world = los_world.clone();
+        host.set_los_checker(move |from, to| {
+            los_world
+                .ray(glam::Vec3::from(from), glam::Vec3::from(to))
+                .is_none()
+        });
+
         Some(Self {
             world,
             host,
@@ -425,13 +504,18 @@ impl ScriptRuntime {
             pending_particles: Vec::new(),
             pending_cam: Vec::new(),
             pending_cast: Vec::new(),
+            pending_ai_attacks: Vec::new(),
+            pending_spawned_actors: Vec::new(),
             pending_motions: HashMap::new(),
+            data_dir: root.join("data"),
+            anim_tables: HashMap::new(),
             path_cam_setup: HashMap::new(),
             last_general_cam: None,
             last_warp_point: None,
             forced_inside: None,
             logged_once: HashSet::new(),
             triggers_uploaded: false,
+            collision_world,
         })
     }
 
@@ -534,6 +618,7 @@ impl ScriptRuntime {
             }
         }
         let actions = self.host.apply_to_world(&mut self.world);
+        self.step_ai_terrain_collision(dt, player_pos, cast);
         for action in actions {
             match action {
                 HostAction::ActorHidden { actor, hidden } => {
@@ -603,10 +688,7 @@ impl ScriptRuntime {
                             self.dirty_moved_nodes.push(ni);
                             self.dirty_collision = true;
                         }
-                        if let Some(m) = cast
-                            .iter_mut()
-                            .find(|m| m.node.eq_ignore_ascii_case(&a.name))
-                        {
+                        if let Some(m) = find_cast_mut(cast, actor, &a.name) {
                             m.pos = position;
                         }
                     }
@@ -621,10 +703,7 @@ impl ScriptRuntime {
                             self.dirty_moved_nodes.push(ni);
                             self.dirty_collision = true;
                         }
-                        if let Some(m) = cast
-                            .iter_mut()
-                            .find(|m| m.node.eq_ignore_ascii_case(&a.name))
-                        {
+                        if let Some(m) = find_cast_mut(cast, actor, &a.name) {
                             m.facing = rot[1];
                         }
                     }
@@ -716,16 +795,32 @@ impl ScriptRuntime {
                         .get(&actor)
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
+                    // Play the motion the actor's anim script starts for this action, else
+                    // the one registered for it (`RegisterActionAnim`), and let the action run
+                    // for that clip's length.
+                    let motion = self
+                        .anim_motion(actor, &action)
+                        .or_else(|| {
+                            self.host
+                                .actors
+                                .get(&actor)
+                                .and_then(|a| a.action_anims.get(&action.to_ascii_lowercase()))
+                                .map(|(_, m)| m.clone())
+                        })
+                        .unwrap_or_else(|| action.clone());
                     let mut applied = false;
-                    if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&who)) {
-                        if m.set_motion(&action) {
+                    if let Some(m) = find_cast_mut(cast, actor, &who) {
+                        if let Some(secs) = m.clip_seconds(&motion) {
+                            self.host.set_action_length(actor, &action, secs);
+                        }
+                        if m.set_motion(&motion) {
                             m.start_time = Some(self.host.time);
                         }
                         applied = true;
                     }
                     if !applied {
                         self.pending_motions
-                            .insert(who.to_ascii_lowercase(), (action.clone(), self.host.time));
+                            .insert(who.to_ascii_lowercase(), (motion, self.host.time));
                     }
                     self.log_once(
                         format!("action:{who}:{action}"),
@@ -740,7 +835,10 @@ impl ScriptRuntime {
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
                     let mut applied = false;
-                    if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&who)) {
+                    if let Some(m) = find_cast_mut(cast, actor, &who) {
+                        if let Some(secs) = m.clip_seconds(&motion) {
+                            self.host.set_motion_length(actor, secs);
+                        }
                         if m.set_motion(&motion) {
                             m.start_time = Some(self.host.time);
                             let ml = motion.to_ascii_lowercase();
@@ -943,9 +1041,93 @@ impl ScriptRuntime {
                         axes,
                     });
                 }
+                HostAction::AiWeaponFire {
+                    owner,
+                    origin,
+                    dir,
+                    weapon,
+                } => {
+                    self.pending_ai_attacks.push(PendingAiAttack::Projectile {
+                        owner,
+                        origin,
+                        dir,
+                        weapon,
+                    });
+                }
+                HostAction::AiAoe {
+                    owner,
+                    pos,
+                    radius,
+                    damage,
+                    hit_reaction,
+                    particle,
+                    sound,
+                } => {
+                    self.pending_ai_attacks.push(PendingAiAttack::Aoe {
+                        owner,
+                        pos,
+                        radius,
+                        damage,
+                        hit_reaction,
+                        particle,
+                        sound,
+                    });
+                }
+                HostAction::SpawnScriptActor {
+                    handle,
+                    name,
+                    ai_script,
+                    mdb_path,
+                    pos,
+                    yaw,
+                } => {
+                    self.pending_spawned_actors
+                        .push((handle, name, ai_script, mdb_path, pos, yaw));
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The motion an AI actor's animation script (`.AP` `anim1`) starts for `action`, read
+    /// statically from the script's per-action function. Not used for Wilbur.
+    fn anim_motion(&mut self, actor: u32, action: &str) -> Option<String> {
+        if actor == self.host.avatar_handle {
+            return None;
+        }
+        let anim = self
+            .host
+            .actors
+            .get(&actor)?
+            .params
+            .get("anim1")
+            .map(Value::as_str)?
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if anim.is_empty() {
+            return None;
+        }
+        if !self.anim_tables.contains_key(&anim) {
+            let mut table = HashMap::new();
+            let path = self.data_dir.join(&anim);
+            let path = path
+                .parent()
+                .zip(path.file_name())
+                .and_then(|(dir, f)| find_script_case_insensitive(dir, &f.to_string_lossy()));
+            if let Some(sx) = path
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| SxScript::parse(&b).ok())
+            {
+                for (f, m) in mtr_formats::sx_ops::action_start_motions(&sx) {
+                    table.insert(f.to_ascii_lowercase(), m);
+                }
+            }
+            self.anim_tables.insert(anim.clone(), table);
+        }
+        self.anim_tables
+            .get(&anim)?
+            .get(&action.to_ascii_lowercase())
+            .cloned()
     }
 
     /// Build the camera for an activated `pathfollowercam.sx` actor from its `.AP` keys and
@@ -1002,6 +1184,62 @@ impl ScriptRuntime {
             });
     }
 
+    fn step_ai_terrain_collision(
+        &mut self,
+        dt: f32,
+        player_pos: Option<[f32; 3]>,
+        cast: &mut [cast::CastMember],
+    ) {
+        let av = self.host.avatar_handle;
+        let now = self.host.time;
+        for (&h, actor) in &mut self.host.actors {
+            if h == 0 || h == av || actor.dead || !actor.ai.terrain_collisions {
+                continue;
+            }
+            if !actor.ai.navmesh_active && actor.ai.move_forward_speed.abs() <= 1e-4 {
+                continue;
+            }
+            let pos = glam::Vec3::from(actor.position);
+            let pushed = self
+                .collision_world
+                .push_out(pos + glam::Vec3::Y * 0.5, AI_BODY_RADIUS);
+            let moved_xz = (pushed.x - pos.x).powi(2) + (pushed.z - pos.z).powi(2);
+            if moved_xz > 1e-4 {
+                actor.position[0] = pushed.x;
+                actor.position[2] = pushed.z;
+                actor.ai.last_collision_time = now;
+            }
+            if let Some((fy, _)) =
+                self.collision_world
+                    .floor(glam::Vec3::from(actor.position), 1.2, 2.5)
+            {
+                if actor.position[1] > fy + 0.05 {
+                    actor.position[1] = (actor.position[1] - AI_FALL_SPEED * dt).max(fy);
+                } else {
+                    actor.position[1] = fy;
+                }
+            }
+            if let Some(ppos) = player_pos {
+                let dx = actor.position[0] - ppos[0];
+                let dy = actor.position[1] - ppos[1];
+                let dz = actor.position[2] - ppos[2];
+                let touching =
+                    dx * dx + dy * dy + dz * dz < AI_CONTACT_DISTANCE * AI_CONTACT_DISTANCE;
+                // Count a touch once, when it starts. Scripts treat every change of
+                // `AipLastEnemyCollisionTime` as a new collision: stamping it on every frame of
+                // overlap made the ant restart its charge (or re-hit with `antsidespin`) every frame.
+                if touching && !actor.ai.touching_enemy {
+                    actor.ai.last_enemy_collision_time = now;
+                    actor.ai.last_collision_time = now;
+                }
+                actor.ai.touching_enemy = touching;
+            }
+            if let Some(m) = find_cast_mut(cast, h, &actor.name) {
+                m.pos = actor.position;
+            }
+        }
+    }
+
     fn log_once(&mut self, key: String, msg: String) {
         if self.logged_once.insert(key) {
             self.actions_logged += 1;
@@ -1031,10 +1269,60 @@ impl ScriptRuntime {
         scene: &scene::Scene,
         cast: &mut Vec<cast::CastMember>,
     ) -> bool {
-        if self.pending_cast.is_empty() {
-            return false;
-        }
         let mut added = false;
+        if !self.pending_spawned_actors.is_empty() {
+            let scripts_dir = root.join("data/scripts");
+            let spawned = std::mem::take(&mut self.pending_spawned_actors);
+            for (handle, name, ai_script, mdb_path, pos, yaw) in spawned {
+                let ai_file = Path::new(&ai_script.replace('\\', "/"))
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ai_script.clone());
+                if let Some(p) = find_script_case_insensitive(&scripts_dir, &ai_file) {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if let Ok(sx) = SxScript::parse(&bytes) {
+                            self.world.spawn_with_handle(handle, &name, &sx);
+                            if let Some(inst) = self.world.instances.last_mut() {
+                                let _ = inst.step(0.0, 4096, &mut self.host);
+                            }
+                        }
+                    }
+                }
+                let already_in_cast = cast.iter().any(|m| {
+                    m.actor_handle == Some(handle)
+                        || (m.actor_handle.is_none() && m.node.eq_ignore_ascii_case(&name))
+                });
+                if !mdb_path.is_empty() && !already_in_cast {
+                    let norm_mdb = mdb_path.replace('\\', "/");
+                    let model_param = self
+                        .host
+                        .actors
+                        .get(&handle)
+                        .and_then(|a| a.params.get("model_name"))
+                        .map(Value::as_str)
+                        .unwrap_or_default()
+                        .replace('\\', "/");
+                    let model_path = if !model_param.is_empty() {
+                        model_param
+                    } else {
+                        Path::new(&norm_mdb)
+                            .with_extension("dbl")
+                            .to_string_lossy()
+                            .to_string()
+                    };
+                    if let Some(mut member) =
+                        cast::load_prop_member(root, &name, &model_path, &norm_mdb, pos, yaw)
+                    {
+                        member.actor_handle = Some(handle);
+                        cast.push(member);
+                        added = true;
+                    }
+                }
+            }
+        }
+        if self.pending_cast.is_empty() {
+            return added;
+        }
         for (who, mdb_path) in self.pending_cast.drain(..) {
             if cast.iter().any(|m| m.node.eq_ignore_ascii_case(&who)) {
                 continue;
@@ -1533,8 +1821,24 @@ impl ScriptRuntime {
             }
         }
         let mut out = Vec::new();
+        if let Some(av) = self.host.actors.get(&self.host.avatar_handle) {
+            if !av.dead {
+                out.push(crate::combat::HitTarget {
+                    handle: self.host.avatar_handle,
+                    pos: glam::Vec3::from(av.position),
+                    radius: 0.55,
+                    bounds: None,
+                    priority: 0,
+                });
+            }
+        }
         for (&handle, actor) in &self.host.actors {
-            if handle == 0 || handle == self.host.avatar_handle || actor.dead || !actor.active {
+            if handle == 0
+                || handle == self.host.avatar_handle
+                || actor.dead
+                || !actor.active
+                || actor.health <= 0.0
+            {
                 continue;
             }
             // `.AP` gives propTargetable as "True"/"TRUE"/"False"; scripts turn it off with
@@ -1569,11 +1873,17 @@ impl ScriptRuntime {
                         .find(|tb| tb.handle == handle)
                         .map(|tb| (glam::Vec3::from(tb.min), glam::Vec3::from(tb.max)))
                 });
+            let priority = actor
+                .params
+                .get("proptargetablepriority")
+                .map(mtr_vm::Value::as_i32)
+                .unwrap_or(0);
             out.push(crate::combat::HitTarget {
                 handle,
                 pos,
                 radius: 0.75,
                 bounds,
+                priority,
             });
         }
         out
@@ -1620,19 +1930,37 @@ impl ScriptRuntime {
                         Value::Int(id),
                     );
                     if *damage > 0.0 {
+                        let mut died = false;
+                        let mut hp_now = None;
                         if let Some(a) = self.host.actors.get_mut(target) {
                             if a.invulnerable_timer <= 0.0 && !a.dead {
                                 let was_alive = a.health > 0.0;
                                 a.health = (a.health - *damage).max(0.0);
+                                if *target == avatar && *four_cc == "ai" {
+                                    a.invulnerable_timer = PLAYER_HIT_COOLDOWN;
+                                }
+                                hp_now = Some((a.health, a.max_health));
                                 if was_alive && a.health <= 0.0 {
-                                    self.world.send_to_actor(
-                                        *target,
-                                        avatar,
-                                        "ManDown".into(),
-                                        Value::Handle(avatar),
-                                    );
+                                    died = true;
                                 }
                             }
+                        }
+                        if *target == avatar {
+                            if let Some((hp, max_hp)) = hp_now {
+                                self.player_health = hp;
+                                self.player_max_health = max_hp;
+                                println!("scripts: Wilbur HP {hp:.0}/{max_hp:.0}");
+                            }
+                            if died {
+                                self.kill_avatar();
+                            }
+                        } else if died {
+                            self.world.send_to_actor(
+                                *target,
+                                avatar,
+                                "ManDown".into(),
+                                Value::Handle(avatar),
+                            );
                         }
                     }
                     if !particle.is_empty() {
@@ -1679,13 +2007,38 @@ impl ScriptRuntime {
                         .get(target)
                         .map(|a| a.name.as_str())
                         .unwrap_or("?");
-                    println!("combat: {msg} -> {name} (#{target})");
-                    self.world.send_to_actor(
-                        *target,
-                        avatar,
-                        (*msg).to_string(),
-                        Value::Handle(avatar),
-                    );
+                    let handles_disa = self
+                        .world
+                        .instances
+                        .iter()
+                        .any(|i| i.self_handle == *target && i.handles_message(msg));
+                    if handles_disa {
+                        println!("combat: {msg} -> {name} (#{target})");
+                        self.world.send_to_actor(
+                            *target,
+                            avatar,
+                            (*msg).to_string(),
+                            Value::Handle(avatar),
+                        );
+                    } else {
+                        println!("combat: MunitionImpactActor(disa) -> {name} (#{target}) dmg=10");
+                        let id =
+                            self.host
+                                .record_munition_impact(mtr_vm::world_host::MunitionImpact {
+                                    four_cc: "disa".into(),
+                                    point: point.to_array(),
+                                    from_dir: [0.0, 0.0, 1.0],
+                                    damage: 10.0,
+                                    hit_reaction: 0,
+                                    sender: avatar,
+                                });
+                        self.world.send_to_actor(
+                            *target,
+                            avatar,
+                            "MunitionImpactActor".into(),
+                            Value::Int(id),
+                        );
+                    }
                     if !particle.is_empty() {
                         self.pending_particles.push(PendingParticle::SpawnEffect {
                             name: (*particle).to_string(),
@@ -1698,6 +2051,69 @@ impl ScriptRuntime {
                             pos: Some(point.to_array()),
                         });
                     }
+                }
+            }
+        }
+    }
+
+    /// Drains queued enemy `Aiw*` attacks into `CombatSystem` using `weapons.lib` tuning.
+    pub fn drain_ai_attacks(&mut self, combat: &mut crate::combat::CombatSystem) {
+        let av = self.host.avatar_handle;
+        for atk in self.pending_ai_attacks.drain(..) {
+            match atk {
+                PendingAiAttack::Projectile {
+                    owner,
+                    origin,
+                    dir,
+                    weapon,
+                } => {
+                    let spec = self
+                        .host
+                        .weapon_lib
+                        .as_ref()
+                        .and_then(|vl| vl.lookup_weapon(&weapon));
+                    // Fallbacks (guesses) for weapons without a weapons.lib record.
+                    let speed = spec.as_ref().map(|s| s.speed).unwrap_or(15.0);
+                    let fuse = spec.as_ref().map(|s| s.fuse).unwrap_or(2.0);
+                    let dmg = spec.as_ref().map(|s| s.damage).unwrap_or(25.0);
+                    let react = spec.as_ref().map(|s| s.hit_reaction).unwrap_or(0);
+                    let part = spec
+                        .as_ref()
+                        .map(|s| s.particle.clone())
+                        .unwrap_or_default();
+                    let snd = spec.as_ref().map(|s| s.sound.clone()).unwrap_or_default();
+                    combat.fire_enemy_projectile(
+                        owner,
+                        Some(av),
+                        glam::Vec3::from(origin),
+                        glam::Vec3::from(dir),
+                        speed,
+                        fuse,
+                        dmg,
+                        react,
+                        part,
+                        snd,
+                    );
+                }
+                PendingAiAttack::Aoe {
+                    owner,
+                    pos,
+                    radius,
+                    damage,
+                    hit_reaction,
+                    particle,
+                    sound,
+                } => {
+                    combat.fire_enemy_aoe(
+                        owner,
+                        Some(av),
+                        glam::Vec3::from(pos),
+                        radius,
+                        damage,
+                        hit_reaction,
+                        particle,
+                        sound,
+                    );
                 }
             }
         }

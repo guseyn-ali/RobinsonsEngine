@@ -429,6 +429,60 @@ impl VarLib {
         }
         out
     }
+
+    /// Looks up any weapon or area-of-effect record by `name` (case-insensitive) for enemy `Aiw*`.
+    pub fn lookup_weapon(&self, name: &str) -> Option<AiWeaponSpec> {
+        let rec = self
+            .records
+            .iter()
+            .find(|r| r.get_str("name").is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+        let proj_name = rec.get_str("projectile").unwrap_or("");
+        let proj = (!proj_name.is_empty())
+            .then(|| {
+                self.records
+                    .iter()
+                    .find(|p| p.get_str("name").is_some_and(|n| n.eq_ignore_ascii_case(proj_name)))
+            })
+            .flatten()
+            .unwrap_or(rec);
+        // Defaults for missing keys (fuse 2 s, damage 25, rate of fire 0.75 s) are guesses.
+        Some(AiWeaponSpec {
+            name: name.to_owned(),
+            speed: proj.get_f32("launchSpeed").unwrap_or(0.0),
+            fuse: proj
+                .get_f32("fuse")
+                .or_else(|| proj.get_f32("duration"))
+                .unwrap_or(2.0),
+            damage: proj.get_f32("damage").unwrap_or(25.0),
+            radius: proj.get_f32("damageRadius").unwrap_or(0.0),
+            rate_of_fire: rec.get_f32("rateOfFire").unwrap_or(0.75).max(0.1),
+            hit_reaction: proj.get_i32("hitReaction").unwrap_or(0),
+            sound: rec
+                .get_str("fireSound")
+                .or_else(|| proj.get_str("collideOverrideSound"))
+                .unwrap_or("")
+                .to_owned(),
+            particle: proj
+                .get_str("collideOverrideParticle")
+                .or_else(|| proj.get_str("liveParticleEmitter"))
+                .unwrap_or("")
+                .to_owned(),
+        })
+    }
+}
+
+/// Weapon or AOE parameters extracted from `weapons.lib` for AI `Aiw*` natives.
+#[derive(Debug, Clone)]
+pub struct AiWeaponSpec {
+    pub name: String,
+    pub speed: f32,
+    pub fuse: f32,
+    pub damage: f32,
+    pub radius: f32,
+    pub rate_of_fire: f32,
+    pub hit_reaction: i32,
+    pub sound: String,
+    pub particle: String,
 }
 
 /// Typed player gadget/weapon definition extracted from `weapons.lib`.

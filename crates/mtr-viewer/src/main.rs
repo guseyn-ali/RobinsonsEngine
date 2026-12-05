@@ -113,6 +113,9 @@ struct Cli {
     /// Write per-frame player state, motion, position and velocity to a plain-text file
     #[arg(long)]
     trace_player: Option<PathBuf>,
+    /// Print AI actor state, position, perception, and HP over time (substring match)
+    #[arg(long)]
+    ai_trace: Option<String>,
     /// Let Wilbur grab ledges and climb on any wall, not only `climbable`-tagged ones
     #[arg(long)]
     grab_anywhere: bool,
@@ -379,6 +382,33 @@ fn campath_debug_lines(dbl_path: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
                         segs.push((prev, cur, color));
                         prev = cur;
                     }
+                }
+            }
+        }
+    }
+    segs
+}
+
+fn navmesh_debug_lines(file: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
+    let Ok(bytes) = std::fs::read(file) else {
+        return Vec::new();
+    };
+    let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) else {
+        return Vec::new();
+    };
+    let color = [0.2, 1.0, 0.35, 1.0];
+    let mut segs = Vec::new();
+    for ch in &dbl.chunks {
+        if ch.kind == mtr_formats::navmesh::CHUNK_NAVMESH {
+            if let Ok(nm) = mtr_formats::navmesh::NavMeshChunk::parse(ch.data) {
+                let lift = |p: [f32; 3]| [p[0], p[1] + 0.04, p[2]];
+                for tri in &nm.tris {
+                    let a = lift(nm.verts[tri.verts[0] as usize]);
+                    let b = lift(nm.verts[tri.verts[1] as usize]);
+                    let c = lift(nm.verts[tri.verts[2] as usize]);
+                    segs.push((a, b, color));
+                    segs.push((b, c, color));
+                    segs.push((c, a, color));
                 }
             }
         }
@@ -1176,6 +1206,9 @@ fn screenshot(
                     .is_some_and(|s| s.host.game_state.cball_upgraded);
                 combat.fire_aimed(fire, owner, upgraded, &targets, &p.world, p.player.target_locked);
             }
+            if let Some(s) = scripts.as_mut() {
+                s.drain_ai_attacks(&mut combat);
+            }
             let hits = combat.step(dt, &p.world, &targets);
             if !hits.is_empty() {
                 if let Some(s) = scripts.as_mut() {
@@ -1217,6 +1250,11 @@ fn screenshot(
             }
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
+                if let Some(root) = music::game_root(&cli.file) {
+                    if s.take_new_cast(&root, scene, cast) {
+                        upload_movers(&mut r, cast, &pickups);
+                    }
+                }
                 if cut_player.is_none() {
                     if let Some(spec) = s.pending_cutscene.take() {
                         cut_player = start_script_cutscene(
@@ -1238,6 +1276,32 @@ fn screenshot(
                     p.player.pos = glam::Vec3::from(respawn);
                     p.player.vel_y = 0.0;
                     p.player.settle(&p.world);
+                }
+                if let Some(filter) = &cli.ai_trace {
+                    if step_idx % 15 == 0 {
+                        let fl = filter.to_ascii_lowercase();
+                        for (&h, a) in &s.host.actors {
+                            if a.name.to_ascii_lowercase().contains(&fl) {
+                                println!(
+                                    "ai-trace t={:.2}s {} (#{}): state={:?} pos=[{:.2},{:.2},{:.2}] hp={:.0}/{:.0} dead={} insight={} alert={} fwd={:.2} rounds={}",
+                                    t,
+                                    a.name,
+                                    h,
+                                    a.ai.spy_text,
+                                    a.position[0],
+                                    a.position[1],
+                                    a.position[2],
+                                    a.health,
+                                    a.max_health,
+                                    a.dead,
+                                    a.ai.in_sight,
+                                    a.ai.alert,
+                                    a.ai.move_forward_speed,
+                                    a.ai.fire_rounds,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             if let Some(g) = gc.as_mut() {
@@ -1309,6 +1373,8 @@ fn screenshot(
         if cli.collision {
             r.add_debug_volumes(&sfx.emitter_debug_boxes());
             r.add_debug_lines(&campath_debug_lines(&cli.file));
+        r.add_debug_lines(&navmesh_debug_lines(&cli.file));
+            r.add_debug_lines(&navmesh_debug_lines(&cli.file));
         }
         drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
@@ -1326,6 +1392,7 @@ fn screenshot(
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         r.add_debug_volumes(&sfx.emitter_debug_boxes());
         r.add_debug_lines(&campath_debug_lines(&cli.file));
+        r.add_debug_lines(&navmesh_debug_lines(&cli.file));
     }
     if let (Some(p), true) = (play.as_ref(), cut_player.is_some()) {
         r.update_actor_vertices(&vec![Vec::new(); p.actor().batches.len()]);
@@ -1559,6 +1626,7 @@ impl ApplicationHandler for App {
         renderer.show_collision_tags = self.cli.collision_tags;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
+        renderer.add_debug_lines(&navmesh_debug_lines(&self.cli.file));
         if !self.cli.no_particles {
             self.particles
                 .load_level(&self.cli.file, &self.scene, &mut renderer);
@@ -1842,6 +1910,8 @@ impl ApplicationHandler for App {
                                     .add_debug_volumes(&self.sfx.emitter_debug_boxes());
                                 s.renderer
                                     .add_debug_lines(&campath_debug_lines(&self.cli.file));
+                                s.renderer
+                                    .add_debug_lines(&navmesh_debug_lines(&self.cli.file));
                                 if !self.cli.no_particles {
                                     self.particles.load_level(
                                         &self.cli.file,
@@ -1929,6 +1999,9 @@ impl ApplicationHandler for App {
                                 &p.world,
                                 p.player.target_locked,
                             );
+                        }
+                        if let Some(sc) = self.scripts.as_mut() {
+                            sc.drain_ai_attacks(&mut self.combat);
                         }
                         let hits = self.combat.step(dt, &p.world, &targets);
                         if !hits.is_empty() {
