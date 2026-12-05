@@ -40,6 +40,7 @@ pub struct ActorState {
     pub active: bool,
     pub current_action: Option<String>,
     pub current_motion: Option<String>,
+    pub action_start_time: f32,
     pub params: BTreeMap<String, Value>,
     pub move_target: Option<([f32; 3], [f32; 3], f32, f32)>,
     pub vel: [f32; 3],
@@ -97,6 +98,7 @@ pub struct AiState {
     pub weapon_target_actor: Option<u32>,
     pub weapon_target_offset: [f32; 3],
     pub weapon_target_pos: Option<[f32; 3]>,
+    pub spy_text: String,
 }
 
 impl Default for AiState {
@@ -138,6 +140,7 @@ impl Default for AiState {
             weapon_target_actor: None,
             weapon_target_offset: [0.0; 3],
             weapon_target_pos: None,
+            spy_text: String::new(),
         }
     }
 }
@@ -165,6 +168,7 @@ impl ActorState {
             active: true,
             current_action: None,
             current_motion: None,
+            action_start_time: 0.0,
             params: BTreeMap::new(),
             move_target: None,
             vel: [0.0; 3],
@@ -1252,7 +1256,44 @@ impl WorldHost {
                 self.exec_command(owner, trig, cmd);
             }
         }
+        let pre_positions: BTreeMap<u32, [f32; 3]> =
+            self.actors.iter().map(|(&h, a)| (h, a.position)).collect();
         for (&handle, actor) in &mut self.actors {
+            if actor.ai.navmesh_active && !actor.dead {
+                let goal = actor
+                    .ai
+                    .nav_target_actor
+                    .and_then(|h| pre_positions.get(&h).copied())
+                    .or(actor.ai.nav_target);
+                if let Some(goal) = goal {
+                    let gdx = goal[0] - actor.position[0];
+                    let gdz = goal[2] - actor.position[2];
+                    if (gdx * gdx + gdz * gdz).sqrt() > actor.ai.goal_range {
+                        let wp = self
+                            .nav_world
+                            .next_waypoint(actor.position, goal, actor.ai.waypoint_range)
+                            .unwrap_or([goal[0], goal[2]]);
+                        let dx = wp[0] - actor.position[0];
+                        let dz = wp[1] - actor.position[2];
+                        let dist = (dx * dx + dz * dz).sqrt();
+                        if dist > 1e-3 {
+                            let target_yaw = dx.atan2(dz);
+                            let cur_yaw = actor.facing[0].atan2(actor.facing[2]);
+                            let diff = (target_yaw - cur_yaw + std::f32::consts::PI)
+                                .rem_euclid(std::f32::consts::TAU)
+                                - std::f32::consts::PI;
+                            let max_turn = actor.ai.turn_speed.max(1.0) * dt;
+                            let new_yaw = cur_yaw + diff.clamp(-max_turn, max_turn);
+                            actor.facing = [new_yaw.sin(), 0.0, new_yaw.cos()];
+                            actor.rot[1] = new_yaw - actor.base_yaw;
+                            self.pending_actions.push(HostAction::ActorRotated {
+                                actor: handle,
+                                rot: actor.rot,
+                            });
+                        }
+                    }
+                }
+            }
             if actor.vel[0].abs() > 1e-5
                 || actor.vel[1].abs() > 1e-5
                 || actor.vel[2].abs() > 1e-5
@@ -1428,11 +1469,15 @@ impl WorldHost {
                 pf.distance += speed * dt;
                 // A periodic (closed) path loops; an open one stops at its ends. Looping is our
                 // reading of the closed flag, not something the data states.
+                let reached_end = !sp.is_periodic() && pf.distance >= len;
                 pf.distance = if sp.is_periodic() {
                     pf.distance.rem_euclid(len)
                 } else {
                     pf.distance.clamp(0.0, len)
                 };
+                if reached_end {
+                    pf.running = false;
+                }
                 let t = sp.t_from_distance(pf.distance);
                 let pos = sp.eval(t);
                 if let Some(a) = self.actors.get_mut(&handle) {
@@ -2286,6 +2331,51 @@ impl Host for WorldHost {
                         actor: h,
                         position: pos,
                     });
+                }
+                Vec::new()
+            }
+            "AttachComponent" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let comp = args.get(1).map(Value::as_str).unwrap_or_default();
+                if comp.eq_ignore_ascii_case("PathFollower") {
+                    let (pname, speed) = self
+                        .actors
+                        .get(&h)
+                        .map(|a| {
+                            let p = a
+                                .params
+                                .get("orien_path")
+                                .or_else(|| a.params.get("path_name"))
+                                .map(Value::as_str)
+                                .unwrap_or_default();
+                            let s = a
+                                .params
+                                .get("path_target_speed")
+                                .map(Value::as_f32)
+                                .filter(|&v| v > 0.0)
+                                .unwrap_or(5.0);
+                            (p, s)
+                        })
+                        .unwrap_or_default();
+                    if !pname.is_empty() {
+                        if let Some(idx) = self
+                            .paths
+                            .iter()
+                            .position(|p| p.name.eq_ignore_ascii_case(&pname))
+                        {
+                            let pf = self.path_followers.entry(h).or_default();
+                            if pf.path_handle == 0 {
+                                pf.path_handle = idx as u32 + 1;
+                            }
+                            if pf.target_speed <= 0.0 {
+                                pf.target_speed = speed;
+                            }
+                            if pf.current_speed <= 0.0 {
+                                pf.current_speed = speed;
+                            }
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -3507,6 +3597,18 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
+            "AimSetAiSpyText" | "AimSetAiSpySubText" => {
+                self.record_call(name, ImplKind::Real);
+                let txt = args.first().map(Value::as_str).unwrap_or_default();
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    if name == "AimSetAiSpyText" {
+                        a.ai.spy_text = txt;
+                    } else if !txt.is_empty() {
+                        a.ai.spy_text = format!("{} ({txt})", a.ai.spy_text);
+                    }
+                }
+                Vec::new()
+            }
             "VectorList_Create" => {
                 self.record_call(name, ImplKind::Real);
                 let id = self.next_vector_list;
@@ -3696,9 +3798,21 @@ impl Host for WorldHost {
                 let h = self.spawn_from_prefix(spawner_h, &prefix, pos, yaw, &inst_name);
                 vec![Value::Handle(h)]
             }
-            "ActorCreateFromParameterSetWithScale" | "ActorCreateFromParameterSet" => {
-                self.record_call(name, ImplKind::Stub);
-                vec![Value::Handle(0)]
+            "ActorCreateFromParameterSetWithScale" => {
+                self.record_call(name, ImplKind::Real);
+                let pos = read_vec3(args, 2);
+                let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
+                let inst_name = args.get(9).map(Value::as_str).unwrap_or_default();
+                let h = self.spawn_from_prefix(caller, "st1/", pos, yaw, &inst_name);
+                vec![Value::Handle(h)]
+            }
+            "ActorCreateFromParameterSet" => {
+                self.record_call(name, ImplKind::Real);
+                let pos = read_vec3(args, 2);
+                let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
+                let inst_name = args.get(6).map(Value::as_str).unwrap_or_default();
+                let h = self.spawn_from_prefix(caller, "st1/", pos, yaw, &inst_name);
+                vec![Value::Handle(h)]
             }
             "ActorIsHidden" => {
                 self.record_call(name, ImplKind::Real);
@@ -4175,6 +4289,7 @@ impl Host for WorldHost {
                 };
                 if let Some(a) = self.actors.get_mut(&actor) {
                     a.current_action = Some(action.clone());
+                    a.action_start_time = self.time;
                 }
                 self.pending_actions
                     .push(HostAction::StartAction { actor, action });
@@ -4189,6 +4304,15 @@ impl Host for WorldHost {
                     .and_then(|a| a.current_action.clone())
                     .unwrap_or_default();
                 vec![Value::Str(action)]
+            }
+            "AnimFrame" => {
+                self.record_call(name, ImplKind::Real);
+                let frame = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| ((self.time - a.action_start_time).max(0.0) * 30.0) as i32)
+                    .unwrap_or(0);
+                vec![Value::Int(frame)]
             }
             "StartMotion" => {
                 self.record_call(name, ImplKind::Real);

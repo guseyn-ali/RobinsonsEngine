@@ -154,6 +154,18 @@ fn find_script_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+fn find_cast_mut<'a>(
+    cast: &'a mut [cast::CastMember],
+    handle: u32,
+    name: &str,
+) -> Option<&'a mut cast::CastMember> {
+    if let Some(i) = cast.iter().position(|m| m.actor_handle == Some(handle)) {
+        return Some(&mut cast[i]);
+    }
+    cast.iter_mut()
+        .find(|m| m.actor_handle.is_none() && m.node.eq_ignore_ascii_case(name))
+}
+
 impl ScriptRuntime {
     /// Loads `<level>.sx`, `avatars/wilbur.sx`, and every `<level>.AP` `ai=` script + parameters.
     pub fn load_level(
@@ -657,10 +669,7 @@ impl ScriptRuntime {
                             self.dirty_moved_nodes.push(ni);
                             self.dirty_collision = true;
                         }
-                        if let Some(m) = cast
-                            .iter_mut()
-                            .find(|m| m.node.eq_ignore_ascii_case(&a.name))
-                        {
+                        if let Some(m) = find_cast_mut(cast, actor, &a.name) {
                             m.pos = position;
                         }
                     }
@@ -675,10 +684,7 @@ impl ScriptRuntime {
                             self.dirty_moved_nodes.push(ni);
                             self.dirty_collision = true;
                         }
-                        if let Some(m) = cast
-                            .iter_mut()
-                            .find(|m| m.node.eq_ignore_ascii_case(&a.name))
-                        {
+                        if let Some(m) = find_cast_mut(cast, actor, &a.name) {
                             m.facing = rot[1];
                         }
                     }
@@ -771,7 +777,7 @@ impl ScriptRuntime {
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
                     let mut applied = false;
-                    if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&who)) {
+                    if let Some(m) = find_cast_mut(cast, actor, &who) {
                         if m.set_motion(&action) {
                             m.start_time = Some(self.host.time);
                         }
@@ -794,7 +800,7 @@ impl ScriptRuntime {
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
                     let mut applied = false;
-                    if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&who)) {
+                    if let Some(m) = find_cast_mut(cast, actor, &who) {
                         if m.set_motion(&motion) {
                             m.start_time = Some(self.host.time);
                             let ml = motion.to_ascii_lowercase();
@@ -1143,7 +1149,7 @@ impl ScriptRuntime {
                     actor.ai.last_collision_time = now;
                 }
             }
-            if let Some(m) = cast.iter_mut().find(|m| m.node.eq_ignore_ascii_case(&actor.name)) {
+            if let Some(m) = find_cast_mut(cast, h, &actor.name) {
                 m.pos = actor.position;
             }
         }
@@ -1197,15 +1203,32 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                if !mdb_path.is_empty() && !cast.iter().any(|m| m.node.eq_ignore_ascii_case(&name)) {
+                let already_in_cast = cast.iter().any(|m| {
+                    m.actor_handle == Some(handle)
+                        || (m.actor_handle.is_none() && m.node.eq_ignore_ascii_case(&name))
+                });
+                if !mdb_path.is_empty() && !already_in_cast {
                     let norm_mdb = mdb_path.replace('\\', "/");
-                    let model_path = Path::new(&norm_mdb)
-                        .with_extension("dbl")
-                        .to_string_lossy()
-                        .to_string();
-                    if let Some(member) =
+                    let model_param = self
+                        .host
+                        .actors
+                        .get(&handle)
+                        .and_then(|a| a.params.get("model_name"))
+                        .map(Value::as_str)
+                        .unwrap_or_default()
+                        .replace('\\', "/");
+                    let model_path = if !model_param.is_empty() {
+                        model_param
+                    } else {
+                        Path::new(&norm_mdb)
+                            .with_extension("dbl")
+                            .to_string_lossy()
+                            .to_string()
+                    };
+                    if let Some(mut member) =
                         cast::load_prop_member(root, &name, &model_path, &norm_mdb, pos, yaw)
                     {
+                        member.actor_handle = Some(handle);
                         cast.push(member);
                         added = true;
                     }

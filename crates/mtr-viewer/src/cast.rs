@@ -85,6 +85,7 @@ pub struct CastMember {
     pub hidden: bool,
     pub looping: bool,
     pub start_time: Option<f32>,
+    pub actor_handle: Option<u32>,
 }
 
 impl CastMember {
@@ -101,6 +102,7 @@ impl CastMember {
             hidden: false,
             looping: false,
             start_time: None,
+            actor_handle: None,
         }
     }
 
@@ -447,6 +449,7 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
             hidden: false,
             looping: true,
             start_time: None,
+            actor_handle: None,
         });
     }
     (cast, notes)
@@ -499,6 +502,7 @@ pub fn load_prop_member(
         hidden: false,
         looping: false,
         start_time: None,
+        actor_handle: None,
     })
 }
 
