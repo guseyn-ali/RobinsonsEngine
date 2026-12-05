@@ -120,9 +120,15 @@ pub struct AiState {
     /// hoplights, sentries, bugs, bots... Such actors are solid to Wilbur and each other.
     pub has_body: bool,
     pub body_deactive: bool,
-    /// `AibSetDeactive(0)` was called: the engine turns the actor toward its target.
+    /// `AibSetDeactive(0)` was called. Wilbur.exe (`0x537bc0`) only sets `AiBodyControl`'s
+    /// active flag to `arg == 0`; that an active body turns toward the target is our guess.
     pub body_turning: bool,
     pub turn_speed: f32,
+    /// `SimpleGroundController` limits (Wilbur.exe, R1 K4b): the forward and side inputs are
+    /// clamped to ±these; defaults 5 / 5 / 5 from the constructor at `0x5d0dc0`.
+    pub max_forward_speed: f32,
+    pub max_side_speed: f32,
+    pub max_speed: f32,
     pub move_forward_speed: f32,
     pub weapons: Vec<String>,
     pub selected_weapon: Option<String>,
@@ -168,6 +174,9 @@ impl Default for AiState {
             body_deactive: false,
             body_turning: false,
             turn_speed: 6.0, // guessed rad/s
+            max_forward_speed: 5.0,
+            max_side_speed: 5.0,
+            max_speed: 5.0,
             move_forward_speed: 0.0,
             weapons: Vec::new(),
             selected_weapon: None,
@@ -2906,29 +2915,59 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "MoveToPoint" => {
-                // `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed, not a duration.
-                // Scripts pass variables named `speed` (wanderer.sx), `Roam__speed` /
-                // `Scatter__speed` (rat.sx) and `navSpeed` (hoplight.sx, re-issued every frame
-                // while chasing). Read as m/s (unit is a guess); 0 still means "snap".
+                // `MoveToPoint(x, y, z, speed)`. From Wilbur.exe (R1 K4b, `SimpleGroundController`
+                // method `0x5d1a70`): the direction is horizontal (the height difference is
+                // dropped); within 0.5 of the point (d² < 0.25) the speed is scaled by 4·d²; the
+                // speed is a controller input clamped to ±max forward speed (default 5, raised by
+                // `SetGroundMaxForwardSpeed`). The real call sets that frame's input; scripts
+                // re-issue it every frame. Ours starts a move at that speed that carries on until
+                // the next call. Height: the ground controller follows terrain, which we don't
+                // model, so the height is still interpolated toward the point (stand-in).
                 self.record_call(name, ImplKind::Real);
                 let target = read_vec3(args, 0);
                 let speed = args.get(3).map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     let dx = target[0] - a.position[0];
-                    let dy = target[1] - a.position[1];
                     let dz = target[2] - a.position[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    let dur = if speed > 1e-4 { dist / speed } else { 0.0 };
-                    if dur <= 1e-4 {
-                        a.position = target;
-                        a.move_target = None;
-                        self.pending_actions.push(HostAction::ActorMoved {
-                            actor: caller,
-                            position: target,
-                        });
-                    } else {
-                        a.move_target = Some((a.position, target, 0.0, dur));
+                    let d2 = dx * dx + dz * dz;
+                    let mut eff = speed.abs().min(a.ai.max_forward_speed.abs());
+                    if d2 < 0.25 {
+                        eff *= 4.0 * d2;
                     }
+                    let dist = d2.sqrt();
+                    // Speed 0 is a zero input: the actor stops (before K4b we snapped to the point).
+                    if dist <= 1e-3 || eff <= 1e-6 {
+                        a.move_target = None;
+                    } else {
+                        a.move_target = Some((a.position, target, 0.0, dist / eff));
+                    }
+                }
+                Vec::new()
+            }
+            "SetGroundMaxForwardSpeed" | "SetGroundMaxSideSpeed" | "SetGroundMaxSpeed" => {
+                // `(actor, v)`: forward range (axis 1), side range (axis 0), and the scalar cap at
+                // `+0x60` of the `SimpleGroundController` (Wilbur.exe `0x5d0b60`/`0x5d0b90`/`0x5d0bf0`).
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let v = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    match name {
+                        "SetGroundMaxForwardSpeed" => a.ai.max_forward_speed = v,
+                        "SetGroundMaxSideSpeed" => a.ai.max_side_speed = v,
+                        _ => a.ai.max_speed = v,
+                    }
+                }
+                Vec::new()
+            }
+            "SetGroundMaxSpeeds" => {
+                // `(actor, forward, side, max)` (Wilbur.exe `0x5d0c10`).
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.max_forward_speed = f(1);
+                    a.ai.max_side_speed = f(2);
+                    a.ai.max_speed = f(3);
                 }
                 Vec::new()
             }
@@ -3522,6 +3561,8 @@ impl Host for WorldHost {
             "AipGetAtLeastOneStimulis" => {
                 self.record_call(name, ImplKind::Real);
                 let stim = self.actors.get(&caller).is_some_and(|a| {
+                    // Wilbur.exe (`0x54a300`): 1 when one of two `AiPerception` floats (+0x12c,
+                    // +0x130) is non-zero and an int at +0x204 is 0; their meaning is unknown.
                     a.ai.in_sight
                         // Guess: a sighting counts as a stimulus for 2 s.
                         || (a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= 2.0)
@@ -3756,8 +3797,10 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "SetGroundMaxTurnSpeed" => {
-                // `SetGroundMaxTurnSpeed(actor, speed)`: scripts pass 1, 3, 5 or 10.
-                // Read as rad/s, the turn rate of the `Aib` body turning below (unit is a guess).
+                // `SetGroundMaxTurnSpeed(actor, speed)`: scripts pass 1, 3, 5, 8, 10 or 1000.
+                // In Wilbur.exe (`0x5d0bc0`) it sets the clamp range ±speed of the ground
+                // controller's turn input (axis 3, default ±1200). We use it as the turn rate in
+                // rad/s of the `Aib` body turning below: the unit is still a guess.
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let spd = args.get(1).map(Value::as_f32).unwrap_or(0.0);
@@ -4743,13 +4786,14 @@ impl Host for WorldHost {
                 vec![Value::Str(action)]
             }
             "AnimFrame" => {
-                // Frames since the current action started, at 30 fps (guess; the clip data's
-                // own frame rate is not decoded). hoplight.sx swing windows reach frame 26.
+                // `AnimFrame(layer)`. Wilbur.exe (`0x677100`): the layer's time × 30 + 0.5,
+                // truncated, so 30 fps rounded to the nearest frame. We use the time since the
+                // current action started for every layer (layers aren't modelled).
                 self.record_call(name, ImplKind::Real);
                 let frame = self
                     .actors
                     .get(&caller)
-                    .map(|a| ((self.time - a.action_start_time).max(0.0) * 30.0) as i32)
+                    .map(|a| ((self.time - a.action_start_time).max(0.0) * 30.0 + 0.5) as i32)
                     .unwrap_or(0);
                 vec![Value::Int(frame)]
             }
@@ -6275,5 +6319,38 @@ mod tests {
         }
         let f = host.actors[&2].facing;
         assert!((f[0] - 1.0).abs() < 1e-3 && f[2].abs() < 1e-3);
+    }
+
+    #[test]
+    fn move_to_point_follows_the_ground_controller() {
+        // Wilbur.exe 0x5d1a70: speed clamped to the max forward speed (default 5), scaled by
+        // 4·d² within 0.5 of the point; speed 0 doesn't move.
+        let mv = |host: &mut WorldHost, x: f32, speed: f32| {
+            let args = [x, 0.0, 0.0, speed].map(Value::Float);
+            host.call_native(2, "MoveToPoint", &args, &signature("MoveToPoint", -4))
+                .unwrap();
+        };
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Rat", [0.0; 3]);
+        mv(&mut host, 100.0, 20.0);
+        host.advance(1.0);
+        assert!((host.actors[&2].position[0] - 5.0).abs() < 1e-3);
+        host.call_native(
+            2,
+            "SetGroundMaxForwardSpeed",
+            &[Value::Handle(2), Value::Float(1000.0)],
+            &signature("SetGroundMaxForwardSpeed", -2),
+        )
+        .unwrap();
+        mv(&mut host, 100.0, 20.0);
+        host.advance(1.0);
+        assert!((host.actors[&2].position[0] - 25.0).abs() < 1e-3);
+        // 0.25 from the point at speed 2: 2 * 4 * 0.0625 = 0.5 per second.
+        mv(&mut host, 25.25, 2.0);
+        host.advance(0.1);
+        assert!((host.actors[&2].position[0] - 25.05).abs() < 1e-3);
+        mv(&mut host, 0.0, 0.0);
+        host.advance(1.0);
+        assert!((host.actors[&2].position[0] - 25.05).abs() < 1e-3);
     }
 }

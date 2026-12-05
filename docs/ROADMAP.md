@@ -410,8 +410,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - K3: 1,222 natives with handler addresses. 837 of the 840 that scripts call are
     registered. Pop/push counts were compared with our `signature()`: 470 agree, 159 agree on
     one path, 141 can't be read statically, 67 differ, 3 aren't in the exe.
-- **Next (K4):** VM opcodes from the interpreter loop (`0x57F8A0`), then the open
-  movement, animation, combat and perception guesses.
+  - K4a: all VM opcodes from the interpreter loop (`0x57F8A0`).
+  - K4b (started): `SimpleGroundController` decoded enough for `MoveToPoint` and the
+    `SetGroundMax*` setters; `AibSetDeactive`, `AnimFrame`, `AipGetAtLeastOneStimulis` read.
+- **Next (K4b):** what an active `AiBodyControl` does, `AiPerception` fields, the ground
+  controller's update and turn units, camera/cutscene code.
 
 ### R2: Fix native signatures from the exe table
 - **Status:** done (R2 branch `ai/R2-vm-from-exe`) · **Size:** M · **Depends:** R1 K3

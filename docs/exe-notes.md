@@ -233,6 +233,77 @@ Only an int-tagged variable receiving an int, or a string variable receiving a s
 the value as is. ❓ Where a variable's initial tag comes from (the `0x4C` table, or the first
 value stored) is still open. Our VM stores the value's own type.
 
-## K4b: Movement, animation, combat, perception
+## K4b: Movement, animation, combat, perception 🔍
 
-Not started.
+Started with the natives behind our labelled guesses whose handlers are readable (not routed
+through SecuROM): `MoveToPoint`, `SetGroundMaxTurnSpeed`, `AibSetDeactive`,
+`AipGetAtLeastOneStimulis`, `AnimFrame`, `GetHitReactParameters` (the last one was settled in
+R2). `ArrayCreate` runs through SecuROM.
+
+### How handlers reach components
+
+There is no C++ type information for game classes (only ~65 runtime-library names). Two
+patterns lead from a native to the code that does the work:
+- **By name:** `component = actor.components.find("SimpleGroundController")` (`0x5ad820`,
+  a lookup in `actor+0xd04`). The component's `GetName` method returns the same string, which
+  is how its vtable is found (`SimpleGroundController::GetName` = `0x5d0db0`, in the vtable at
+  `0x6ce9e0`; the constructor at `0x5d0dc0` writes that vtable and the sub-object vtable
+  `0x6ce980` at `+0x14`).
+- **By interface id:** `actor->vtable[0x44](id)` returns an interface pointer. Ids are lazily
+  numbered statics (`if (!id) id = ++counter`, counter at `0x72988c`). `MoveToPoint` asks for
+  id `0x729890`; four classes answer it, among them `SimpleGroundController` (its sub-object at
+  `+0x14`).
+
+### SimpleGroundController ✅ (read from the code; numbers are constants in it)
+
+The controller keeps four input axes, each clamped to a range `±max`:
+
+| Axis | Meaning | Default max | Set by |
+|---|---|---|---|
+| 0 | side | 5 | `SetGroundMaxSideSpeed(actor, v)`, `SetGroundMaxSpeeds` |
+| 1 | forward | 5 | `SetGroundMaxForwardSpeed(actor, v)`, `SetGroundMaxSpeeds` |
+| 2 | ? | 1 | – |
+| 3 | turn | 1200 | `SetGroundMaxTurnSpeed(actor, v)` |
+
+Plus a scalar `max speed` (default 5) set by `SetGroundMaxSpeed(actor, v)`;
+`SetGroundMaxSpeeds(actor, forward, side, max)` sets all three. Other constructor constants
+not yet identified: 4, 0.2, 5, 0.01, −20, and −22 given to another component.
+
+**`MoveToPoint(x, y, z, speed)`** (method `0x5d1a70`, called with flag 0):
+1. `d = point − position`, then the height is dropped (`d.y = 0`).
+2. If `|d|² < 0.25` (within 0.5): `speed *= 4·|d|²`.
+3. If `|speed|` is below a minimum (`+0x68`, default 0) it becomes 0.
+4. The normalised direction is split onto the actor's side and forward axes (matrix rows at
+   `+0x70` and `+0x88`), multiplied by `speed`, and written as that frame's side/forward input,
+   clamped to the ranges above. Some controller flags (`+0x18`, `+0x19`, `+0x1b`) select other
+   branches (turning toward the point, a face-direction call); which actors set them is unknown.
+
+So the speed is a real speed capped by the max forward speed, not a duration; 0 means no
+input. Scripts: the rat uses 1 (roam) and 5 (scatter); the hoplight raises all maxima to 1000
+and ramps `navSpeed` up from 0 every frame.
+
+**Units still open:** the turn axis (scripts pass 1–10 and 1000; the default is 1200, which
+suggests degrees per second, unproven), and whether speeds are metres per second.
+
+### Other handlers ✅
+
+| Native | What the exe does |
+|---|---|
+| `AibSetDeactive(x)` | Sets `AiBodyControl`'s active flag (`+0x1c`) to `x == 0`; when it switches off, it calls a stop method on a sub-object (`0x549170`). What an active body does is not read yet. |
+| `AnimFrame(layer)` | `ftol(layer.time × 30 + 0.5)`, i.e. 30 fps rounded to the nearest frame. Layers are `0x108` bytes apart, time at `+0x1fc`. |
+| `AipGetAtLeastOneStimulis()` | `AiPerception` (by name): 1 if one of the floats at `+0x12c`/`+0x130` is non-zero and the int at `+0x204` is 0. Field meanings unknown. |
+
+### Applied to our VM (branch `ai/R2-vm-from-exe`)
+- `MoveToPoint`: horizontal direction, clamp to max forward speed (default 5), 4·d² slowdown
+  inside 0.5, speed 0 stops (it used to snap to the point). Height is still interpolated as a
+  stand-in for the ground controller's terrain following.
+- `SetGroundMaxForwardSpeed`/`SideSpeed`/`Speed`/`Speeds` are real (were unknown).
+- `AnimFrame` rounds instead of truncating.
+- Checks: 192 tests, `mtr vm` 0 faults, player traces on 5 levels identical to main, ant fight
+  identical, hoplight walk-in identical; in a 27 s hoplight run its path matches main for 12 s
+  and then its pivots and charges shift (17 hits on Wilbur vs 16).
+
+### Still to do in K4b
+- What an active `AiBodyControl` does each frame (turning rule, turn units).
+- The `AiPerception` fields behind the stimulus test, sight radius and FOV use.
+- Camera/cutscene code, the controller's update (`0x5d1050`), and the open format questions.
