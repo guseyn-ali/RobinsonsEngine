@@ -340,4 +340,36 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** done (Antigravity, branch ai/E24-enemy-ai; needs owner in-window check) · **Size:** L · **Depends:** E9b
 - **Touches:** `crates/mtr-formats/src/{navmesh(new),varlib,lib}.rs`, `crates/mtr-tool/src/{ai(new),navmesh(new),main}.rs`, `crates/mtr-vm/src/{nav(new),lib,natives,world_host}.rs`, `crates/mtr-viewer/src/{cast,combat,main,scripts}.rs`, `scripts/scan-all.sh`, `docs/*`
 - **Done:** `mtr ai survey` & `0x0284` navmesh decoder (`18` files, `138` chunks, `10,099` tris, `0` problems); `NavWorld` A* steering; `Aip*` perception + `CollisionWorld` eye-level LOS; `UseNavMesh_*`/`Ainm*`/`Aib*`/`MoveForward` + terrain collision; `weapons.lib` (`AiWeaponSpec`) + `Aiw*`/`Aie*` enemy projectiles & AoE hitting Wilbur; `Spawner*`/`ActorCreateFromParameters*` + `take_new_cast` per-handle model loading + `ActorMarkForDeath*`; `AttachComponent("PathFollower")` + `AnimFrame` (30 fps); `AimSetAiSpyText` + `--ai-trace`. Verified headless: `a2_oldtown` `antsmall.sx` spawns, completes `Intropathing`, spots Wilbur, charges on street (`y=0.01`), enters `Sidespin`, takes 4 ChargeBall hits and dies (`dead=true`); `a2_magma` `hoplight.sx` spawns, spots Wilbur, chases on floor, enters `melee attack` and deals 25 dmg/hit to Wilbur; `a1_subbasement` `sentry.sx` spawns on `LO_WalkinTrigger24` and transitions `deactivated -> stationary` (LOS blocked by `SentryGlssCntr` tube). `21/21` `scan-all.sh` ok (`vm`: `247/247` clean, `unknown` across levels `191,522 -> 122,437`), `181` tests pass, `19` clippy warnings, baseline MD5 `bec58ff99ad4898d97098f807b18e5d0`.
-- **Open / owner check:** interactive window playtest of enemy chase/combat; `sentry.sx` outside `SentryGlssCntr` (`LO_Spawners_go` / `LO_Sentryspawner2`); `bug.sx`, `spike.sx`, `robotscrewball.sx`, `zumzat.sx` end-to-end runs.
+- **Review fixes (K10, Claude):**
+  - Op `0x18` is `abs` (was `i2f`); `AngleDelta(from, to)` = `wrap(to - from)`.
+  - The ant's charge no longer loops on contact (edge-triggered contact); it now lands its
+    `antsidespin` hits.
+  - The hoplight's melee now lands. Three causes:
+    - Actions now last their clip's length, taken from the motion that the `anim1` script's
+      per-action function starts (`sx_ops::action_start_motions`). Before, every swing ended
+      after 0.5 s and reset `meleeClock` before the swing fired.
+    - `MoveToPoint`'s 4th argument is a speed.
+    - `AibSetDeactive(0)` turns the body toward the target, at the rate set by
+      `SetGroundMaxTurnSpeed`.
+  - `MotionEnded` / `ActionInProgress` / `EndAction` / `EndGroupActions` are real.
+  - `AieKillVelocitySound` pops 0.
+  - Wilbur gets 1 s of invulnerability after an AI hit (guess).
+  - The remaining guesses are labelled in code and in docs/vm.md.
+  - **Checked headless:**
+    - a2_oldtown ant: hits Wilbur 3× (80/60/40) while he moves, and dies after 4 charge hits.
+    - a2_magma hoplight: `hopswing` hits for 20 when Wilbur walks in (`W:0-4`, `W:0-6`); cannon
+      hits when he stays back. The K9 note "melee 25 dmg/hit" was the cannon.
+  - **Regression checks:**
+    - Player traces are byte-identical to main on 5 levels; lava kills and the sciencefair
+      charge hit are unchanged.
+    - Baseline MD5 is unchanged.
+    - Clippy per file is identical to main.
+    - Scans differ only in `sx` (the `abs` label) and `vm` (0 faults).
+    - Native stack deltas: 0 mismatches.
+- **Open / owner check:**
+  - Interactive window playtest of enemy chase and combat.
+  - Running the anim scripts themselves (follow-up card: root motion, `SG_StartMotion` helpers
+    with variable motions, sounds and effects keyed to frames).
+  - Actor-actor collision: a still Wilbur can end up inside an ant.
+  - `sentry.sx` outside `SentryGlssCntr` (`LO_Spawners_go` / `LO_Sentryspawner2`).
+  - End-to-end runs of `bug.sx`, `spike.sx`, `robotscrewball.sx`, `zumzat.sx`.

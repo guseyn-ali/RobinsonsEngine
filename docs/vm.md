@@ -9,7 +9,7 @@
   - `ScriptInstance::new(name, &SxScript, self_handle)` initializes `0x4C` global/local slots and `0x5C` function map.
   - Entry point: every script begins at `word 0` (`<entry_0>` when unnamed, or the `0x5C` function at word 0 in 32 of 247 scripts).
   - Cooperative coroutines: `wait` (`0x2F`) suspends for `dt` seconds; `yield` (`0x32`) suspends until the next `step(dt)`.
-  - Calls and frames: supports `call` (`0x27`), `return` (`0x29`), `ret` (`0x2E`), negative `i16` parameter slots, `load_array`/`store_array` (`0x01`/`0x08`), and `i2f` (`0x18`).
+  - Calls and frames: supports `call` (`0x27`), `return` (`0x29`), `ret` (`0x2E`), negative `i16` parameter slots, `load_array`/`store_array` (`0x01`/`0x08`), and `abs` (`0x18`; it was read as `i2f` before E24 K10).
   - Approximate opcodes (`0x07`, `0x2A..0x2D`): execute with their proven stack effects and increment `approximate_ops` instead of guessing semantics. `0x0A` is `swap` (E17; see docs/formats.md).
   - **Opcode fixes (E17, proven, see docs/formats.md):** `0x0D` is `<=` and `0x0E` is `>` (they were swapped), and `0x1C` ends `||` chains without negating (it was run as `!`). Before this, every `||` condition in the game ran inverted. One visible effect: the science fair kids in `human.sx` hid themselves in lockers right after appearing (9 hide/unhide pairs at `--time 3`; now only the 3 story kids, `sciencegeek1`/`2` and `hallpasskid`, hide).
   - **States (E17, high confidence):** a message handler or state loop that returns the name of a function in the same script switches the script's main thread to that function; `""` means stay. Across the install, handlers returning a string return `""` 300 times and a same-script function name 344 times (1 other). Trigger scripts depend on it: `walkintrigger.sx` returns `"Busy"` to start polling `TriggerBox_ActorCount`.
@@ -21,7 +21,7 @@
   - Top 50 natives by call count have explicit signatures (`Proven` or `High` confidence).
 - **`world_host.rs` (`WorldHost`, `HostAction`, `ImplKind`)**:
   - Implements real host behavior for core natives: `GameTime`, `GetWorldName`, `Players_GetAvatar`/`Players_GetActor`/`Players_GetActorHandle`, `GetRandomReal`/`GetRandomInt`, `sprintf` (`%d`, `%i`, `%u`, `%x`, `%X`, `%f`, `%.Nf`, `%s`, `%%`), `Vector3*` math (`Add`, `Sub`, `Scale`, `Normalize`, `Length`, `LengthSquared`, `DotProduct`, `Cross`), `Set/Get/UnsetPersistentGlobalData`, `ParameterSetString`/`ParmGet*`, `ActorGetPosition`/`ActorSetPosition`/`ActorGetFacingVector`/`ActorHide`/`MoveTo*`/`RotateToPoint`/`RotateAtConstantVelocity`/`FindActorByInstanceName`, `GetHealth`/`GetMaxHealth`/`AddHealth`/`Kill`/`DamageRadius`, `SetupCheckpoint`/`StartCheckpoint`, `RouteMessageToFunction`/`SendMessageToActor`/`SendMessageToAll`, `SfxPlay`/`AieSfxPlay`/`Speak`, `StartAction`/`SetAction`/`GetAction`/`StartMotion`/`ActorLoadMotion`.
-  - Fixed-value placeholders (`IsMultiPlayer`, `IsComponentActive`, `MoveForwardAllowed`, `MoveSideAllowed`, `AreBlastersFullyEnergized`, `ActorGetNetMaster`, `AipLastEnemyCollisionTime`, `MotionEnded`, `GetCurrentWorldID`) are classified honestly as `ImplKind::Stub`.
+  - Fixed-value placeholders (`IsMultiPlayer`, `IsComponentActive`, `MoveForwardAllowed`, `MoveSideAllowed`, `AreBlastersFullyEnergized`, `ActorGetNetMaster`, `AipLastEnemyCollisionTime`, `GetCurrentWorldID`) are classified honestly as `ImplKind::Stub`.
   - Tracks call-weighted coverage (`real`, `stub`, `unknown`).
   - **Argument order fixes (E17, proven from the only callers):** `DamageRadius(source, x, y, z, radius, damage, "")` (`robotscrewball.sx`) and `SetupCheckpoint(0, position xyz, facing xyz)` (`checkpoint.sx`). E16 read both one argument early (checkpoints were saved at the wrong place). `AddHealth(actor, amount)` was right.
 - **`commands.rs` (`Command`, `CmdTarget`, `Interactable`), E17:** `.AP` command blocks, the engine-side actions placed objects carry (3,516 objects in the 27 `.AP` files). A block is `<prefix>/commandType` (+ `commandTarget`, `message`, `instanceName`, optional `commandDelayed`/`commandDelay`) with sub-commands `<prefix>/subN=True` → `<prefix>/subN/...` (N up to 11).
@@ -134,6 +134,33 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
 - **Navigation (`UseNavMesh_*`, `Ainm*`, `Aib*`, `Aic*`, `Ains*`):** `NavWorld` (`crates/mtr-vm/src/nav.rs`) backed by `0x0284` world navmesh triangles/adjacency (A* corridor waypoint steering in `WorldHost::advance`); `MoveForward`, `MoveStop`, `UseNavMesh_Init/Activate/Deactivate/SetTarget/SetTargetActor/SetGoalRange/SetWaypointRange/GetPointOnMesh/GetPointOnMesh_Y`, `Ainm*`, `AibSetDeactive/SetGroundMaxTurnSpeed/StopTurning`, `AicSetTerrainCollisions`, `Ains*`; `ScriptRuntime::step_ai_terrain_collision` resolves wall `push_out`, floor gravity/snap, and enemy-player contact.
 - **AI weapons & combat (`Aiw*`, `Aie*`, `CombatSystem`):** `VarLib::lookup_weapon` parses `weapons.lib` projectile/damage/ROF/range fields; `AiwAddWeapon`, `AiwSelectWeapon`, `AiwWeaponControlEnabled`, `AiwSetTargetActorWithOffset`, `AiwUseWeaponForRounds`, `AiwUseWeaponAtWill`, `AiwCreateAoe`, `AiwAllowFriendlyFire`, `AiwEnableTargetTracking`, `AieSfxPlay`; `CombatSystem::fire_enemy_projectile` / `fire_enemy_aoe` damage Wilbur (`MunitionImpactActor(ai)`).
 - **Spawners, death, & animation/path fixes:** `Spawner*` + `ActorCreateFromParameters*` spawn dynamic enemies (`spawn_with_handle`), `take_new_cast` loads `model_name` DBL + `.mdb` per handle (`actor_handle`), `ActorMarkForDeath` / `ActorMarkForDeathForced` trigger death, `AttachComponent("PathFollower")` binds `orien_path`/`path_name` + `path_target_speed` and stops open paths at endpoint, `AnimFrame` tracks 30 fps elapsed action/motion frames, and `AimSetAiSpyText` / `--ai-trace <pattern>` trace AI state headless.
+- **K10 fixes (review):**
+  - `0x18` is `abs`; `AngleDelta(from, to)` returns `wrap(to - from)` (Prometheus.sx and
+    robotscrewball.sx compute `end = start + AngleDelta(start, end)`).
+  - **Action layer (stand-in for anim scripts).** The `.AP` `anim1` scripts
+    (`data/characters/*.sx`) are not run. They hold one function per action, e.g. `fn BlAr`:
+    `SG_StartMotion("BACKLEFT_ACROSSRIGHT", 0, 0, 0)`, wait for `MotionEnded`, then
+    `EndAction("BlAr")`. `sx_ops::action_start_motions` reads that table statically: in all 50
+    anim scripts, 368 of the 559 `SG_StartMotion` call sites pass a literal motion. The other
+    191 are shared helpers that pass a variable (7 per file). `StartAction` plays that motion
+    (else the `RegisterActionAnim` one), and the action stays in progress for the clip's length
+    (`ActionInProgress`, `EndAction`, `EndGroupActions`, `MotionEnded` are real). Without a clip
+    it lasts 0.5 s (guess). Wilbur is excluded.
+  - `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed (scripts pass variables named
+    `speed`, `Roam__speed`, `navSpeed`). Unit read as m/s (guess).
+  - `AibSetDeactive(0)` turns the actor toward its AI target at `SetGroundMaxTurnSpeed`
+    (scripts pass 0.01–10; read as rad/s, guess). hoplight.sx "Pivot" relies on this.
+  - `ActorGetUpVector` returns `(0, 1, 0)`; `AiwCreateAoe` uses the `weapons.lib` radius and
+    damage (fallback 2.0 / 20, guesses).
+  - Viewer guesses: enemy-player contact is edge-triggered within 0.85 m; enemy body radius
+    0.45 m; enemy fall speed 9.8 m/s; Wilbur gets 1 s of invulnerability after an AI hit
+    (wilbur.sx sets none itself).
+  - Not modelled: root motion (pivot animations rotating the body), actor-actor collision
+    (a still Wilbur can end up inside an ant).
+  - After K10, `mtr vm scan`: 247/247 clean, 0 problems; standalone natives called
+    `351,623 → 333,562` (real 288,848, stub 20,014, unknown 24,700). Fewer calls, because
+    actions and motions now end, so wait-loops on `MotionEnded` / `ActionInProgress` finish. 27
+    levels: real 3,008,815, stub 191,728, unknown 122,804, 0 faults.
 - **`mtr vm scan`:** `247 scripts: 247 clean (1 finished, 246 running), 0 problems`; standalone `unknown` fell `28,918 → 26,347`; across 27 levels: `real=2,980,694`, `stub=219,340`, `unknown=122,437` (down from `191,522`), `0 problems`.
 
 ## Still open

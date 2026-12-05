@@ -9,6 +9,17 @@ use mtr_vm::{HostAction, ScriptWorld, Value, WorldHost};
 
 use crate::{cast, music, scene};
 
+/// Distance between an enemy and Wilbur that counts as touching (`AipLastEnemyCollisionTime`),
+/// in metres. Guess.
+const AI_CONTACT_DISTANCE: f32 = 0.85;
+/// Radius used to push walking enemies out of walls, in metres. Guess.
+const AI_BODY_RADIUS: f32 = 0.45;
+/// Speed at which an enemy above the floor drops onto it, in m/s. Guess.
+const AI_FALL_SPEED: f32 = 9.8;
+/// After an enemy hit, Wilbur can't be hurt again for this long (seconds). His scripts only
+/// call `SetInvulnerable` on respawn, so the game must do this in engine code. Guess.
+const PLAYER_HIT_COOLDOWN: f32 = 1.0;
+
 #[derive(Debug, Clone)]
 pub enum PendingSfx {
     Play {
@@ -126,6 +137,11 @@ pub struct ScriptRuntime {
     pub pending_ai_attacks: Vec<PendingAiAttack>,
     pub pending_spawned_actors: Vec<(u32, String, String, String, [f32; 3], f32)>,
     pending_motions: HashMap<String, (String, f32)>,
+    /// `data/` of the game install, for loading animation scripts.
+    data_dir: PathBuf,
+    /// Per animation script (`.AP` `anim1`, lower-case): action -> the motion its function
+    /// starts (`sx_ops::action_start_motions`). Stands in for running the anim scripts.
+    anim_tables: HashMap<String, HashMap<String, String>>,
     /// What each `pathfollowercam.sx` camera's Init set up (target actor or point, time),
     /// used when it is activated.
     path_cam_setup: HashMap<u32, PathCamSetup>,
@@ -447,8 +463,9 @@ impl ScriptRuntime {
                 }
             }
         }
-        let los_world =
-            std::sync::Arc::new(crate::collide::CollisionWorld::new(&scene.collision_objects));
+        let los_world = std::sync::Arc::new(crate::collide::CollisionWorld::new(
+            &scene.collision_objects,
+        ));
         let collision_world = los_world.clone();
         host.set_los_checker(move |from, to| {
             los_world
@@ -490,6 +507,8 @@ impl ScriptRuntime {
             pending_ai_attacks: Vec::new(),
             pending_spawned_actors: Vec::new(),
             pending_motions: HashMap::new(),
+            data_dir: root.join("data"),
+            anim_tables: HashMap::new(),
             path_cam_setup: HashMap::new(),
             last_general_cam: None,
             last_warp_point: None,
@@ -776,16 +795,32 @@ impl ScriptRuntime {
                         .get(&actor)
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
+                    // Play the motion the actor's anim script starts for this action, else
+                    // the one registered for it (`RegisterActionAnim`), and let the action run
+                    // for that clip's length.
+                    let motion = self
+                        .anim_motion(actor, &action)
+                        .or_else(|| {
+                            self.host
+                                .actors
+                                .get(&actor)
+                                .and_then(|a| a.action_anims.get(&action.to_ascii_lowercase()))
+                                .map(|(_, m)| m.clone())
+                        })
+                        .unwrap_or_else(|| action.clone());
                     let mut applied = false;
                     if let Some(m) = find_cast_mut(cast, actor, &who) {
-                        if m.set_motion(&action) {
+                        if let Some(secs) = m.clip_seconds(&motion) {
+                            self.host.set_action_length(actor, &action, secs);
+                        }
+                        if m.set_motion(&motion) {
                             m.start_time = Some(self.host.time);
                         }
                         applied = true;
                     }
                     if !applied {
                         self.pending_motions
-                            .insert(who.to_ascii_lowercase(), (action.clone(), self.host.time));
+                            .insert(who.to_ascii_lowercase(), (motion, self.host.time));
                     }
                     self.log_once(
                         format!("action:{who}:{action}"),
@@ -801,6 +836,9 @@ impl ScriptRuntime {
                         .unwrap_or_else(|| "actor".into());
                     let mut applied = false;
                     if let Some(m) = find_cast_mut(cast, actor, &who) {
+                        if let Some(secs) = m.clip_seconds(&motion) {
+                            self.host.set_motion_length(actor, secs);
+                        }
                         if m.set_motion(&motion) {
                             m.start_time = Some(self.host.time);
                             let ml = motion.to_ascii_lowercase();
@@ -1051,6 +1089,47 @@ impl ScriptRuntime {
         }
     }
 
+    /// The motion an AI actor's animation script (`.AP` `anim1`) starts for `action`, read
+    /// statically from the script's per-action function. Not used for Wilbur.
+    fn anim_motion(&mut self, actor: u32, action: &str) -> Option<String> {
+        if actor == self.host.avatar_handle {
+            return None;
+        }
+        let anim = self
+            .host
+            .actors
+            .get(&actor)?
+            .params
+            .get("anim1")
+            .map(Value::as_str)?
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if anim.is_empty() {
+            return None;
+        }
+        if !self.anim_tables.contains_key(&anim) {
+            let mut table = HashMap::new();
+            let path = self.data_dir.join(&anim);
+            let path = path
+                .parent()
+                .zip(path.file_name())
+                .and_then(|(dir, f)| find_script_case_insensitive(dir, &f.to_string_lossy()));
+            if let Some(sx) = path
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| SxScript::parse(&b).ok())
+            {
+                for (f, m) in mtr_formats::sx_ops::action_start_motions(&sx) {
+                    table.insert(f.to_ascii_lowercase(), m);
+                }
+            }
+            self.anim_tables.insert(anim.clone(), table);
+        }
+        self.anim_tables
+            .get(&anim)?
+            .get(&action.to_ascii_lowercase())
+            .cloned()
+    }
+
     /// Build the camera for an activated `pathfollowercam.sx` actor from its `.AP` keys and
     /// what its Init set up.
     fn activate_path_cam(&mut self, actor: u32) {
@@ -1123,7 +1202,7 @@ impl ScriptRuntime {
             let pos = glam::Vec3::from(actor.position);
             let pushed = self
                 .collision_world
-                .push_out(pos + glam::Vec3::Y * 0.5, 0.45);
+                .push_out(pos + glam::Vec3::Y * 0.5, AI_BODY_RADIUS);
             let moved_xz = (pushed.x - pos.x).powi(2) + (pushed.z - pos.z).powi(2);
             if moved_xz > 1e-4 {
                 actor.position[0] = pushed.x;
@@ -1135,7 +1214,7 @@ impl ScriptRuntime {
                     .floor(glam::Vec3::from(actor.position), 1.2, 2.5)
             {
                 if actor.position[1] > fy + 0.05 {
-                    actor.position[1] = (actor.position[1] - 9.8 * dt).max(fy);
+                    actor.position[1] = (actor.position[1] - AI_FALL_SPEED * dt).max(fy);
                 } else {
                     actor.position[1] = fy;
                 }
@@ -1144,10 +1223,16 @@ impl ScriptRuntime {
                 let dx = actor.position[0] - ppos[0];
                 let dy = actor.position[1] - ppos[1];
                 let dz = actor.position[2] - ppos[2];
-                if dx * dx + dy * dy + dz * dz < 0.85 * 0.85 {
+                let touching =
+                    dx * dx + dy * dy + dz * dz < AI_CONTACT_DISTANCE * AI_CONTACT_DISTANCE;
+                // Count a touch once, when it starts. Scripts treat every change of
+                // `AipLastEnemyCollisionTime` as a new collision: stamping it on every frame of
+                // overlap made the ant restart its charge (or re-hit with `antsidespin`) every frame.
+                if touching && !actor.ai.touching_enemy {
                     actor.ai.last_enemy_collision_time = now;
                     actor.ai.last_collision_time = now;
                 }
+                actor.ai.touching_enemy = touching;
             }
             if let Some(m) = find_cast_mut(cast, h, &actor.name) {
                 m.pos = actor.position;
@@ -1851,6 +1936,9 @@ impl ScriptRuntime {
                             if a.invulnerable_timer <= 0.0 && !a.dead {
                                 let was_alive = a.health > 0.0;
                                 a.health = (a.health - *damage).max(0.0);
+                                if *target == avatar && *four_cc == "ai" {
+                                    a.invulnerable_timer = PLAYER_HIT_COOLDOWN;
+                                }
                                 hp_now = Some((a.health, a.max_health));
                                 if was_alive && a.health <= 0.0 {
                                     died = true;
@@ -1934,16 +2022,16 @@ impl ScriptRuntime {
                         );
                     } else {
                         println!("combat: MunitionImpactActor(disa) -> {name} (#{target}) dmg=10");
-                        let id = self.host.record_munition_impact(
-                            mtr_vm::world_host::MunitionImpact {
-                                four_cc: "disa".into(),
-                                point: point.to_array(),
-                                from_dir: [0.0, 0.0, 1.0],
-                                damage: 10.0,
-                                hit_reaction: 0,
-                                sender: avatar,
-                            },
-                        );
+                        let id =
+                            self.host
+                                .record_munition_impact(mtr_vm::world_host::MunitionImpact {
+                                    four_cc: "disa".into(),
+                                    point: point.to_array(),
+                                    from_dir: [0.0, 0.0, 1.0],
+                                    damage: 10.0,
+                                    hit_reaction: 0,
+                                    sender: avatar,
+                                });
                         self.world.send_to_actor(
                             *target,
                             avatar,
@@ -1984,6 +2072,7 @@ impl ScriptRuntime {
                         .weapon_lib
                         .as_ref()
                         .and_then(|vl| vl.lookup_weapon(&weapon));
+                    // Fallbacks (guesses) for weapons without a weapons.lib record.
                     let speed = spec.as_ref().map(|s| s.speed).unwrap_or(15.0);
                     let fuse = spec.as_ref().map(|s| s.fuse).unwrap_or(2.0);
                     let dmg = spec.as_ref().map(|s| s.damage).unwrap_or(25.0);

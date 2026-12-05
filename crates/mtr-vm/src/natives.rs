@@ -196,7 +196,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             1,
             RET_FLOAT,
             Confidence::High,
-            "pops (a, b) (2), pushes wrapped a - b (delta -1)",
+            "pops (from, to) (2), pushes wrapped to - from (delta -1)",
         )),
         "NormalAngle" | "Sign" => Some((
             Some(1),
@@ -314,7 +314,6 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "AiwWeaponControlEnabled"
         | "AiwAllowFriendlyFire"
         | "AieLoopedSoundStop"
-        | "AieKillVelocitySound"
         | "SniperAntSetMode"
         | "AinmSetNavMode"
         | "AinmSetNavSpeed"
@@ -418,8 +417,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "pops lookahead (1), pushes (status, x, z) (delta +2)",
         )),
-        "AinmGetNavMode"
-        | "VectorList_Create" => Some((
+        "AinmGetNavMode" | "VectorList_Create" => Some((
             Some(0),
             1,
             RET_INT,
@@ -466,12 +464,8 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "pops name (1), pushes vec3 (3) (delta +2)",
         )),
-        "ActorList_Add"
-        | "ActorList_Remove"
-        | "ActorList_Get"
-        | "ActorList_Contains"
-        | "GetActorIntData"
-        | "GetPropertyInt" => Some((
+        "ActorList_Add" | "ActorList_Remove" | "ActorList_Get" | "ActorList_Contains"
+        | "GetActorIntData" | "GetPropertyInt" => Some((
             Some(2),
             1,
             RET_INT,
@@ -495,7 +489,11 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         "RegisterSpawnedActor" | "SpawnerGetHeadingFromLookAtPoint" => Some((
             Some(5),
             if name == "RegisterSpawnedActor" { 1 } else { 0 },
-            if name == "RegisterSpawnedActor" { RET_INT } else { RET_NONE },
+            if name == "RegisterSpawnedActor" {
+                RET_INT
+            } else {
+                RET_NONE
+            },
             Confidence::Proven,
             "pops 5 args",
         )),
@@ -792,7 +790,21 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "0-arg float (delta +1)",
         )),
-        "ActorGetSideVector" | "ActorGetAngularVelocity" => Some((
+        "AieKillVelocitySound" => Some((
+            Some(0),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "0-arg void (delta 0)",
+        )),
+        "SetGroundMaxTurnSpeed" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "pops (actor, speed) (2), returns none (delta -2)",
+        )),
+        "ActorGetSideVector" | "ActorGetUpVector" | "ActorGetAngularVelocity" => Some((
             Some(1),
             3,
             RET_VEC3,
@@ -889,7 +901,6 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "ActorSetPositiveInclude"
         | "ActorSetCategoryBits"
         | "SetGroundMaxForwardSpeed"
-        | "SetGroundMaxTurnSpeed"
         | "ActorSetInstanceVisRegionStatic"
         | "AipSetHearingRadius"
         | "AipSetVisualRadius"
@@ -902,7 +913,13 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::High,
             "engine/AI setter",
         )),
-        "AipReset" => Some((Some(0), 0, RET_NONE, Confidence::Proven, "0-arg void (delta 0)")),
+        "AipReset" => Some((
+            Some(0),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "0-arg void (delta 0)",
+        )),
         "AipGetTargetPosition" => Some((
             Some(0),
             3,

@@ -445,6 +445,7 @@ impl VarLib {
             })
             .flatten()
             .unwrap_or(rec);
+        // Defaults for missing keys (fuse 2 s, damage 25, rate of fire 0.75 s) are guesses.
         Some(AiWeaponSpec {
             name: name.to_owned(),
             speed: proj.get_f32("launchSpeed").unwrap_or(0.0),

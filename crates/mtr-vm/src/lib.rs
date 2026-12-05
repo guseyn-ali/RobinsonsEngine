@@ -495,8 +495,11 @@ impl ScriptInstance {
                     self.stack.push(res);
                 }
                 0x0018 => {
+                    // Absolute value, not int->float: scripts apply it to signed floats
+                    // before threshold tests (MiniSentry `abs(AngleDelta(from, to)) > 2 deg`,
+                    // the nav turn code `abs(deltaAngle) < 2 deg`, `abs(speed) > walkToRun`).
                     let x = self.pop(pc)?;
-                    self.stack.push(Value::Float(x.as_f32()));
+                    self.stack.push(Value::Float(x.as_f32().abs()));
                 }
                 0x0019 => {
                     let rhs = self.pop(pc)?.as_i32();
@@ -898,6 +901,23 @@ mod tests {
         assert_eq!(run(20, no_default.clone()), 2);
         assert_eq!(run(5, no_default), 9);
         assert_eq!(run(5, vec![(1, 17), (10, 11)]), 2);
+    }
+
+    #[test]
+    fn op_0x18_is_abs() {
+        // MiniSentry.sx: abs(AngleDelta(from, to)) > 2 deg; Prometheus.sx: abs(angle) < 10.
+        let words = [
+            0x0003, 0xC020, 0x0000, 0x0018, 0x0006, 0, // v0 = abs(-2.5)
+            0x0002, 0xFFFF, 0xFFFD, 0x0018, 0x0006, 1, // v1 = abs(-3)
+            0x002E,
+        ];
+        let sx = make_script(&words, vec![var("v0"), var("v1")]);
+        let mut vm = ScriptInstance::new("abs.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+        assert_eq!(vm.var(0).unwrap().as_f32(), 2.5);
+        assert_eq!(vm.var(1).unwrap().as_f32(), 3.0);
     }
 
     #[test]

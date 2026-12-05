@@ -126,6 +126,25 @@ impl CastMember {
     }
 
     /// Maps a script motion/action name (e.g. `"STANCE"`, `"WALK"`) to an `.mdb` clip.
+    /// Length in seconds of the clip named `motion` (gameplay action name or clip name;
+    /// exact or suffix match only, so a wrong clip doesn't set an action's length).
+    pub fn clip_seconds(&self, motion: &str) -> Option<f32> {
+        let lower = motion.to_ascii_lowercase();
+        let names = self.scene.clip_names();
+        let idx = self
+            .scene
+            .actions
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(&lower))
+            .or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(&lower)))
+            .or_else(|| {
+                names
+                    .iter()
+                    .position(|n| n.to_ascii_lowercase().ends_with(&lower))
+            })?;
+        Some(self.scene.clip_end(idx) / TICKS_PER_SECOND)
+    }
+
     pub fn set_motion(&mut self, motion: &str) -> bool {
         let lower = motion.to_ascii_lowercase();
         let names = self.scene.clip_names();

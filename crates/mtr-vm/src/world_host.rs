@@ -58,7 +58,35 @@ pub struct ActorState {
     pub max_health: f32,
     pub invulnerable_timer: f32,
     pub ai: AiState,
+    /// Actions started with `StartAction` that are still running (see [`RunningAction`]).
+    pub running_actions: Vec<RunningAction>,
+    /// `RegisterActionAnim(action, group, _, motion, _)`: lower-case action -> (group, motion).
+    pub action_anims: BTreeMap<String, (String, String)>,
+    /// When the motion started by the last `StartAction` / `StartMotion` ends (`MotionEnded`).
+    /// `None` until the script starts one: `MotionEnded` then reports "ended".
+    pub motion_ends_at: Option<f32>,
 }
+
+/// Stand-in for the game's action layer. In the game an action runs in the actor's
+/// animation script (`.AP` `anim1=characters\*.sx`), which ends it with `EndAction` once its
+/// motion finishes. We don't run animation scripts yet, so an action counts as in progress
+/// until its clip's length has passed (the viewer sets [`Self::ends_at`] from the clip it
+/// plays), or `EndAction` / `EndGroupActions` ends it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunningAction {
+    /// Lower-case action name.
+    pub name: String,
+    /// Lower-case group from `RegisterActionAnim` (`""` if the action was never registered).
+    pub group: String,
+    pub ends_at: f32,
+}
+
+/// `AiwCreateAoe` radius and damage for an AOE name with no `weapons.lib` record. Guesses.
+pub const AOE_FALLBACK_RADIUS: f32 = 2.0;
+pub const AOE_FALLBACK_DAMAGE: f32 = 20.0;
+
+/// How long an action with no known clip stays in progress, in seconds. Guess.
+pub const DEFAULT_ACTION_SECONDS: f32 = 0.5;
 
 #[derive(Debug, Clone)]
 pub struct AiState {
@@ -76,6 +104,8 @@ pub struct AiState {
     pub in_sight: bool,
     pub last_collision_time: f32,
     pub last_enemy_collision_time: f32,
+    /// Whether the actor touched Wilbur last frame: contact is counted once when it starts.
+    pub touching_enemy: bool,
     pub nav_mode: i32,
     pub nav_speed: f32,
     pub non_stop_wander: bool,
@@ -87,6 +117,8 @@ pub struct AiState {
     pub waypoint_range: f32,
     pub terrain_collisions: bool,
     pub body_deactive: bool,
+    /// `AibSetDeactive(0)` was called: the engine turns the actor toward its target.
+    pub body_turning: bool,
     pub turn_speed: f32,
     pub move_forward_speed: f32,
     pub weapons: Vec<String>,
@@ -106,9 +138,9 @@ impl Default for AiState {
         Self {
             alert: 0,
             perception_deactive: false,
-            visual_radius_idle: 15.0,  // guessed default until AipSetVisualRadius
+            visual_radius_idle: 15.0, // guessed default until AipSetVisualRadius
             visual_radius_alert: 30.0, // guessed default until AipSetVisualRadius
-            hearing_radius: 10.0,      // guessed default until AipSetHearingRadius
+            hearing_radius: 10.0,     // guessed default until AipSetHearingRadius
             min_aggro_radius: 0.0,
             fov_cos_idle: -0.1,
             fov_cos_alert: -1.0,
@@ -118,6 +150,7 @@ impl Default for AiState {
             in_sight: false,
             last_collision_time: -1.0,
             last_enemy_collision_time: -1.0,
+            touching_enemy: false,
             nav_mode: 0,
             nav_speed: 0.0,
             non_stop_wander: false,
@@ -129,6 +162,7 @@ impl Default for AiState {
             waypoint_range: 1.0, // guessed default
             terrain_collisions: true,
             body_deactive: false,
+            body_turning: false,
             turn_speed: 6.0, // guessed rad/s
             move_forward_speed: 0.0,
             weapons: Vec::new(),
@@ -183,6 +217,9 @@ impl ActorState {
             max_health: 100.0,
             invulnerable_timer: 0.0,
             ai: AiState::default(),
+            running_actions: Vec::new(),
+            action_anims: BTreeMap::new(),
+            motion_ends_at: None,
         }
     }
 }
@@ -683,6 +720,27 @@ impl WorldHost {
             return 1.0;
         }
         ((dx * me.facing[0] + dz * me.facing[2]) / (d * f)).clamp(-1.0, 1.0)
+    }
+
+    /// Sets how long `action` (started on `actor` at its `action_start_time`) runs: the
+    /// viewer calls this with the length of the clip it plays for the action.
+    pub fn set_action_length(&mut self, actor: u32, action: &str, seconds: f32) {
+        let key = action.to_ascii_lowercase();
+        if let Some(a) = self.actors.get_mut(&actor) {
+            let start = a.action_start_time;
+            let end = start + seconds.max(0.1);
+            for r in a.running_actions.iter_mut().filter(|r| r.name == key) {
+                r.ends_at = end;
+            }
+            a.motion_ends_at = Some(end);
+        }
+    }
+
+    /// Sets when the motion started by `StartMotion` on `actor` ends (the viewer's clip length).
+    pub fn set_motion_length(&mut self, actor: u32, seconds: f32) {
+        if let Some(a) = self.actors.get_mut(&actor) {
+            a.motion_ends_at = Some(a.action_start_time + seconds.max(0.1));
+        }
     }
 
     fn ai_heading_to(&self, caller: u32) -> f32 {
@@ -1258,6 +1316,36 @@ impl WorldHost {
         }
         let pre_positions: BTreeMap<u32, [f32; 3]> =
             self.actors.iter().map(|(&h, a)| (h, a.position)).collect();
+        // `Aib` body turning: after `AibSetDeactive(0)` the engine turns the actor toward its
+        // AI target (hoplight.sx's "Pivot" state only calls `AibSetDeactive(0)` and waits).
+        // Skipped while the navmesh follower steers.
+        let body_targets: Vec<(u32, [f32; 3])> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.ai.body_turning && !a.ai.navmesh_active && !a.dead)
+            .filter_map(|(&h, _)| self.ai_target_pos(h).map(|p| (h, p)))
+            .collect();
+        for (handle, tp) in body_targets {
+            let Some(actor) = self.actors.get_mut(&handle) else {
+                continue;
+            };
+            let dx = tp[0] - actor.position[0];
+            let dz = tp[2] - actor.position[2];
+            if dx * dx + dz * dz < 1e-4 {
+                continue;
+            }
+            let target_yaw = dx.atan2(dz);
+            let cur_yaw = actor.base_yaw + actor.rot[1];
+            let diff = wrap_angle(target_yaw - cur_yaw);
+            let max_turn = actor.ai.turn_speed.max(0.1) * dt;
+            let new_yaw = cur_yaw + diff.clamp(-max_turn, max_turn);
+            actor.rot[1] = new_yaw - actor.base_yaw;
+            actor.facing = [new_yaw.sin(), 0.0, new_yaw.cos()];
+            self.pending_actions.push(HostAction::ActorRotated {
+                actor: handle,
+                rot: actor.rot,
+            });
+        }
         for (&handle, actor) in &mut self.actors {
             if actor.ai.navmesh_active && !actor.dead {
                 let goal = actor
@@ -1412,12 +1500,17 @@ impl WorldHost {
                 .as_ref()
                 .and_then(|vl| vl.lookup_weapon(&wname))
                 .map(|s| s.rate_of_fire)
+                // Guess: used only when the weapon has no weapons.lib record.
                 .unwrap_or(0.75);
             actor.ai.fire_cooldown = rof;
             if actor.ai.fire_rounds > 0 {
                 actor.ai.fire_rounds -= 1;
             }
-            let origin = [actor.position[0], actor.position[1] + 0.6, actor.position[2]];
+            let origin = [
+                actor.position[0],
+                actor.position[1] + 0.6,
+                actor.position[2],
+            ];
             let tgt_pos = actor
                 .ai
                 .weapon_target_actor
@@ -1826,7 +1919,9 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let a = args.first().map(Value::as_f32).unwrap_or(0.0);
                 let b = args.get(1).map(Value::as_f32).unwrap_or(0.0);
-                vec![Value::Float(wrap_angle(a - b))]
+                // `AngleDelta(from, to)` = signed turn from `from` to `to`: Prometheus and
+                // robotscrewball compute `end = start + AngleDelta(start, end)`.
+                vec![Value::Float(wrap_angle(b - a))]
             }
             "NormalAngle" => {
                 self.record_call(name, ImplKind::Real);
@@ -2546,10 +2641,19 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "MoveToPoint" => {
+                // `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed, not a duration.
+                // Scripts pass variables named `speed` (wanderer.sx), `Roam__speed` /
+                // `Scatter__speed` (rat.sx) and `navSpeed` (hoplight.sx, re-issued every frame
+                // while chasing). Read as m/s (unit is a guess); 0 still means "snap".
                 self.record_call(name, ImplKind::Real);
                 let target = read_vec3(args, 0);
-                let dur = args.get(3).map(Value::as_f32).unwrap_or(0.0);
+                let speed = args.get(3).map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
+                    let dx = target[0] - a.position[0];
+                    let dy = target[1] - a.position[1];
+                    let dz = target[2] - a.position[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let dur = if speed > 1e-4 { dist / speed } else { 0.0 };
                     if dur <= 1e-4 {
                         a.position = target;
                         a.move_target = None;
@@ -3154,6 +3258,7 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let stim = self.actors.get(&caller).is_some_and(|a| {
                     a.ai.in_sight
+                        // Guess: a sighting counts as a stimulus for 2 s.
                         || (a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= 2.0)
                 });
                 vec![Value::Int(i32::from(stim))]
@@ -3316,8 +3421,16 @@ impl Host for WorldHost {
             "UseNavMesh_Follow" => {
                 self.record_call(name, ImplKind::Real);
                 let lookahead = args.first().map(Value::as_f32).unwrap_or(1.0).max(0.25);
-                let me_pos = self.actors.get(&caller).map(|a| a.position).unwrap_or([0.0; 3]);
-                let goal_range = self.actors.get(&caller).map(|a| a.ai.goal_range).unwrap_or(1.0);
+                let me_pos = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.position)
+                    .unwrap_or([0.0; 3]);
+                let goal_range = self
+                    .actors
+                    .get(&caller)
+                    .map(|a| a.ai.goal_range)
+                    .unwrap_or(1.0);
                 let target_pos = self
                     .actors
                     .get(&caller)
@@ -3377,11 +3490,26 @@ impl Host for WorldHost {
                 }
                 Vec::new()
             }
+            "SetGroundMaxTurnSpeed" => {
+                // `SetGroundMaxTurnSpeed(actor, speed)`: scripts pass 1, 3, 5 or 10.
+                // Read as rad/s, the turn rate of the `Aib` body turning below (unit is a guess).
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let spd = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    if spd > 0.0 {
+                        a.ai.turn_speed = spd;
+                    }
+                }
+                Vec::new()
+            }
             "AibSetDeactive" => {
                 self.record_call(name, ImplKind::Real);
                 let b = args.first().is_some_and(Value::as_bool);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.ai.body_deactive = b;
+                    a.ai.body_turning = !b;
+                    // Guess: a deactivated body also stops its forward drive.
                     if b {
                         a.ai.move_forward_speed = 0.0;
                     }
@@ -3510,6 +3638,7 @@ impl Host for WorldHost {
                     .and_then(|a| a.ai.selected_weapon.as_deref())
                     .and_then(|w| self.weapon_lib.as_ref()?.lookup_weapon(w))
                     .map(|s| (s.speed * s.fuse).max(s.radius))
+                    // Guess for weapons without a weapons.lib record.
                     .unwrap_or(14.0);
                 vec![Value::Float(range)]
             }
@@ -3522,8 +3651,17 @@ impl Host for WorldHost {
                     .weapon_lib
                     .as_ref()
                     .and_then(|vl| vl.lookup_weapon(&aoe_name));
-                let radius = spec.as_ref().map(|s| s.radius.max(1.5)).unwrap_or(2.0);
-                let damage = spec.as_ref().map(|s| s.damage).unwrap_or(20.0);
+                // `damageRadius` / `damage` from the AOE's `weapons.lib` record (`antsidespin`:
+                // 0.6 m, 20). The fallbacks for a name with no record are guesses.
+                let radius = spec
+                    .as_ref()
+                    .map(|s| s.radius)
+                    .filter(|r| *r > 0.0)
+                    .unwrap_or(AOE_FALLBACK_RADIUS);
+                let damage = spec
+                    .as_ref()
+                    .map(|s| s.damage)
+                    .unwrap_or(AOE_FALLBACK_DAMAGE);
                 let hit_reaction = spec.as_ref().map(|s| s.hit_reaction).unwrap_or(0);
                 let particle = spec
                     .as_ref()
@@ -3584,13 +3722,14 @@ impl Host for WorldHost {
                 let h = self.next_particle_handle;
                 self.next_particle_handle += 1;
                 self.particle_emitters.insert(h, (true, 0.0));
-                self.pending_actions.push(HostAction::ParticleEmitterCreate {
-                    handle: h,
-                    name: pname,
-                    pos,
-                    lod_override: None,
-                    actor_name: self.actors.get(&caller).map(|a| a.name.clone()),
-                });
+                self.pending_actions
+                    .push(HostAction::ParticleEmitterCreate {
+                        handle: h,
+                        name: pname,
+                        pos,
+                        lod_override: None,
+                        actor_name: self.actors.get(&caller).map(|a| a.name.clone()),
+                    });
                 vec![Value::Int(h as i32)]
             }
             "AieParticleKill" | "AieSetVelocitySound" | "AieKillVelocitySound" => {
@@ -3704,14 +3843,23 @@ impl Host for WorldHost {
             }
             "DoesNamedPointExistByName" => {
                 self.record_call(name, ImplKind::Real);
-                let key = args.first().map(Value::as_str).unwrap_or_default().to_ascii_lowercase();
-                let exists = self.named_points.contains_key(&key) || self.name_to_handle.contains_key(&key);
+                let key = args
+                    .first()
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let exists =
+                    self.named_points.contains_key(&key) || self.name_to_handle.contains_key(&key);
                 vec![Value::Int(i32::from(exists))]
             }
             "SetActorIntData" | "SetPropertyInt" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
-                let k = args.get(1).map(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                let k = args
+                    .get(1)
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 let v = args.get(2).map(Value::as_i32).unwrap_or(0);
                 if let Some(a) = self.actors.get_mut(&h) {
                     a.params.insert(k, Value::Int(v));
@@ -3721,7 +3869,11 @@ impl Host for WorldHost {
             "GetActorIntData" | "GetPropertyInt" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
-                let k = args.get(1).map(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                let k = args
+                    .get(1)
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 let v = self
                     .actors
                     .get(&h)
@@ -3778,7 +3930,8 @@ impl Host for WorldHost {
                 if let Some(a) = self.actors.get_mut(&h) {
                     a.dead = true;
                 }
-                self.pending_actions.push(HostAction::ActorDied { actor: h });
+                self.pending_actions
+                    .push(HostAction::ActorDied { actor: h });
                 Vec::new()
             }
             "ActorCreateFromParametersWithPrefixWithScale" => {
@@ -3791,10 +3944,7 @@ impl Host for WorldHost {
                     .to_ascii_lowercase();
                 let pos = read_vec3(args, 2);
                 let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
-                let inst_name = args
-                    .get(9)
-                    .map(Value::as_str)
-                    .unwrap_or_default();
+                let inst_name = args.get(9).map(Value::as_str).unwrap_or_default();
                 let h = self.spawn_from_prefix(spawner_h, &prefix, pos, yaw, &inst_name);
                 vec![Value::Handle(h)]
             }
@@ -3871,6 +4021,12 @@ impl Host for WorldHost {
                     .unwrap_or([0.0, 0.0, 1.0]);
                 // Right/side = cross(up, forward) = (fz, 0, -fx).
                 vec![Value::Float(f[2]), Value::Float(0.0), Value::Float(-f[0])]
+            }
+            "ActorGetUpVector" => {
+                // Actors here only turn about Y, so up is world up. Before this the default
+                // (0, 0, 0) put the ant's `antsidespin` hit (pos + facing + up) on the floor.
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Float(0.0), Value::Float(1.0), Value::Float(0.0)]
             }
             "SetPropertyBool" => {
                 // DisassemblerTarget.sx: SetPropertyBool(self, "IsDisassembling", 1) when taken
@@ -4282,14 +4438,31 @@ impl Host for WorldHost {
             }
             "StartAction" | "SetAction" => {
                 self.record_call(name, ImplKind::Real);
-                let (actor, action) = if args.len() >= 2 {
-                    (args[0].as_handle(), args[1].as_str())
-                } else {
-                    (caller, args.first().map(Value::as_str).unwrap_or_default())
+                // `StartAction(name, flags)` and `SetAction(name)` act on the caller (608 and
+                // 751 call sites). An `(actor, name)` form is accepted as well.
+                let (actor, action) = match args {
+                    [Value::Handle(h), Value::Str(a), ..] => (*h, a.clone()),
+                    _ => (caller, args.first().map(Value::as_str).unwrap_or_default()),
                 };
+                let now = self.time;
                 if let Some(a) = self.actors.get_mut(&actor) {
                     a.current_action = Some(action.clone());
-                    a.action_start_time = self.time;
+                    a.action_start_time = now;
+                    if name == "StartAction" {
+                        a.motion_ends_at = Some(now + DEFAULT_ACTION_SECONDS);
+                        let key = action.to_ascii_lowercase();
+                        let group = a
+                            .action_anims
+                            .get(&key)
+                            .map(|(g, _)| g.clone())
+                            .unwrap_or_default();
+                        a.running_actions.retain(|r| r.name != key);
+                        a.running_actions.push(RunningAction {
+                            name: key,
+                            group,
+                            ends_at: now + DEFAULT_ACTION_SECONDS,
+                        });
+                    }
                 }
                 self.pending_actions
                     .push(HostAction::StartAction { actor, action });
@@ -4306,6 +4479,8 @@ impl Host for WorldHost {
                 vec![Value::Str(action)]
             }
             "AnimFrame" => {
+                // Frames since the current action started, at 30 fps (guess; the clip data's
+                // own frame rate is not decoded). hoplight.sx swing windows reach frame 26.
                 self.record_call(name, ImplKind::Real);
                 let frame = self
                     .actors
@@ -4320,6 +4495,7 @@ impl Host for WorldHost {
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.current_motion = Some(motion.clone());
                     a.action_start_time = self.time;
+                    a.motion_ends_at = Some(self.time + DEFAULT_ACTION_SECONDS);
                 }
                 self.pending_actions.push(HostAction::StartMotion {
                     actor: caller,
@@ -4327,10 +4503,73 @@ impl Host for WorldHost {
                 });
                 Vec::new()
             }
+            "RegisterActionAnim" => {
+                self.record_call(name, ImplKind::Real);
+                let action = args.first().map(Value::as_str).unwrap_or_default();
+                let group = args.get(1).map(Value::as_str).unwrap_or_default();
+                let motion = args.get(3).map(Value::as_str).unwrap_or_default();
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.action_anims.insert(
+                        action.to_ascii_lowercase(),
+                        (group.to_ascii_lowercase(), motion),
+                    );
+                }
+                Vec::new()
+            }
+            "ActionInProgress" => {
+                self.record_call(name, ImplKind::Real);
+                let key = args
+                    .first()
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let now = self.time;
+                let running = self.actors.get(&caller).is_some_and(|a| {
+                    a.running_actions
+                        .iter()
+                        .any(|r| r.name == key && r.ends_at > now)
+                });
+                vec![Value::Int(i32::from(running))]
+            }
+            "EndAction" => {
+                self.record_call(name, ImplKind::Real);
+                let key = args
+                    .first()
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.running_actions.retain(|r| r.name != key);
+                }
+                Vec::new()
+            }
+            "EndGroupActions" => {
+                self.record_call(name, ImplKind::Real);
+                let group = args
+                    .first()
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                // Unregistered actions have no known group; they end with any group (guess).
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.running_actions
+                        .retain(|r| !(r.group == group || r.group.is_empty()));
+                }
+                Vec::new()
+            }
             "MotionEnded" => {
-                self.record_call(name, ImplKind::Stub);
-                // Fixed ended=1 so scripts don't spin waiting on unrendered motions.
-                vec![Value::Int(1)]
+                // Ended once the clip of the caller's last `StartAction` / `StartMotion` has
+                // played (length set by the viewer, else `DEFAULT_ACTION_SECONDS`). Was a stub
+                // that always said "ended": hoplight.sx restarted its swing every few frames
+                // and never reached the `AnimFrame() >= 10` hit frame.
+                self.record_call(name, ImplKind::Real);
+                let now = self.time;
+                let ended = self
+                    .actors
+                    .get(&caller)
+                    .and_then(|a| a.motion_ends_at)
+                    .is_none_or(|t| now >= t);
+                vec![Value::Int(i32::from(ended))]
             }
             _ => {
                 let kind = if matches!(sig.confidence, Confidence::High | Confidence::Proven) {
@@ -5422,5 +5661,116 @@ mod tests {
             .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
             .unwrap();
         assert_eq!(far[0].as_i32(), 0);
+    }
+
+    #[test]
+    fn angle_delta_is_to_minus_from_wrapped() {
+        // Prometheus.sx / robotscrewball.sx: end = start + AngleDelta(start, end).
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Ant", [0.0; 3]);
+        let sig = signature("AngleDelta", -1);
+        let d = host
+            .call_native(
+                2,
+                "AngleDelta",
+                &[Value::Float(0.5), Value::Float(1.0)],
+                &sig,
+            )
+            .unwrap();
+        assert!((d[0].as_f32() - 0.5).abs() < 1e-5);
+        let d = host
+            .call_native(
+                2,
+                "AngleDelta",
+                &[Value::Float(3.0), Value::Float(-3.0)],
+                &sig,
+            )
+            .unwrap();
+        let want = -6.0 + std::f32::consts::TAU;
+        assert!((d[0].as_f32() - want).abs() < 1e-4);
+    }
+
+    #[test]
+    fn started_actions_run_for_their_clip_length() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Hoplight", [0.0; 3]);
+        let start = [Value::Str("BlAr".into()), Value::Int(0)];
+        host.call_native(2, "StartAction", &start, &signature("StartAction", -2))
+            .unwrap();
+        host.set_action_length(2, "BlAr", 0.8);
+        let in_progress = |host: &mut WorldHost| {
+            host.call_native(
+                2,
+                "ActionInProgress",
+                &[Value::Str("blar".into())],
+                &signature("ActionInProgress", 0),
+            )
+            .unwrap()[0]
+                .as_i32()
+        };
+        let motion_ended = |host: &mut WorldHost| {
+            host.call_native(
+                2,
+                "MotionEnded",
+                &[Value::Int(0)],
+                &signature("MotionEnded", 0),
+            )
+            .unwrap()[0]
+                .as_i32()
+        };
+        host.advance(0.5);
+        assert_eq!(in_progress(&mut host), 1);
+        assert_eq!(motion_ended(&mut host), 0);
+        host.advance(0.5);
+        assert_eq!(in_progress(&mut host), 0);
+        assert_eq!(motion_ended(&mut host), 1);
+    }
+
+    #[test]
+    fn move_to_point_fourth_argument_is_a_speed() {
+        // hoplight.sx: MoveToPoint(AipGetTargetPosition(), navSpeed), re-issued every frame.
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Rat", [0.0; 3]);
+        let args = [4.0, 0.0, 0.0, 2.0].map(Value::Float);
+        host.call_native(2, "MoveToPoint", &args, &signature("MoveToPoint", -4))
+            .unwrap();
+        host.advance(1.0);
+        assert!((host.actors[&2].position[0] - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn active_body_turns_toward_its_target() {
+        // hoplight.sx "Pivot": AibSetDeactive(0), then the engine turns the actor.
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "player", [10.0, 0.0, 0.0]);
+        host.set_avatar(1);
+        host.register_actor(2, "Hoplight", [0.0; 3]);
+        host.call_native(
+            2,
+            "AibSetDeactive",
+            &[Value::Int(0)],
+            &signature("AibSetDeactive", -1),
+        )
+        .unwrap();
+        let args = [Value::Handle(2), Value::Float(5.0)];
+        host.call_native(
+            2,
+            "SetGroundMaxTurnSpeed",
+            &args,
+            &signature("SetGroundMaxTurnSpeed", -2),
+        )
+        .unwrap();
+        host.advance(0.1);
+        let f = host.actors[&2].facing;
+        let yaw = f[0].atan2(f[2]);
+        assert!(
+            yaw > 0.0 && yaw < 0.51,
+            "turned by at most 5 rad/s * 0.1 s, got {yaw}"
+        );
+        for _ in 0..10 {
+            host.advance(0.1);
+        }
+        let f = host.actors[&2].facing;
+        assert!((f[0] - 1.0).abs() < 1e-3 && f[2].abs() < 1e-3);
     }
 }

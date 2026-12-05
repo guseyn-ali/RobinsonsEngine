@@ -93,7 +93,7 @@ pub fn opcode_info(op: u16) -> Option<OpcodeInfo> {
         0x0015 => ("div", 1, None, 2, 1),
         0x0016 => ("mod", 1, None, 2, 1),
         0x0017 => ("neg", 1, None, 1, 1),
-        0x0018 => ("i2f", 1, None, 1, 1),
+        0x0018 => ("abs", 1, None, 1, 1),
         0x0019 => ("shl", 1, None, 2, 1),
         0x001B => ("to_bool", 1, None, 1, 1),
         0x001C => ("or_bool", 1, None, 1, 1),
@@ -247,6 +247,42 @@ pub fn disassemble(script: &SxScript) -> Vec<FunctionDisasm> {
             }
         })
         .collect()
+}
+
+/// Animation scripts (`data/characters/*.sx`, named by `.AP` `anim1`) hold one function per
+/// action, e.g. `fn BlAr { SG_StartMotion("BACKLEFT_ACROSSRIGHT", 0, 0, 0); while
+/// !MotionEnded(0) { wait } EndAction("BlAr") }`. Returns `(function name, motion)` for every
+/// function whose first call to `SG_StartMotion` takes a literal motion name as its first of
+/// four arguments (the `push_str` four instructions before the call).
+pub fn action_start_motions(script: &SxScript) -> Vec<(String, String)> {
+    let Some(target) = script
+        .functions
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case("SG_StartMotion"))
+        .map(|f| f.code_start_word)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for f in disassemble(script) {
+        let Ok(instrs) = &f.result else {
+            continue;
+        };
+        let Some(ci) = instrs
+            .iter()
+            .position(|i| i.operand == Operand::Call(target as u16))
+        else {
+            continue;
+        };
+        let motion = ci.checked_sub(4).and_then(|k| match instrs[k].operand {
+            Operand::Str(s) if instrs[k].opcode == 0x0004 => script.strings.get(s as usize),
+            _ => None,
+        });
+        if let Some(m) = motion {
+            out.push((f.name.clone(), m.clone()));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -647,7 +683,7 @@ pub fn pretty_function(
             }
             0x0018 => {
                 let x = pop_arg(&mut stack, &mut clean);
-                stack.push((format!("float({x})"), false));
+                stack.push((format!("abs({x})"), false));
             }
             0x001B | 0x001C => {
                 let x = pop_arg(&mut stack, &mut clean);
@@ -837,6 +873,61 @@ mod tests {
         assert_eq!(instrs[2].operand, Operand::Call(5));
         assert_eq!(instrs[3].operand, Operand::Jump(0));
         assert_eq!(instrs[4].operand, Operand::None);
+    }
+
+    #[test]
+    fn action_start_motions_reads_literal_first_argument() {
+        use crate::sx::{SxFunction, SxHeader};
+        // fn BlAr (w0..14): SG_StartMotion("BACKLEFT_ACROSSRIGHT", 0, 0, 0); ret
+        // fn Play (w14..28): SG_StartMotion(motion_var, 0, 0, 0); ret   (not literal: skipped)
+        // fn SG_StartMotion (w28..29): ret
+        let words: Vec<u16> = vec![
+            0x0004, 0, 0x0002, 0, 0, 0x0002, 0, 0, 0x0002, 0, 0, 0x0027, 28, 0x002E, //
+            0x0000, 0, 0x0002, 0, 0, 0x0002, 0, 0, 0x0002, 0, 0, 0x0027, 28, 0x002E, //
+            0x002E,
+        ];
+        let func = |name: &str, s: u32, e: u32| SxFunction {
+            name: name.to_owned(),
+            hash: 0,
+            code_start_word: s,
+            code_end_word: e,
+        };
+        let script = SxScript {
+            header: SxHeader {
+                version: 0x100A,
+                endian_magic: 0x1234_5678,
+                file_size: 0,
+                source_sx: String::new(),
+                sla_name: String::new(),
+                code_words: words.len() as u32,
+                line_count: 0,
+                scope_count: 0,
+                table_4c_count: 0,
+                table_50_count: 0,
+                table_54_count: 0,
+                string_count: 1,
+                table_58_count: 0,
+                func_slot_count: 3,
+                table_60_count: 0,
+            },
+            sections: vec![],
+            bytecode: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            scopes: vec![],
+            vars: vec![],
+            natives: vec![],
+            functions: vec![
+                func("BlAr", 0, 14),
+                func("Play", 14, 28),
+                func("SG_StartMotion", 28, 29),
+            ],
+            strings: vec!["BACKLEFT_ACROSSRIGHT".to_owned()],
+            switch_records: vec![],
+            bytes_accounted: 0,
+        };
+        assert_eq!(
+            action_start_motions(&script),
+            vec![("BlAr".to_owned(), "BACKLEFT_ACROSSRIGHT".to_owned())]
+        );
     }
 
     #[test]
