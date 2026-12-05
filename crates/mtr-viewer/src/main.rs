@@ -386,6 +386,33 @@ fn campath_debug_lines(dbl_path: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
     segs
 }
 
+fn navmesh_debug_lines(file: &Path) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
+    let Ok(bytes) = std::fs::read(file) else {
+        return Vec::new();
+    };
+    let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) else {
+        return Vec::new();
+    };
+    let color = [0.2, 1.0, 0.35, 1.0];
+    let mut segs = Vec::new();
+    for ch in &dbl.chunks {
+        if ch.kind == mtr_formats::navmesh::CHUNK_NAVMESH {
+            if let Ok(nm) = mtr_formats::navmesh::NavMeshChunk::parse(ch.data) {
+                let lift = |p: [f32; 3]| [p[0], p[1] + 0.04, p[2]];
+                for tri in &nm.tris {
+                    let a = lift(nm.verts[tri.verts[0] as usize]);
+                    let b = lift(nm.verts[tri.verts[1] as usize]);
+                    let c = lift(nm.verts[tri.verts[2] as usize]);
+                    segs.push((a, b, color));
+                    segs.push((b, c, color));
+                    segs.push((c, a, color));
+                }
+            }
+        }
+    }
+    segs
+}
+
 fn drain_sfx(sc: &mut scripts::ScriptRuntime, sfx: &mut sfx::SfxEngine, listener: [f32; 3]) {
     for ev in sc.pending_sfx.drain(..) {
         match ev {
@@ -1309,6 +1336,8 @@ fn screenshot(
         if cli.collision {
             r.add_debug_volumes(&sfx.emitter_debug_boxes());
             r.add_debug_lines(&campath_debug_lines(&cli.file));
+        r.add_debug_lines(&navmesh_debug_lines(&cli.file));
+            r.add_debug_lines(&navmesh_debug_lines(&cli.file));
         }
         drain_sfx(s, &mut sfx, cam.pos.to_array());
         println!("{}", s.summary());
@@ -1326,6 +1355,7 @@ fn screenshot(
         sfx.load_emitters_from_dbl(&cli.file, cam.pos.to_array());
         r.add_debug_volumes(&sfx.emitter_debug_boxes());
         r.add_debug_lines(&campath_debug_lines(&cli.file));
+        r.add_debug_lines(&navmesh_debug_lines(&cli.file));
     }
     if let (Some(p), true) = (play.as_ref(), cut_player.is_some()) {
         r.update_actor_vertices(&vec![Vec::new(); p.actor().batches.len()]);
@@ -1559,6 +1589,7 @@ impl ApplicationHandler for App {
         renderer.show_collision_tags = self.cli.collision_tags;
         renderer.add_debug_volumes(&self.sfx.emitter_debug_boxes());
         renderer.add_debug_lines(&campath_debug_lines(&self.cli.file));
+        renderer.add_debug_lines(&navmesh_debug_lines(&self.cli.file));
         if !self.cli.no_particles {
             self.particles
                 .load_level(&self.cli.file, &self.scene, &mut renderer);
@@ -1842,6 +1873,8 @@ impl ApplicationHandler for App {
                                     .add_debug_volumes(&self.sfx.emitter_debug_boxes());
                                 s.renderer
                                     .add_debug_lines(&campath_debug_lines(&self.cli.file));
+                                s.renderer
+                                    .add_debug_lines(&navmesh_debug_lines(&self.cli.file));
                                 if !self.cli.no_particles {
                                     self.particles.load_level(
                                         &self.cli.file,

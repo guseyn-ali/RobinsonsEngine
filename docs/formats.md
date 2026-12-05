@@ -1145,3 +1145,13 @@ Reader: `crates/mtr-formats/src/varlib.rs`; CLI: `mtr varlib list|scan`. Checked
 - 🔍 **Tag & value types (`tag & 0x0FFF` = key index into key table; `tag >> 12` = value type):**
   - `0` → `u8` (1,754 fields: bools/small ints), `1` → `i16` (129 fields), `3` → `f32` (406 fields), `4` → NUL-terminated string (1,545 fields), `6` → `[u8; 3]` RGB (115 fields), `7` → `[u8; 4]` RGBA (62 fields), `8` → `[f32; 3]` Vec3 (16 fields).
 - ✅ **Key table (`0x8322..0x931A`):** 319 NUL-terminated ASCII/Latin-1 key names (`0..318`).
+
+## ✅ Navigation mesh — chunk `0x0284` (E24 K2)
+
+Reader: `crates/mtr-formats/src/navmesh.rs`; CLI: `mtr navmesh list|scan`. Checked with `mtr navmesh scan`: **18** level `.DBL`s, **138** `0x0284` chunks, **10,099** triangles, **7,074** vertices, **531,106 / 532,576** bytes accounted (the remaining 1,470 bytes are alignment padding after odd-sized leaf arrays), **0 problems**. Verified visually by drawing `0x0284` triangle edges over `--collision` on `a2_oldtown.DBL`: green navmesh triangles align cleanly with the walkable street floor.
+
+- ✅ **Header (`0x20` bytes):** `u32 off_tris` (`0x20`), `u32 off_verts` (`off_tris + tri_count * 16`), `u32 off_tree` (`off_verts + vert_count * 12`), `u16 tri_count`, `u16 vert_count`, `4 × f32` bounding sphere `(cx, cy, cz, r)`.
+- ✅ **Triangles (`off_tris..off_verts`, 16 B each):** `u32 flags`, `[u16; 3] neighbors` (`0xFFFF` = boundary edge, else `< tri_count`), `[u16; 3] verts` (`< vert_count`).
+- ✅ **Vertices (`off_verts..off_tree`, 12 B each):** `[f32; 3]` world-space positions (Y-up).
+- 🔍 **Spatial tree (`off_tree..len`, 36 B nodes):** internal nodes (`tag != 0x80000000`, 8 × `i32` child offsets / `-1`) and leaf nodes (`tag == 0x80000000`, `nt`, `ne`, `off_tri_list` → `u16[nt]`, `off_edge_tris` → `u8[ne]`, `off_edge_mask` → `u8[ne]`).
+- **Still open:** exact bit meanings of `NavMeshTri::flags` and the quadtree split axes/edge mask semantics.

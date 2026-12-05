@@ -12,6 +12,7 @@ mod lang;
 mod light;
 mod mat;
 mod mesh;
+mod navmesh;
 mod particle;
 mod props;
 mod render;
@@ -47,6 +48,11 @@ enum Cmd {
     Ai {
         #[command(subcommand)]
         cmd: AiCmd,
+    },
+    /// Work with 0x0284 navmesh chunks
+    Navmesh {
+        #[command(subcommand)]
+        cmd: NavmeshCmd,
     },
     /// Work with .dbl chunk bundles
     Dbl {
@@ -274,6 +280,14 @@ pub(crate) enum DblCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum NavmeshCmd {
+    /// List 0x0284 navmesh chunks in a .dbl
+    List { file: PathBuf },
+    /// Parse every 0x0284 navmesh chunk under a directory
+    Scan { dir: PathBuf },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum AiCmd {
     /// Survey enemy AI scripts, .AP parameters, and weapons.lib records
     Survey {
@@ -321,5 +335,6 @@ fn main() -> Result<()> {
         Cmd::Tables { cmd } => tables::run(cmd),
         Cmd::Varlib { cmd } => varlib::run(cmd),
         Cmd::Ai { cmd } => ai::run(cmd),
+        Cmd::Navmesh { cmd } => navmesh::run(cmd),
     }
 }

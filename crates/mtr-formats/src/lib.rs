@@ -15,6 +15,7 @@ pub mod lang;
 pub mod light;
 pub mod material;
 pub mod mesh;
+pub mod navmesh;
 pub mod node;
 pub mod particle;
 pub mod props;
