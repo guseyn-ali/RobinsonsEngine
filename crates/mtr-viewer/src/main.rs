@@ -1394,9 +1394,8 @@ fn screenshot(
         r.add_debug_lines(&campath_debug_lines(&cli.file));
         r.add_debug_lines(&navmesh_debug_lines(&cli.file));
     }
-    if let (Some(p), true) = (play.as_ref(), cut_player.is_some()) {
-        r.update_actor_vertices(&vec![Vec::new(); p.actor().batches.len()]);
-    }
+    // A cutscene's MainCharacter track brings its own Wilbur, so hide the player model.
+    r.actor_hidden = play.is_some() && cut_player.is_some();
     let mover_time = if cli.scripts {
         cli.walk.max(cli.time)
     } else {
@@ -2024,10 +2023,9 @@ impl ApplicationHandler for App {
                                 .count();
                             println!("picked up {kind}: {n} ({left} left)");
                         }
-                        if self.cutscene.is_some() {
-                            s.renderer
-                                .update_actor_vertices(&vec![Vec::new(); p.actor().batches.len()]);
-                        } else {
+                        // A cutscene's MainCharacter track brings its own Wilbur.
+                        s.renderer.actor_hidden = self.cutscene.is_some();
+                        if !s.renderer.actor_hidden {
                             s.renderer.update_actor_vertices(&p.posed_actor());
                         }
                         // Arrow keys orbit the game camera with a 2.5 s manual hold timer.

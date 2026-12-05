@@ -188,6 +188,8 @@ pub struct Renderer {
     particle_instances: Option<wgpu::Buffer>,
     /// The player model, drawn in both normal and collision views.
     actor: Vec<GpuBatch>,
+    /// Skip drawing the player model (cutscenes bring their own Wilbur).
+    pub actor_hidden: bool,
     /// Level characters, every member's batches one after another.
     cast: Vec<GpuBatch>,
     /// Draw the collision mesh instead of the visible geometry.
@@ -483,6 +485,7 @@ impl Renderer {
             particle_batches: Vec::new(),
             particle_instances: None,
             actor: Vec::new(),
+            actor_hidden: false,
             cast: Vec::new(),
             show_collision: false,
             show_collision_tags: false,
@@ -962,7 +965,11 @@ impl Renderer {
                     .chain(extra_prop)
                     .chain(extra)
                     .chain(extra_dbg)
-                    .chain(&self.actor)
+                    .chain(if self.actor_hidden {
+                        &[][..]
+                    } else {
+                        &self.actor[..]
+                    })
                     .chain(&self.cast)
                     .filter(|b| {
                         b.blend == blend
