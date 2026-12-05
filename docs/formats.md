@@ -592,6 +592,14 @@ value, in/out tangents). Levels start a driver from `.AP`: `animatedinstancecont
 `ai/driver_type` (`oneshot`, `oneshotanddone`, `loop`) say what to play. In `a1_egypt` this drives the
 collapsing pillars, crumbling floors, shattering statues and rumbling rocks.
 
+Over all `.AP` files there are 177 `animatedinstancecontrol.sx` controllers. 153 set
+`ai/driver_start_end_times=True` and give start/end values. The other 24 set it to `False` and give
+no values; the viewer then plays the driver over its curves' whole key range (`a1_sciencefair`
+`HideBooks` 0→1, `a1_subbasement2` grates 0→49). Some name no driver (`a1_subbasement2`
+`FallingGrate_A`, `a1_robinson` `train`): every driver under `ai/instanceName` runs.
+`ai/driver2_enable=True` adds a second driver with the same keys under `ai/driver2_*`
+(`a2_altfuture_warehouse` cranes: the swing goes back to zero, then the platform drops).
+
 | Claim | Status | Evidence |
 |---|---|---|
 | Offset-table layout of all three chunks; 20-byte channels; 28-byte keys | ✅ | every record of all 8 levels ends exactly at the next offset (or its `0xEE` padding); 0 problems |
@@ -603,6 +611,7 @@ collapsing pillars, crumbling floors, shattering statues and rumbling rocks.
 | A pillar falls by eye | ✅ | `a1_egypt`, `--send-msg Go_Controller_Set1 --msg-time 9`: `PillarBig9Pcs_1` topples into pieces on the floor |
 | Bit `0x20` on some targets, `layer` 0/1 (summed), the `0x98` flags word, the curve flags word | ❓ | |
 | The `Time` driver (160 `a1_egypt` nodes) | ❓ | no controller names it; the viewer leaves it at 0 (the rest pose) |
+| `ai/driver_start_end_times=False` = play the driver's whole key range | 🔍 | those 24 controllers give no values, and the key ranges fit what the names say (`HideBooks` 0..1, grates 0..49, `DropSign` 1..75). By eye: `FallingGrate_A` swings down flat into a walkway (`--send-msg GO_FallingGrate_A --msg-time 3`) |
 | Driven pieces are solid and their collision moves with them | 🔍 | `a1_egypt` Room 1's breakable tiles (`Room_02BrokFloor*`, `Rm1Flr_BigChunk*`) sit at floor height over holes in `0x280`, with the kill plane `Death_Area1` underneath: the game must collide with the pieces. The viewer uses each animated node's mesh. Checked headless: Wilbur crosses the tiles, and dies when he rides `Rm1Flr_BigChunk7` down. Open: 3 never-animated tiles (`Room_02BrokFloor6`/`15`/`16`) over a hole have no collision yet; `0x281` (not decoded) may say what the game really uses |
 
 ## ❓ Binary formats still to decode

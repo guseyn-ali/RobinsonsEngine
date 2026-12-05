@@ -111,7 +111,9 @@ impl DrivenPlayer {
     }
 
     /// Starts (or resets) a driver as `TriggerAnimatedInstance` asks; `instance_node` is the
-    /// `ai/instanceName` scene node. Returns a log line.
+    /// `ai/instanceName` scene node. `range` is `ai/driver_start_value`/`end_value`; `None`
+    /// (`ai/driver_start_end_times=False`) plays each driver over its curves' key range. With
+    /// no `driver` name every driver under the instance runs. Returns a log line.
     #[allow(clippy::too_many_arguments)]
     pub fn trigger(
         &mut self,
@@ -119,46 +121,69 @@ impl DrivenPlayer {
         instance_node: Option<u32>,
         driver: &str,
         duration: f32,
-        (start, end): (f32, f32),
+        range: Option<(f32, f32)>,
         kind: &str,
         action: &str,
         reset: bool,
         immediate: bool,
     ) -> String {
-        if reset || action.eq_ignore_ascii_case("return_to_zero") {
-            // The named driver, else every driver under the instance; back to rest at once
-            // (guessed: the game may ease back over `ai/driver_duration`).
-            let drivers = match self.anim.driver_by_name(driver) {
-                Some(d) => vec![d],
-                None => instance_node
-                    .map(|n| self.drivers_under(n))
-                    .unwrap_or_default(),
-            };
+        let back = reset || action.eq_ignore_ascii_case("return_to_zero");
+        let drivers = match self.anim.driver_by_name(driver) {
+            Some(d) => vec![d],
+            None if driver.is_empty() || back => instance_node
+                .map(|n| self.drivers_under(n))
+                .unwrap_or_default(),
+            None => return format!("{instance}: no driver named {driver:?}"),
+        };
+        if back {
+            // Back to rest at once (guessed: `ai/driver_return_to_zero_type` is `immediate`
+            // in every controller that sets it).
             self.reset_drivers(&drivers);
             return format!("{instance}: reset {} drivers", drivers.len());
         }
-        let Some(d) = self.anim.driver_by_name(driver) else {
-            return format!("{instance}: no driver named {driver:?}");
-        };
-        if immediate || duration <= 1e-4 {
-            self.values[d] = end;
-            self.runs[d] = None;
-        } else {
-            self.values[d] = start;
-            self.runs[d] = Some(Run {
-                from: start,
-                to: end,
-                duration,
-                elapsed: 0.0,
-                looped: kind.eq_ignore_ascii_case("loop"),
-            });
+        let mut parts = Vec::new();
+        for &d in &drivers {
+            let (start, end) = range.or_else(|| self.key_range(d)).unwrap_or((0.0, 0.0));
+            if immediate || duration <= 1e-4 {
+                self.values[d] = end;
+                self.runs[d] = None;
+            } else {
+                self.values[d] = start;
+                self.runs[d] = Some(Run {
+                    from: start,
+                    to: end,
+                    duration,
+                    elapsed: 0.0,
+                    looped: kind.eq_ignore_ascii_case("loop"),
+                });
+            }
+            parts.push(format!(
+                "{} {start}->{end}",
+                self.anim.drivers[d].attribute()
+            ));
         }
         self.dirty = true;
+        if parts.is_empty() {
+            return format!("{instance}: no drivers to run");
+        }
         format!(
-            "{instance}: driver {} {start}->{end} over {duration}s{}",
-            self.anim.drivers[d].attribute(),
+            "{instance}: driver {} over {duration}s{}",
+            parts.join(", "),
             if immediate { " (immediate)" } else { "" }
         )
+    }
+
+    /// Lowest and highest key time over every curve driver `d` feeds.
+    fn key_range(&self, d: usize) -> Option<(f32, f32)> {
+        let (lo, hi) = self
+            .anim
+            .nodes
+            .iter()
+            .flat_map(|n| n.channels.iter().filter(|c| c.driver as usize == d))
+            .filter_map(|c| self.anim.curves.get(c.curve as usize))
+            .flat_map(|c| c.keys.iter().map(|k| k.time))
+            .fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        (lo <= hi).then_some((lo, hi))
     }
 
     /// Every driver that animates `node` or anything below it.

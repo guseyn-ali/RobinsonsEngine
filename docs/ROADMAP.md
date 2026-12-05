@@ -193,7 +193,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 ### F17: Driven-key animation `0x98` / `0x99` / `0x9A` (and events `0x9B` / `0x9C`)
 - **Status:** mostly done (Claude, branch ai/S1-egypt-playable): `0x98`/`0x99`/`0x9A` decoded,
   `mtr driven list/scan` (8 levels, 1,242 animated nodes, 5,964 curves, 0 problems), played in the
-  viewer through `TriggerAnimatedInstance`. Open: `0x9B`/`0x9C` (particle and sound events keyed to
+  viewer through `TriggerAnimatedInstance` (also controllers with no start/end values or no driver
+  name, and the second driver `ai/driver2_*`). Open: `0x9B`/`0x9C` (particle and sound events keyed to
   drivers, `~b(curve,driver)`), the `Time` driver, flag bits, whether collision follows (`0x281`).
   · **Size:** M
 - **Touches:** `crates/mtr-formats/src/driven.rs`, `crates/mtr-tool/src/driven.rs`,

@@ -389,6 +389,9 @@ pub enum HostAction {
         duration: f32,
         start: f32,
         end: f32,
+        /// `ai/driver_start_end_times`: use `start`/`end`. When false (24 controllers, which
+        /// give no values) the driver plays over its curves' whole key range.
+        start_end_times: bool,
         /// `ai/driver_type`: `oneshot`, `oneshotanddone`, `loop`.
         kind: String,
         /// `ai/driver_action`: `start` or `return_to_zero`.
@@ -3742,19 +3745,41 @@ impl Host for WorldHost {
                         .map(|v| parse_param_float(&v))
                         .unwrap_or(d)
                 };
-                let action = HostAction::TriggerAnimatedInstance {
-                    actor: caller,
-                    instance: text(self, "ai/instanceName"),
-                    driver: text(self, "ai/driver_name"),
-                    duration: num(self, "ai/driver_duration", 1.0),
-                    start: num(self, "ai/driver_start_value", 0.0),
-                    end: num(self, "ai/driver_end_value", 0.0),
-                    kind: text(self, "ai/driver_type"),
-                    action: text(self, "ai/driver_action"),
-                    reset: flag(0),
-                    immediate: flag(1),
+                let truthy = |host: &mut Self, k: &str| {
+                    host.lookup_param(caller, k)
+                        .map(|v| v.as_str().trim().eq_ignore_ascii_case("true"))
                 };
-                self.pending_actions.push(action);
+                let (reset, immediate) = (flag(0), flag(1));
+                let instance = text(self, "ai/instanceName");
+                // `ai/driver_*`, then the optional second driver `ai/driver2_*` on the same
+                // instance (the `a2_altfuture_warehouse` cranes: swing back, then drop).
+                for prefix in ["ai/driver", "ai/driver2"] {
+                    if prefix == "ai/driver2"
+                        && truthy(self, "ai/driver2_enable") != Some(true)
+                    {
+                        break;
+                    }
+                    let key = |k: &str| format!("{prefix}_{k}");
+                    let has_values = self
+                        .lookup_param(caller, &key("start_value"))
+                        .is_some()
+                        || self.lookup_param(caller, &key("end_value")).is_some();
+                    let action = HostAction::TriggerAnimatedInstance {
+                        actor: caller,
+                        instance: instance.clone(),
+                        driver: text(self, &key("name")),
+                        duration: num(self, &key("duration"), 1.0),
+                        start: num(self, &key("start_value"), 0.0),
+                        end: num(self, &key("end_value"), 0.0),
+                        start_end_times: truthy(self, &key("start_end_times"))
+                            .unwrap_or(has_values),
+                        kind: text(self, &key("type")),
+                        action: text(self, &key("action")),
+                        reset,
+                        immediate,
+                    };
+                    self.pending_actions.push(action);
+                }
                 Vec::new()
             }
             "IsCutScenePlaying" => {
