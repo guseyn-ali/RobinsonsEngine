@@ -120,10 +120,22 @@ pub struct AiState {
     /// hoplights, sentries, bugs, bots... Such actors are solid to Wilbur and each other.
     pub has_body: bool,
     pub body_deactive: bool,
-    /// `AibSetDeactive(0)` was called. Wilbur.exe (`0x537bc0`) only sets `AiBodyControl`'s
-    /// active flag to `arg == 0`; that an active body turns toward the target is our guess.
+    /// `AiBodyControl`'s active flag (`AibSetDeactive(0)` sets it; Wilbur.exe `0x549170`). An
+    /// active body with no turn command faces its perception target while not moving forward
+    /// (R1 K4b, `0x5493d0`).
     pub body_turning: bool,
+    /// Turn rate of the navmesh follower (guessed rad/s; set by `SetGroundMaxTurnSpeed`).
     pub turn_speed: f32,
+    /// `SimpleGroundController` turn clamp in rad/s (axis 3, default ±1200 from `0x5d0dc0`):
+    /// the rate of body turns. 1200 rad/s lands on the heading within one frame.
+    pub max_turn_speed: f32,
+    /// The explicit `AiBodyControl` turn command (`AibTurnToPoint` / `AibTurnAtSpeed`).
+    pub body_turn: BodyTurn,
+    /// `max_turn_speed` before `AibTurnAtSpeed` raised it; restored when the turn ends.
+    pub saved_max_turn: Option<f32>,
+    /// The point a `MoveToPoint` move faces: Wilbur.exe's move method (`0x5d1a70`) ends with
+    /// a face-point call at full turn input, so a moving actor turns toward where it goes.
+    pub move_face: Option<[f32; 3]>,
     /// `SimpleGroundController` limits (Wilbur.exe, R1 K4b): the forward and side inputs are
     /// clamped to ±these; defaults 5 / 5 / 5 from the constructor at `0x5d0dc0`.
     pub max_forward_speed: f32,
@@ -140,6 +152,19 @@ pub struct AiState {
     pub weapon_target_offset: [f32; 3],
     pub weapon_target_pos: Option<[f32; 3]>,
     pub spy_text: String,
+}
+
+/// An explicit `AiBodyControl` turn (Wilbur.exe R1 K4b).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BodyTurn {
+    #[default]
+    None,
+    /// `AibTurnToPoint`: face the point at the ground controller's max turn speed; done when
+    /// the heading is reached.
+    ToPoint([f32; 3]),
+    /// `AibTurnAtSpeed(v)`: spin at v rad/s (positive = towards +X from +Z) until
+    /// `AibStopTurning`.
+    AtSpeed(f32),
 }
 
 impl Default for AiState {
@@ -174,6 +199,10 @@ impl Default for AiState {
             body_deactive: false,
             body_turning: false,
             turn_speed: 6.0, // guessed rad/s
+            max_turn_speed: 1200.0,
+            body_turn: BodyTurn::None,
+            saved_max_turn: None,
+            move_face: None,
             max_forward_speed: 5.0,
             max_side_speed: 5.0,
             max_speed: 5.0,
@@ -708,6 +737,25 @@ impl WorldHost {
                 .last_known_pos
                 .or_else(|| self.actors.get(&h).map(|t| t.position))
         }
+    }
+
+    /// `AiPerception`'s target point (Wilbur.exe `0x54aa70`, R1 K4b): none while perception is
+    /// deactivated or nothing was perceived since `AipReset`; else the latest stimulus point.
+    /// Our only stimulus is a sighting by `AipInsight` (that the exe's stimulus A is sight is a
+    /// guess); while the target is in sight the stimulus is its live position.
+    fn perceived_point(&self, caller: u32) -> Option<[f32; 3]> {
+        let me = self.actors.get(&caller)?;
+        if me.ai.perception_deactive {
+            return None;
+        }
+        let last = me.ai.last_known_pos?;
+        if me.ai.in_sight {
+            let h = me.ai.target_handle;
+            if let Some(t) = self.actors.get(&h) {
+                return Some(t.position);
+            }
+        }
+        Some(last)
     }
 
     fn ai_target_distance_sq(&self, caller: u32) -> f32 {
@@ -1334,29 +1382,69 @@ impl WorldHost {
         }
         let pre_positions: BTreeMap<u32, [f32; 3]> =
             self.actors.iter().map(|(&h, a)| (h, a.position)).collect();
-        // `Aib` body turning: after `AibSetDeactive(0)` the engine turns the actor toward its
-        // AI target (hoplight.sx's "Pivot" state only calls `AibSetDeactive(0)` and waits).
-        // Skipped while the navmesh follower steers.
-        let body_targets: Vec<(u32, [f32; 3])> = self
+        // `AiBodyControl` turning (Wilbur.exe, R1 K4b). Explicit commands: `AibTurnAtSpeed`
+        // spins, `AibTurnToPoint` faces a point at the ground controller's max turn speed. With
+        // no command, an active body (`AibSetDeactive(0)`) faces its perception target while
+        // its forward input is 0 (`0x5493d0`); hoplight.sx's "Pivot" state relies on this.
+        // A `MoveToPoint` move faces its point at the same rate (`0x5d1a70`).
+        // Which command channel blocks the automatic turn is simplified: any command does.
+        let body_turns: Vec<(u32, BodyTurn, Option<[f32; 3]>)> = self
             .actors
             .iter()
-            .filter(|(_, a)| a.ai.body_turning && !a.ai.navmesh_active && !a.dead)
-            .filter_map(|(&h, _)| self.ai_target_pos(h).map(|p| (h, p)))
+            .filter(|(_, a)| !a.dead)
+            .filter_map(|(&h, a)| match a.ai.body_turn {
+                BodyTurn::None if a.move_target.is_some() && a.ai.move_face.is_some() => {
+                    Some((h, BodyTurn::None, a.ai.move_face))
+                }
+                BodyTurn::None => {
+                    let still = a.move_target.is_none()
+                        && a.ai.move_forward_speed == 0.0
+                        && !a.ai.navmesh_active;
+                    (a.ai.body_turning && still)
+                        .then(|| self.perceived_point(h))
+                        .flatten()
+                        .map(|p| (h, BodyTurn::None, Some(p)))
+                }
+                BodyTurn::ToPoint(p) => Some((h, a.ai.body_turn, Some(p))),
+                BodyTurn::AtSpeed(_) => Some((h, a.ai.body_turn, None)),
+            })
             .collect();
-        for (handle, tp) in body_targets {
+        for (handle, cmd, point) in body_turns {
             let Some(actor) = self.actors.get_mut(&handle) else {
                 continue;
             };
-            let dx = tp[0] - actor.position[0];
-            let dz = tp[2] - actor.position[2];
-            if dx * dx + dz * dz < 1e-4 {
-                continue;
-            }
-            let target_yaw = dx.atan2(dz);
             let cur_yaw = actor.base_yaw + actor.rot[1];
-            let diff = wrap_angle(target_yaw - cur_yaw);
-            let max_turn = actor.ai.turn_speed.max(0.1) * dt;
-            let new_yaw = cur_yaw + diff.clamp(-max_turn, max_turn);
+            let new_yaw = match (cmd, point) {
+                (BodyTurn::AtSpeed(v), _) => cur_yaw + v * dt,
+                (_, Some(tp)) => {
+                    let dx = tp[0] - actor.position[0];
+                    let dz = tp[2] - actor.position[2];
+                    let diff = if dx == 0.0 && dz == 0.0 {
+                        0.0
+                    } else {
+                        wrap_angle(dx.atan2(dz) - cur_yaw)
+                    };
+                    let step = actor.ai.max_turn_speed.abs() * dt;
+                    if diff.abs() <= step {
+                        // The controller lands exactly on the heading; a finished turn
+                        // command clears and restores the saved max turn (`0x549640`).
+                        if matches!(cmd, BodyTurn::ToPoint(_)) {
+                            actor.ai.body_turn = BodyTurn::None;
+                            if let Some(m) = actor.ai.saved_max_turn.take() {
+                                // Only ever lowered back (`0x549640`).
+                                actor.ai.max_turn_speed = actor.ai.max_turn_speed.min(m);
+                            }
+                        }
+                        if diff == 0.0 {
+                            continue;
+                        }
+                        cur_yaw + diff
+                    } else {
+                        cur_yaw + step * diff.signum()
+                    }
+                }
+                _ => continue,
+            };
             actor.rot[1] = new_yaw - actor.base_yaw;
             actor.facing = [new_yaw.sin(), 0.0, new_yaw.cos()];
             self.pending_actions.push(HostAction::ActorRotated {
@@ -2938,8 +3026,12 @@ impl Host for WorldHost {
                     // Speed 0 is a zero input: the actor stops (before K4b we snapped to the point).
                     if dist <= 1e-3 || eff <= 1e-6 {
                         a.move_target = None;
+                        a.ai.move_face = None;
                     } else {
                         a.move_target = Some((a.position, target, 0.0, dist / eff));
+                        // Which point the exe faces is simplified: the target (its second path)
+                        // or the position plus a travel direction (its first path).
+                        a.ai.move_face = Some(target);
                     }
                 }
                 Vec::new()
@@ -3525,10 +3617,9 @@ impl Host for WorldHost {
             }
             "AipGetTargetPosition" => {
                 self.record_call(name, ImplKind::Real);
-                let p = self
-                    .ai_target_pos(caller)
-                    .or_else(|| self.actors.get(&caller).map(|a| a.position))
-                    .unwrap_or([0.0; 3]);
+                // Wilbur.exe `0x53c470`: the perception target point, or (0, 0, 0) when there
+                // is none (R1 K4b).
+                let p = self.perceived_point(caller).unwrap_or([0.0; 3]);
                 vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
             }
             "AipTargetHandle" => {
@@ -3560,13 +3651,9 @@ impl Host for WorldHost {
             }
             "AipGetAtLeastOneStimulis" => {
                 self.record_call(name, ImplKind::Real);
-                let stim = self.actors.get(&caller).is_some_and(|a| {
-                    // Wilbur.exe (`0x54a300`): 1 when one of two `AiPerception` floats (+0x12c,
-                    // +0x130) is non-zero and an int at +0x204 is 0; their meaning is unknown.
-                    a.ai.in_sight
-                        // Guess: a sighting counts as a stimulus for 2 s.
-                        || (a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= 2.0)
-                });
+                // Wilbur.exe `0x54a300` (R1 K4b): something was perceived since `AipReset`
+                // (one of the two stimulus times is set) and perception is not deactivated.
+                let stim = self.perceived_point(caller).is_some();
                 vec![Value::Int(i32::from(stim))]
             }
             "AipLastCollisionTime" => {
@@ -3766,45 +3853,56 @@ impl Host for WorldHost {
                 }
             }
             "AibTurnToPoint" => {
+                // Wilbur.exe `0x5494b0` (part of it runs through SecuROM; the readable end calls
+                // `0x5492b0`): face the point through the ground controller at its full turn
+                // input, i.e. at `max_turn_speed`. Skipped when the point is the actor's own x/z.
                 self.record_call(name, ImplKind::Real);
                 let pt = read_vec3(args, 0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    let dx = pt[0] - a.position[0];
-                    let dz = pt[2] - a.position[2];
-                    if dx * dx + dz * dz > 1e-6 {
-                        let yaw = dx.atan2(dz);
-                        let rel = yaw - a.base_yaw;
-                        let dur = 0.15;
-                        a.rot_target = Some((a.rot, [a.rot[0], rel, a.rot[2]], 0.0, dur));
+                    a.rot_target = None;
+                    if pt[0] != a.position[0] || pt[2] != a.position[2] {
+                        a.ai.body_turn = BodyTurn::ToPoint(pt);
                     }
                 }
                 Vec::new()
             }
             "AibStopTurning" => {
+                // Wilbur.exe `0x549130(0)`: zeroes every ground-controller input (so the forward
+                // drive stops too) and clears the turn command. The saved max turn stays.
                 self.record_call(name, ImplKind::Real);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.ang_vel = [0.0; 3];
                     a.rot_target = None;
+                    a.ai.body_turn = BodyTurn::None;
+                    a.move_target = None;
+                    a.ai.move_face = None;
+                    a.ai.move_forward_speed = 0.0;
                 }
                 Vec::new()
             }
             "AibTurnAtSpeed" => {
+                // Wilbur.exe `0x549590(v, 0, 0)`: turn input = v (rad/s) until `AibStopTurning`;
+                // raises the max turn to |v| first if it is lower, saving the old value.
                 self.record_call(name, ImplKind::Real);
-                let spd = args.first().map(Value::as_f32).unwrap_or(6.0);
+                let v = args.first().map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.turn_speed = spd;
+                    if a.ai.max_turn_speed < v.abs() {
+                        a.ai.saved_max_turn = Some(a.ai.max_turn_speed);
+                        a.ai.max_turn_speed = v.abs();
+                    }
+                    a.ai.body_turn = BodyTurn::AtSpeed(v);
                 }
                 Vec::new()
             }
             "SetGroundMaxTurnSpeed" => {
-                // `SetGroundMaxTurnSpeed(actor, speed)`: scripts pass 1, 3, 5, 8, 10 or 1000.
-                // In Wilbur.exe (`0x5d0bc0`) it sets the clamp range ±speed of the ground
-                // controller's turn input (axis 3, default ±1200). We use it as the turn rate in
-                // rad/s of the `Aib` body turning below: the unit is still a guess.
+                // `SetGroundMaxTurnSpeed(actor, speed)`: scripts pass 0.01 to 1000. Wilbur.exe
+                // (`0x5d0bc0`) sets the clamp range ±speed of the ground controller's turn input
+                // (axis 3, default ±1200), in rad/s (R1 K4b). Our navmesh follower also uses it.
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let spd = args.get(1).map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.max_turn_speed = spd.abs();
                     if spd > 0.0 {
                         a.ai.turn_speed = spd;
                     }
@@ -6283,11 +6381,14 @@ mod tests {
             .unwrap();
         host.advance(1.0);
         assert!((host.actors[&2].position[0] - 2.0).abs() < 1e-3);
+        // Wilbur.exe 0x5d1a70 faces the point at the max turn speed (default 1200 rad/s).
+        assert!((host.actors[&2].facing[0] - 1.0).abs() < 1e-4);
     }
 
     #[test]
     fn active_body_turns_toward_its_target() {
-        // hoplight.sx "Pivot": AibSetDeactive(0), then the engine turns the actor.
+        // hoplight.sx "Pivot": AibSetDeactive(0), then the engine turns the actor toward its
+        // perception target (Wilbur.exe 0x5493d0), once something was perceived.
         let mut host = WorldHost::new("test");
         host.register_actor(1, "player", [10.0, 0.0, 0.0]);
         host.set_avatar(1);
@@ -6299,6 +6400,25 @@ mod tests {
             &signature("AibSetDeactive", -1),
         )
         .unwrap();
+        host.advance(0.1);
+        assert_eq!(
+            host.actors[&2].facing,
+            [0.0, 0.0, 1.0],
+            "nothing perceived yet"
+        );
+        let pos = host
+            .call_native(
+                2,
+                "AipGetTargetPosition",
+                &[],
+                &signature("AipGetTargetPosition", 0),
+            )
+            .unwrap();
+        assert_eq!(pos, vec![Value::Float(0.0); 3], "no stimulus: (0, 0, 0)");
+        let seen = host
+            .call_native(2, "AipInsight", &[], &signature("AipInsight", 0))
+            .unwrap();
+        assert_eq!(seen, vec![Value::Int(1)]);
         let args = [Value::Handle(2), Value::Float(5.0)];
         host.call_native(
             2,
@@ -6319,6 +6439,55 @@ mod tests {
         }
         let f = host.actors[&2].facing;
         assert!((f[0] - 1.0).abs() < 1e-3 && f[2].abs() < 1e-3);
+    }
+
+    #[test]
+    fn body_turn_commands_follow_ai_body_control() {
+        // Wilbur.exe 0x549590 / 0x549130 / 0x5494b0: AibTurnAtSpeed spins at v rad/s until
+        // AibStopTurning; AibTurnToPoint faces the point at the max turn speed.
+        let yaw = |host: &WorldHost| {
+            let f = host.actors[&2].facing;
+            f[0].atan2(f[2])
+        };
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Sentry", [0.0; 3]);
+        host.call_native(
+            2,
+            "AibTurnAtSpeed",
+            &[Value::Float(1.0)],
+            &signature("AibTurnAtSpeed", -1),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            host.advance(0.1);
+        }
+        assert!((yaw(&host) - 0.5).abs() < 1e-4, "spun 1 rad/s for 0.5 s");
+        host.call_native(2, "AibStopTurning", &[], &signature("AibStopTurning", 0))
+            .unwrap();
+        host.advance(0.5);
+        assert!((yaw(&host) - 0.5).abs() < 1e-4, "stopped");
+        let args = [Value::Handle(2), Value::Float(1.0)];
+        host.call_native(
+            2,
+            "SetGroundMaxTurnSpeed",
+            &args,
+            &signature("SetGroundMaxTurnSpeed", -2),
+        )
+        .unwrap();
+        let pt = [-10.0, 0.0, 0.0].map(Value::Float);
+        host.call_native(2, "AibTurnToPoint", &pt, &signature("AibTurnToPoint", -3))
+            .unwrap();
+        host.advance(0.5);
+        assert!(
+            yaw(&host).abs() < 1e-4,
+            "turned 0.5 rad at 1 rad/s, got {}",
+            yaw(&host)
+        );
+        for _ in 0..20 {
+            host.advance(0.1);
+        }
+        assert!((yaw(&host) + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(host.actors[&2].ai.body_turn, BodyTurn::None, "done");
     }
 
     #[test]

@@ -436,10 +436,18 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
     registered. Pop/push counts were compared with our `signature()`: 470 agree, 159 agree on
     one path, 141 can't be read statically, 67 differ, 3 aren't in the exe.
   - K4a: all VM opcodes from the interpreter loop (`0x57F8A0`).
-  - K4b (started): `SimpleGroundController` decoded enough for `MoveToPoint` and the
-    `SetGroundMax*` setters; `AibSetDeactive`, `AnimFrame`, `AipGetAtLeastOneStimulis` read.
-- **Next (K4b):** what an active `AiBodyControl` does, `AiPerception` fields, the ground
-  controller's update and turn units, camera/cutscene code.
+  - K4b (in progress):
+    - `SimpleGroundController` decoded enough for `MoveToPoint`, the `SetGroundMax*` setters
+      and turning (turn units are rad/s).
+    - `AiBodyControl` read: auto-facing while standing, `AibTurnToPoint`/`AtSpeed`/
+      `StopTurning`.
+    - `AiPerception` stimulus fields, target point and `AipGetAtLeastOneStimulis` read.
+    - `AnimFrame` read.
+    - All of the above applied to the VM.
+- **Next (K4b):**
+  - Perception stimulus A (behind SecuROM) and who sets stimulus B.
+  - The head-look channel.
+  - Camera/cutscene code.
 
 ### R2: Fix native signatures from the exe table
 - **Status:** done (R2 branch `ai/R2-vm-from-exe`) · **Size:** M · **Depends:** R1 K3

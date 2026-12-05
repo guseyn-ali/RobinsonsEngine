@@ -150,8 +150,8 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
     it lasts 0.5 s (guess). Wilbur is excluded.
   - `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed (scripts pass variables named
     `speed`, `Roam__speed`, `navSpeed`). Unit read as m/s (guess).
-  - `AibSetDeactive(0)` turns the actor toward its AI target at `SetGroundMaxTurnSpeed`
-    (scripts pass 0.01–10; read as rad/s, guess). hoplight.sx "Pivot" relies on this.
+  - Body turning is now from Wilbur.exe (R1 K4b; see the movement bullet below). What is
+    still guessed: our only perception stimulus is a sighting by `AipInsight`.
   - `ActorGetUpVector` returns `(0, 1, 0)`; `AiwCreateAoe` uses the `weapons.lib` radius and
     damage (fallback 2.0 / 20, guesses).
   - Viewer guesses: enemy-player contact is edge-triggered within 0.85 m; enemy body radius
@@ -177,5 +177,15 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
 - **Remaining `unknown` natives (`3.7%` across levels; `26,347` standalone):** mostly minigame-specific helpers (`CBHud*`, `DigDug*`) and remaining character-specific natives.
 - **Math natives checked against the exe (R2):** `min`, `max`, `Clamp`, `SameSign`, `MoveToZero`, `LinearMap`, `LinearMapClamped`, `SmoothMap`, `InterpolateCubic`, `InterpolateCubicVec3`, `InterpolateCubicDerivativeVec3`, `Vector3CrossProduct`, `Vector3Rotate`, `Vector3RotateAxisAngle`, `Matrix3x3Multiply`, `MultiplyVector`, `SetRow0/1/2`, `GetFacingVector`, `Matrix3x3Rotate`, `AngleDelta`, `StrChar`, `SpawnerGetHeadingFromLookAtPoint`: each was run in a CPU emulator on the original handler (a local study script (not published), local unpacked exe) for 25 random inputs and our `WorldHost` gave the same results. `Matrix3x3RotateAxisAngle` is still a stub that returns its matrix.
 - **Guesses added in R2 (labelled in code):** `ActorGetOrientation`/`ActorGetBodyToWorld`/`InstanceGetBodyToWorld` build a yaw-only matrix from the actor's facing; script arrays (`ArrayCreate`/`Add`/`Get`/`Size`/`Remove`/`Clear`/`Destroy`) are float lists, `ArrayRemove` keeps order.
-- **Movement from Wilbur.exe (R1 K4b):** `MoveToPoint` follows the `SimpleGroundController` (horizontal direction, capped by the max forward speed, default 5, slowed by 4·d² inside 0.5, speed 0 stops); `SetGroundMaxForwardSpeed`/`SideSpeed`/`Speed`/`Speeds` set those caps; `AnimFrame` is 30 fps rounded to the nearest frame. Details in docs/exe-notes.md K4b.
+- **Movement from Wilbur.exe (R1 K4b):** `MoveToPoint` follows the `SimpleGroundController` (horizontal direction, capped by the max forward speed, default 5, slowed by 4·d² inside 0.5, speed 0 stops); `SetGroundMaxForwardSpeed`/`SideSpeed`/`Speed`/`Speeds` set those caps; `AnimFrame` is 30 fps rounded to the nearest frame.
+  - Turning, in rad/s:
+    - `MoveToPoint` turns the actor toward its point at the ground controller's max turn
+      speed (`SetGroundMaxTurnSpeed`, default 1200).
+    - An active body (`AibSetDeactive(0)`) faces the perception target at that speed while it
+      isn't moving and has no turn command.
+    - `AibTurnToPoint` faces a point at the same speed.
+    - `AibTurnAtSpeed(v)` spins until `AibStopTurning`, which also zeroes the movement.
+  - Perception: `AipGetTargetPosition` is (0, 0, 0) and `AipGetAtLeastOneStimulis` 0 until
+    something is perceived after `AipReset`, or while perception is deactivated.
+  - Details in docs/exe-notes.md K4b.
 - **Native stack effect (R2):** after a native call the VM pushes exactly `sig.ret` values (missing ones padded with zeros of the declared type, extras dropped). Before, it pushed whatever the host returned. `AieSfxStopAll` is 0/0 (it was 1/1 and made `antsmall.sx` underflow after `SideSpinFinish`).

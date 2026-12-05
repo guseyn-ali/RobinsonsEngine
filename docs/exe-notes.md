@@ -286,22 +286,76 @@ not yet identified: 4, 0.2, 5, 0.01, −20, and −22 given to another component
 4. The normalised direction is split onto the actor's side and forward axes (matrix rows at
    `+0x70` and `+0x88`), multiplied by `speed`, and written as that frame's side/forward input,
    clamped to the ranges above. Some controller flags (`+0x18`, `+0x19`, `+0x1b`) select other
-   branches (turning toward the point, a face-direction call); which actors set them is unknown.
+   branches; which actors set them is unknown.
+5. Both exits end with a face-point call (sub-object slot 11) at full turn input: a moving
+   actor turns toward the point (or toward position + a travel direction on the other path)
+   at the max turn speed.
+
+The inputs are only written by the setters (`0x5ecce0` clamp, `0x5cf7e0` mapped `t × max`);
+nothing clears them each frame, so an input stays until a script sets it again or zeroes it
+(sub-object slot 14, `0x55d460`, zeroes all four).
 
 So the speed is a real speed capped by the max forward speed, not a duration; 0 means no
 input. Scripts: the rat uses 1 (roam) and 5 (scatter); the hoplight raises all maxima to 1000
 and ramps `navSpeed` up from 0 every frame.
 
-**Units still open:** the turn axis (scripts pass 1–10 and 1000; the default is 1200, which
-suggests degrees per second, unproven), and whether speeds are metres per second.
+**Turning** (update `0x5d1050`, face-heading slot 10 `0x5d0d30`, face-point slot 11
+`0x55d6d0`): a face call stores a target heading and sets the turn input to `t × max turn`.
+Each frame `err = wrap(target − atan2(fwd.x, fwd.z))`; if `|err| < dt·|turn input|` the turn
+input becomes `err / dt`, so the actor lands exactly on the heading. **So the turn axis is in
+radians per second**, and the default 1200 rad/s turns within one frame. Scripts pass 0.01–10
+when they want a visible turn (hoplight: 10 while lunging, 0.1 in melee range, 8 or 0.01 per
+swing frame) and 1000 for "instant". Whether forward/side speeds are metres per second is
+still open.
 
 ### Other handlers ✅
 
 | Native | What the exe does |
 |---|---|
-| `AibSetDeactive(x)` | Sets `AiBodyControl`'s active flag (`+0x1c`) to `x == 0`; when it switches off, it calls a stop method on a sub-object (`0x549170`). What an active body does is not read yet. |
+| `AibSetDeactive(x)` | Sets `AiBodyControl`'s active flag (`+0x1c`) to `x == 0`; when it switches off, it calls a stop method on a sub-object (`0x549170`). What an active body does: see below. |
 | `AnimFrame(layer)` | `ftol(layer.time × 30 + 0.5)`, i.e. 30 fps rounded to the nearest frame. Layers are `0x108` bytes apart, time at `+0x1fc`. |
-| `AipGetAtLeastOneStimulis()` | `AiPerception` (by name): 1 if one of the floats at `+0x12c`/`+0x130` is non-zero and the int at `+0x204` is 0. Field meanings unknown. |
+| `AipGetAtLeastOneStimulis()` | `AiPerception` (by name, `0x54a300`): 1 if one of the two stimulus times (`+0x12c`/`+0x130`) is set and perception is not deactivated (`+0x204`). See below. |
+
+### AiBodyControl ✅ (except the part of `AibTurnToPoint` behind SecuROM)
+
+Component `"AiBodyControl"` (factory `0x549320`, `0x84` bytes, vtable `0x6c57a8`). Init
+(`0x5491c0`) caches the movement interface (`+0x10`), another interface (`+0x14`) and the
+`AiPerception` component (`+0x18`). Reset (`0x549360`) saves the current max turn at `+0x80`
+(100 if there is no controller), clears three command channels (mode `+0x20 + 4i`, target,
+speed, param) and sets the auto flag `+0x1d`.
+
+| Native | Handler | What it does |
+|---|---|---|
+| `AibTurnToPoint(p)` | `0x5494b0(p, 0, 0, 0)` | Partly SecuROM (`jmpl *0xf871b0`); the readable end calls `0x5492b0`: unless `p` has the actor's own x/z, face `p` through the controller at full turn input (max turn speed). |
+| `AibTurnAtSpeed(v)` | `0x549590(v, 0, 0)` | Channel 0 mode 3. If max turn < `|v|`, saves it at `+0x80` and raises it to `|v|`. Sets the turn input to `v` (slot 7): **a continuous spin at v rad/s** until stopped. |
+| `AibStopTurning()` | `0x549130(0)` | Zeroes every controller input (slot 14), channel 0 mode 0. The saved max turn is not restored here. |
+
+Update (slot 13, `0x5496d0`) runs only while active and calls `0x549640(dt)`:
+1. For channel modes 1–2: when the turn input reaches 0 the turn is done; the mode is cleared
+   and the max turn is lowered back to the saved `+0x80` if it is higher.
+2. If the auto flag is set (`0x5493d0`): with a perception component, channel 0 idle and a
+   perception target point `p` (`0x54aa70`): look at `p` (channel 2, `0x549240`) unless
+   channel 2 is busy; and **if the forward input is exactly 0** and channel 1 is idle, face `p`
+   at the max turn speed (`0x5492b0`).
+
+So an active body faces its target only while it stands still; a moving actor faces where it
+moves because `MoveToPoint` itself turns it (step 5 above).
+
+### AiPerception 🔍
+
+Component `"AiPerception"` (`GetName` `0x54ac20`; reset `0x54b440` clears `+0x12c`, `+0x130`
+and `+0x204`). It keeps two stimuli, each a game time and a point:
+
+| Stimulus | Time | Point | Written by |
+|---|---|---|---|
+| A | `+0x12c` | `+0x144` | `0x532f50`, SecuROM-obfuscated; not read. Sight is a guess. Flag `+0x11c` forces A. |
+| B | `+0x130` | `+0x150` | With game time `[0x6ffcc0]`: `0x54b280` (the avatar's position), `0x54aa20(actor)`, `0x54a340(point, time)`. Which events call them is not traced. |
+
+`+0x204` is the `AipSetDeactive` flag (`0x536d20`: `arg != 0`).
+- Target point `0x54aa70`: none if both times are 0 or perception is deactivated; else the
+  point of the more recent stimulus.
+- `AipGetTargetPosition()` (`0x53c470`): that point, or (0, 0, 0) when there is none.
+- `AipGetAtLeastOneStimulis()`: whether there is one.
 
 ### Applied to our VM (branch `ai/R2-vm-from-exe`)
 - `MoveToPoint`: horizontal direction, clamp to max forward speed (default 5), 4·d² slowdown
@@ -313,7 +367,29 @@ suggests degrees per second, unproven), and whether speeds are metres per second
   identical, hoplight walk-in identical; in a 27 s hoplight run its path matches main for 12 s
   and then its pivots and charges shift (17 hits on Wilbur vs 16).
 
+- Second round (body control and perception):
+  - `MoveToPoint` turns the actor toward its point at the max turn speed.
+  - The ground controller's max turn speed (default 1200 rad/s) is a separate field;
+    `SetGroundMaxTurnSpeed` sets it, including values below 0.1 that we used to clamp.
+  - An active body (`AibSetDeactive(0)`) faces the perception target only while it isn't
+    moving and has no turn command. Before, it always turned toward a live target.
+  - `AibTurnAtSpeed` spins until `AibStopTurning`, which also stops the move. Before, it
+    only changed a turn rate. `AibTurnToPoint` turns at the max turn speed instead of over a
+    fixed 0.15 s.
+  - `AipGetTargetPosition` gives (0, 0, 0) and `AipGetAtLeastOneStimulis` 0 until something
+    is perceived after `AipReset`, or while perception is deactivated. Before, they fell back
+    to the avatar's or the actor's own position, and a sighting counted for 2 s.
+  - Our only stimulus is still a sighting by `AipInsight`. Stimulus B is not modelled.
+  - Checks:
+    - 194 tests; clippy and every scan unchanged; `mtr vm` 0 faults.
+    - Player traces on 5 levels match main.
+    - Ant fight and spin: logs identical.
+    - Hoplight walk-in and 27 s run: same hits, actions and death.
+    - a2_oldtown2 makes 34 more calls to the already unknown `ActorSetVelocity`.
+    - Without the `MoveToPoint` turn, the hoplight's melee swings missed: our old always-on
+      body turn had been standing in for it.
+
 ### Still to do in K4b
-- What an active `AiBodyControl` does each frame (turning rule, turn units).
-- The `AiPerception` fields behind the stimulus test, sight radius and FOV use.
-- Camera/cutscene code, the controller's update (`0x5d1050`), and the open format questions.
+- Stimulus A (behind SecuROM) and the callers of stimulus B (hits? noise?).
+- The look channel (`0x549240`, head turning) and the `AibTurnToPoint` part in SecuROM.
+- Camera/cutscene code and the open format questions.
