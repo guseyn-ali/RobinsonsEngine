@@ -925,8 +925,14 @@ impl Player {
             // Exit at top if ladder surface ends above chest and there is walkable floor behind it.
             let still_on_ladder = probe_ladder(self.pos, into_ladder, world).is_some();
             if !still_on_ladder {
-                let top_probe = self.pos + into_ladder * (RADIUS + 0.45) + Vec3::Y * 0.5;
-                if let Some((top_y, _)) = world.floor(top_probe, 0.5, 1.0) {
+                // Farther reaches for path ladders, which Wilbur can hang on up to
+                // LADDER_REACH out (a1_egypt `Ladder_room2`: 0.66 m, its ledge starts 0.2 m
+                // past the path).
+                let top = [RADIUS + 0.45, RADIUS + 0.8, RADIUS + 1.15]
+                    .into_iter()
+                    .map(|r| self.pos + into_ladder * r + Vec3::Y * 0.5)
+                    .find_map(|p| world.floor(p, 0.5, 1.0).map(|(y, _)| (p, y)));
+                if let Some((top_probe, top_y)) = top {
                     self.pos = Vec3::new(top_probe.x, top_y, top_probe.z);
                     self.vel_y = 0.0;
                     self.on_ground = true;
@@ -1371,11 +1377,44 @@ fn feet_floor(world: &CollisionWorld, pos: Vec3) -> Option<(f32, Vec3)> {
         .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
-/// Probes for a climbable ladder wall (`surface_type == SURF_LADDER`) in front of `pos`.
+/// Probes for a climbable ladder in front of `pos`: a ladder path (`world.ladders`) or a
+/// ladder wall (`surface_type == SURF_LADDER`). Returns the point on the ladder and its
+/// outward normal.
 fn probe_ladder(pos: Vec3, forward: Vec3, world: &CollisionWorld) -> Option<(Vec3, Vec3)> {
     let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
     if fwd.length_squared() < 0.5 {
         return None;
+    }
+    for l in &world.ladders {
+        // Same height window as the wall rays below: grab from the foot, and let go once
+        // the chest ray (feet + 0.6) would pass over the top.
+        if pos.y < l.bottom.y - 0.5 || pos.y + 0.6 > l.top.y {
+            continue;
+        }
+        let off = Vec3::new(pos.x - l.bottom.x, 0.0, pos.z - l.bottom.z);
+        let dist = off.length();
+        if dist > LADDER_REACH {
+            continue;
+        }
+        let mut n = if dist > 0.05 { off / dist } else { -fwd };
+        // A path has no facing. Take it from the wall the ladder leans on when there is one
+        // (a1_egypt layer 31 runs through `Ladder_room2`, so the ray goes a little past the
+        // path), else from where Wilbur stands.
+        let line = Vec3::new(l.bottom.x, pos.y, l.bottom.z);
+        let chest = Vec3::Y * 1.0;
+        if let Some((_, tri)) = world.ray_hit(pos + chest, line + chest - n * 0.3) {
+            let wn = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
+            let wn = if wn.dot(n) < 0.0 { -wn } else { wn };
+            if tri.n.y.abs() < 0.3 && wn.dot(n) > 0.3 {
+                n = wn;
+            }
+        }
+        if n.dot(fwd) < -0.5 {
+            // Centred on the ladder, but never pulled closer than he stands: the path runs
+            // through the ladder's middle, which can have collision in front of it.
+            let back = off.dot(n).max(0.0) - (RADIUS + 0.05);
+            return Some((line + n * back, n));
+        }
     }
     for probe_y in [0.6, 1.2] {
         let from = pos + Vec3::Y * probe_y;
@@ -1852,6 +1891,34 @@ mod tests {
                 p.pos
             );
         }
+    }
+
+    #[test]
+    fn climbs_a_ladder_path_onto_the_ledge_above() {
+        // A 4 m block (walls untagged) with its front face at z = 2.0, and a ladder path
+        // standing just in front of it, like a1_egypt `Ladder_room2`.
+        let mut w = ledge_world_tagged(-2.0, 2.0, 2.0, 4.0, None, 0);
+        w.ladders.push(crate::collide::LadderPath {
+            name: "ladder_test".into(),
+            bottom: Vec3::new(0.0, 0.0, 1.9),
+            top: Vec3::new(0.0, 4.0, 1.9),
+        });
+        let mut p = Player::new(Vec3::new(0.4, 0.0, 1.0), 0.0);
+        p.settle(&w);
+        run_for(&mut p, &w, 0.6, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Ladder);
+        run_for(&mut p, &w, 2.0, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Ground);
+        assert!(
+            (p.pos.y - 4.0).abs() < 1e-3 && p.pos.z > 2.0,
+            "ended at {}",
+            p.pos
+        );
+        // Walking past a path without facing it never grabs it.
+        let mut q = Player::new(Vec3::new(-1.5, 0.0, 1.2), 0.0);
+        q.settle(&w);
+        run_for(&mut q, &w, 1.2, walk(Vec3::X));
+        assert_eq!(q.state, PlayerState::Ground);
     }
 
     #[test]

@@ -253,7 +253,8 @@ impl Waypoints {
             return false;
         }
         self.check = Some((pos, t));
-        let moved = ((pos[0] - p[0]).powi(2) + (pos[2] - p[2]).powi(2)).sqrt();
+        // Height counts too: climbing a ladder is progress, not being stuck.
+        let moved = (0..3).map(|i| (pos[i] - p[i]).powi(2)).sum::<f32>().sqrt();
         moved < 0.4 && self.next < self.points.len() && self.wait_until.is_none()
     }
 

@@ -98,6 +98,16 @@ impl Tri {
 /// `(base_pos, current_pos, rot_xyz)` transform for a moved `0x60` node.
 pub type NodeXform = ([f32; 3], [f32; 3], [f32; 3]);
 
+/// A ladder: a vertical `.dbl` path (`0x203`) whose name starts with `ladder`. The game's
+/// ladders are these paths, not tagged walls: none of the install's 16 ladder paths stands on
+/// `SurfType` `ladder` collision (`a1_egypt` `Ladder_room2` is the sand-room ladder).
+#[derive(Clone, Debug)]
+pub struct LadderPath {
+    pub name: String,
+    pub bottom: Vec3,
+    pub top: Vec3,
+}
+
 /// Sidle trigger region (from `.AP` `sidletrigger.sx` boxes or `SurfType` `sidle` / `sidlebarrier`).
 #[derive(Clone, Copy, Debug)]
 pub struct SidleZone {
@@ -157,6 +167,7 @@ pub struct CollisionWorld {
     pub min: Vec3,
     pub sidle_zones: Vec<SidleZone>,
     pub pushables: Vec<PushableBox>,
+    pub ladders: Vec<LadderPath>,
     /// `tris[dynamic_start..]` are moving triangles (pushed props): not in the grid, every
     /// query checks them.
     dynamic_start: usize,
@@ -282,6 +293,7 @@ impl CollisionWorld {
             min,
             sidle_zones: Vec::new(),
             pushables: Vec::new(),
+            ladders: Vec::new(),
             dynamic_start: tris.len(),
         };
         for (i, t) in tris.iter().enumerate() {
@@ -360,6 +372,7 @@ impl CollisionWorld {
     pub fn carry_traversal_from(&mut self, old: &CollisionWorld) {
         self.sidle_zones = old.sidle_zones.clone();
         self.pushables = old.pushables.clone();
+        self.ladders = old.ladders.clone();
         let dynamic = old.tris[old.dynamic_start..].to_vec();
         let start = self.tris.len();
         self.tris.extend(dynamic);

@@ -91,6 +91,13 @@ impl Play {
             .collect();
         let mut world = CollisionWorld::with_props(&level.collision_objects, &static_props);
         world.sidle_zones = zones;
+        world.ladders = load_ladder_paths(level_file);
+        for l in &world.ladders {
+            eprintln!(
+                "play: ladder {} from y {:.2} to {:.2}",
+                l.name, l.bottom.y, l.top.y
+            );
+        }
         for b in &mut pushables {
             let Some((_, raw)) = level.prop_node_tris.iter().find(|(ni, _)| *ni == b.node) else {
                 continue;
@@ -325,6 +332,43 @@ fn box_tris(center: Vec3, half: Vec3) -> Vec<crate::collide::Tri> {
 
 /// Reads sidle zones (`ai=sidletrigger.sx`) and pushable props (`propPushPullable=True`)
 /// from the level's `.AP` file and `0x60` node bounds.
+/// The level's ladders: `0x203` paths named `ladder…` (any case) that run straight up. All 16
+/// in the install are vertical to 0.02 m; a slanted one would be skipped as not understood.
+fn load_ladder_paths(level_file: &Path) -> Vec<crate::collide::LadderPath> {
+    let Ok(bytes) = std::fs::read(level_file) else {
+        return Vec::new();
+    };
+    let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ch in dbl.chunks.iter().filter(|c| c.kind == 0x203) {
+        let Ok(paths) = mtr_formats::campath::parse_polylines_chunk(ch.trimmed()) else {
+            continue;
+        };
+        for p in paths {
+            if !p.name.to_ascii_lowercase().starts_with("ladder") {
+                continue;
+            }
+            let (Some(&a), Some(&b)) = (p.points.first(), p.points.last()) else {
+                continue;
+            };
+            let (a, b) = (Vec3::from(a), Vec3::from(b));
+            let (bottom, top) = if a.y <= b.y { (a, b) } else { (b, a) };
+            let rise = top.y - bottom.y;
+            let run = Vec3::new(top.x - bottom.x, 0.0, top.z - bottom.z).length();
+            if rise > 0.5 && run < 0.1 * rise {
+                out.push(crate::collide::LadderPath {
+                    name: p.name,
+                    bottom,
+                    top,
+                });
+            }
+        }
+    }
+    out
+}
+
 fn load_ap_traversal_markers(
     level_file: &Path,
     level: &Scene,

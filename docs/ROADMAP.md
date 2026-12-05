@@ -247,7 +247,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done:** `PlayerState` state machine + `wilbur.mdb` clips (`Ground`, `Air`, `LedgeHang`, `LedgeShimmy`, `LedgePullup`, `Climb{Low,Medium,High}`, `Ladder`, `Sidle`, `PushPull`, `Landing`); headless `--input` & `--trace-player`; `--collision-tags` (`T` toggle); synthetic unit tests for every move.
 - **Review fixes (K11, Claude):** ledge grabs and climbs only on `climbable` (SurfType 7) walls, a **hypothesis** (`--grab-anywhere` turns it off), which stopped Wilbur escaping `a1_sciencefair` over its boundary wall; shimmy holds `LEDGEHANG` (no shimmy clip exists); thin ladders (the sciencefair gate) are climbed over when there is floor beyond, and a ladder jump-off only moves straight back; sidling ignores forward/jump and only steps off onto floor; landings after small and running drops no longer stop him (only `FallRecover` does); pushables move: their model, their collision (moving triangles in `CollisionWorld`; props without any collision get their node's bounding box, guessed), they stop at walls and can't be grabbed through walls; sidle zones and pushables survive the scripts' collision rebuilds.
 - **Verified in real levels (headless traces):** `a1_egypt` climbable ledge near `R1_PressurePlate_2` (ClimbLow onto the step, then LedgeHang → LedgePullup onto the 2.06 m dais; screenshot checked); `a2_oldtown` ClimbMedium; `a1_subbasement` PP_Vase9 pushed/pulled 1.77 m from `Blip2` (screenshot shows the vase moved), `a1_subbasement2` SodaPack1 pushed 2.0 m; `a1_robinson` `SIDLE_ENT2` sidle; sciencefair gate climb; walk-and-jump sweep over 5 levels × 8 headings with no fall out of a level that the level itself doesn't have.
-- **Open:** ladders that are objects (`Ladder1_*`, `Sand_Ladder`, `FireEscape_Ladder*`) aren't climbable yet; the only `ladder`-tagged surfaces are the sciencefair gate and fence strips; is `climbable` really the ledge marker; constants marked `// guessed` in `player.rs`; in-window feel.
+- **Open:** ladders that are objects (`Ladder1_*`, `FireEscape_Ladder*`) aren't climbable yet unless the level has a `ladder…` path (S1 added those; 16 in 9 levels); the only `ladder`-tagged surfaces are the sciencefair gate and fence strips; is `climbable` really the ledge marker; constants marked `// guessed` in `player.rs`; in-window feel.
 
 ### E9b: Wilbur's combat & gadgets (charge ball, Havoc gloves, hits, health)
 - **Status:** done (Antigravity + Claude K11/K12, branch ai/E9b-gadgets-combat; owner window-tested 2026-12-04) · **Size:** L · **Depends:** F16, E9a
@@ -435,7 +435,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 
 ### S1: Story mode, level 1: `a1_egypt` playable start to exit
 - **Status:** in progress (Claude, branch ai/S1-egypt-playable) · **Size:** L · **Depends:** E9a, E18, F17
-- **Touches:** `crates/mtr-viewer/src/{scripts,player,driven,main,input_script}.rs`,
+- **Touches:** `crates/mtr-viewer/src/{scripts,player,driven,main,input_script,collide,play}.rs`,
   `crates/mtr-vm/src/{world_host,natives}.rs`
 - **Done:** standing on `ActorOn`/`ActorOff` objects (pressure plates) sends those messages and makes
   them solid; Wilbur's feet bridge small gaps (the plate sits 7 cm inside its pit); the play world
@@ -459,8 +459,15 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   `Death_Area1` and restarts at `CP1` (the next checkpoint, `CP1b_Start`, is in the sand room).
   Checked headless: `--at R1_PressurePlate_1 --goto "55.6,-9,3;80,-8.5" --run --input Space@5.75`
   clears the first gap (`x,z,wait` waypoints wait on the plate while `Door2` opens).
+  Ladders are `0x203` paths named `ladder…` (see `docs/formats.md`), so the sand room's
+  `Ladder_room2` now climbs to the `CP2_Start` ledge: `--at CP1b_Start --goto
+  "161.8,-126.3;161.2,-128.2;160.8,-129.0;159.3,-129.9,3" --walk 16 --screenshot …` climbs y 1.3 →
+  6.5, steps onto the ledge and enters `CP2_Start` (screenshot checked).
 - **Open:** `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
-- **Next:** walk the rest of the route (sand room from `CP1b_Start` → `CP2_Start` → R3 → `Final_spawn`,
+  `Sand_Ladder` tips over (`event1` on `R3_Camera2_go`, which also drops layer 31) but nothing in
+  the `.AP` sends that message, and its ladder path stays climbable.
+- **Next:** walk the rest of the route (R3 from `CP2_Start`, where the floor falls behind you
+  (`Trigger_Set50BFall` turns layer 3, the ladder-top floor, off) → `Final_spawn`,
   exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in
   the window. Then the next story levels: `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.
 
