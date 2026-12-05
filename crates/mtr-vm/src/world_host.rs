@@ -116,6 +116,9 @@ pub struct AiState {
     pub goal_range: f32,
     pub waypoint_range: f32,
     pub terrain_collisions: bool,
+    /// The actor's script drives an AI body (`Aib*` or `AicSetTerrainCollisions`): ants,
+    /// hoplights, sentries, bugs, bots... Such actors are solid to Wilbur and each other.
+    pub has_body: bool,
     pub body_deactive: bool,
     /// `AibSetDeactive(0)` was called: the engine turns the actor toward its target.
     pub body_turning: bool,
@@ -161,6 +164,7 @@ impl Default for AiState {
             goal_range: 1.0,     // guessed default
             waypoint_range: 1.0, // guessed default
             terrain_collisions: true,
+            has_body: false,
             body_deactive: false,
             body_turning: false,
             turn_speed: 6.0, // guessed rad/s
@@ -1799,6 +1803,11 @@ impl Host for WorldHost {
         args: &[Value],
         sig: &NativeSig,
     ) -> Result<Vec<Value>, String> {
+        if name.starts_with("Aib") || name == "AicSetTerrainCollisions" {
+            if let Some(a) = self.actors.get_mut(&caller) {
+                a.ai.has_body = true;
+            }
+        }
         let out = match name {
             "GameTime" => {
                 self.record_call(name, ImplKind::Real);

@@ -14,6 +14,9 @@ use crate::{cast, music, scene};
 const AI_CONTACT_DISTANCE: f32 = 0.85;
 /// Radius used to push walking enemies out of walls, in metres. Guess.
 const AI_BODY_RADIUS: f32 = 0.45;
+/// Actors and Wilbur only block each other when their feet are less than this far apart
+/// vertically, in metres. Guess.
+const BODY_BLOCK_HEIGHT: f32 = 1.5;
 /// Speed at which an enemy above the floor drops onto it, in m/s. Guess.
 const AI_FALL_SPEED: f32 = 9.8;
 /// After an enemy hit, Wilbur can't be hurt again for this long (seconds). His scripts only
@@ -1238,6 +1241,86 @@ impl ScriptRuntime {
                 m.pos = actor.position;
             }
         }
+        self.separate_bodies(player_pos, cast);
+    }
+
+    /// Actors with solid bodies: live, visible actors whose script drives an AI body
+    /// (`AiState::has_body`) with terrain collision on, with their positions.
+    fn solid_bodies(&self) -> Vec<(u32, [f32; 3])> {
+        let av = self.host.avatar_handle;
+        self.host
+            .actors
+            .iter()
+            .filter(|&(&h, a)| {
+                h != 0
+                    && h != av
+                    && !a.dead
+                    && !a.hidden
+                    && a.ai.has_body
+                    && a.ai.terrain_collisions
+            })
+            .map(|(&h, a)| (h, a.position))
+            .collect()
+    }
+
+    /// Keeps solid AI bodies (upright cylinders of `AI_BODY_RADIUS`) out of each other and out
+    /// of Wilbur. Two overlapping actors each move half the overlap; an actor overlapping
+    /// Wilbur moves all of it (Wilbur is pushed separately by `push_out_of_bodies`).
+    fn separate_bodies(&mut self, player_pos: Option<[f32; 3]>, cast: &mut [cast::CastMember]) {
+        let bodies = self.solid_bodies();
+        let mut shift = vec![[0.0f32; 2]; bodies.len()];
+        for i in 0..bodies.len() {
+            let pi = bodies[i].1;
+            for j in i + 1..bodies.len() {
+                if let Some(d) = horizontal_overlap(pi, bodies[j].1, 2.0 * AI_BODY_RADIUS) {
+                    shift[i][0] += d[0] * 0.5;
+                    shift[i][1] += d[1] * 0.5;
+                    shift[j][0] -= d[0] * 0.5;
+                    shift[j][1] -= d[1] * 0.5;
+                }
+            }
+            if let Some(pp) = player_pos {
+                let min = AI_BODY_RADIUS + crate::player::RADIUS;
+                if let Some(d) = horizontal_overlap(pi, pp, min) {
+                    shift[i][0] += d[0];
+                    shift[i][1] += d[1];
+                }
+            }
+        }
+        for ((h, pos), d) in bodies.into_iter().zip(shift) {
+            if d == [0.0, 0.0] {
+                continue;
+            }
+            // Don't push a body through a wall while separating it.
+            let moved = glam::Vec3::new(pos[0] + d[0], pos[1], pos[2] + d[1]);
+            let walled = self
+                .collision_world
+                .push_out(moved + glam::Vec3::Y * 0.5, AI_BODY_RADIUS);
+            let Some(actor) = self.host.actors.get_mut(&h) else {
+                continue;
+            };
+            actor.position[0] = walled.x;
+            actor.position[2] = walled.z;
+            let name = actor.name.clone();
+            let p = actor.position;
+            if let Some(m) = find_cast_mut(cast, h, &name) {
+                m.pos = p;
+            }
+        }
+    }
+
+    /// Wilbur's position pushed horizontally out of every solid AI body, so he can't walk
+    /// through enemies.
+    pub fn push_out_of_bodies(&self, pos: glam::Vec3) -> glam::Vec3 {
+        let mut p = pos.to_array();
+        let min = AI_BODY_RADIUS + crate::player::RADIUS;
+        for (_, body) in self.solid_bodies() {
+            if let Some(d) = horizontal_overlap(p, body, min) {
+                p[0] += d[0];
+                p[2] += d[1];
+            }
+        }
+        glam::Vec3::from(p)
     }
 
     fn log_once(&mut self, key: String, msg: String) {
@@ -2140,6 +2223,27 @@ impl ScriptRuntime {
     }
 }
 
+/// If `a` and `b` (feet positions) are closer than `min` horizontally and within
+/// `BODY_BLOCK_HEIGHT` vertically, the XZ shift that moves `a` out to `min` from `b`.
+fn horizontal_overlap(a: [f32; 3], b: [f32; 3], min: f32) -> Option<[f32; 2]> {
+    if (a[1] - b[1]).abs() >= BODY_BLOCK_HEIGHT {
+        return None;
+    }
+    let dx = a[0] - b[0];
+    let dz = a[2] - b[2];
+    let dist = (dx * dx + dz * dz).sqrt();
+    if dist >= min {
+        return None;
+    }
+    // Exactly on top of each other: pick a fixed direction.
+    let (nx, nz) = if dist > 1e-4 {
+        (dx / dist, dz / dist)
+    } else {
+        (1.0, 0.0)
+    };
+    Some([nx * (min - dist), nz * (min - dist)])
+}
+
 /// Reads an actor param as a flag: ints/floats by value, strings as true/false/1/0.
 fn param_flag(v: &Value) -> Option<bool> {
     match v {
@@ -2157,6 +2261,19 @@ fn param_flag(v: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_overlap_pushes_out_to_min_distance() {
+        // 0.5 m apart on X, need 0.75: push `a` a further 0.25 m along +X.
+        let d = horizontal_overlap([0.5, 0.0, 0.0], [0.0, 0.0, 0.0], 0.75).unwrap();
+        assert!((d[0] - 0.25).abs() < 1e-5 && d[1].abs() < 1e-5);
+        // Already far enough apart, or on different floors: no push.
+        assert!(horizontal_overlap([1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.75).is_none());
+        assert!(horizontal_overlap([0.1, 3.0, 0.0], [0.0, 0.0, 0.0], 0.75).is_none());
+        // Exactly on top of each other: still separated.
+        let d = horizontal_overlap([0.0; 3], [0.0; 3], 0.75).unwrap();
+        assert!((d[0] * d[0] + d[1] * d[1]).sqrt() > 0.74);
+    }
 
     #[test]
     fn trigger_volume_aabb_contains_point() {

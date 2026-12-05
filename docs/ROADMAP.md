@@ -370,6 +370,30 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - Interactive window playtest of enemy chase and combat.
   - Running the anim scripts themselves (follow-up card: root motion, `SG_StartMotion` helpers
     with variable motions, sounds and effects keyed to frames).
-  - Actor-actor collision: a still Wilbur can end up inside an ant.
+  - ~~Actor-actor collision~~: done in E25.
   - `sentry.sx` outside `SentryGlssCntr` (`LO_Spawners_go` / `LO_Sentryspawner2`).
   - End-to-end runs of `bug.sx`, `spike.sx`, `robotscrewball.sx`, `zumzat.sx`.
+
+### E25: Solid enemies (actor-actor collision)
+- **Status:** done (Claude, branch ai/E25-actor-collision; needs owner in-window check) · **Size:** S · **Depends:** E24
+- **Touches:** `crates/mtr-vm/src/world_host.rs`, `crates/mtr-viewer/src/{scripts,main}.rs`, `docs/*`
+- **Done:**
+  - Actors whose script drives an AI body (`Aib*` or `AicSetTerrainCollisions`) are solid
+    upright cylinders, while alive, visible and with terrain collision on. That covers ant,
+    army ant, hoplight, sentry, bug, zumzat, bowlerhat, genericbot and GenericAI.
+    `Aicbt*` charge-ball target helpers don't count.
+  - Bodies push each other apart.
+  - An enemy is pushed out of Wilbur, and Wilbur is pushed out of enemies after each player
+    step, without being pushed into walls.
+  - Body radius 0.45 m (the existing wall radius), Wilbur 0.3 m (`player::RADIUS`), and the
+    1.5 m height band are guesses. The game data has no character body size; `.AP`
+    `ai/nCollisionOff` is only set on movers and props.
+- **Checked headless:**
+  - a2_oldtown ant: closest approach to Wilbur 0.75 m. Before: 0.16 m standing still and
+    0.17 m walking into it.
+  - The ant still lands its hits (1 standing, 3 moving) and dies to 4 charge hits.
+  - a2_magma hoplights still land their melee and cannon hits.
+  - Regression checks: player traces byte-identical to main on 5 levels, baseline MD5
+    unchanged, scans equal to main, clippy per file equal to main, 188 tests.
+- **Open:** real body sizes (per model?); NPCs without `Aib*` (human.sx, encounterNPC*) are
+  not solid; no push-back/knock-back feel.

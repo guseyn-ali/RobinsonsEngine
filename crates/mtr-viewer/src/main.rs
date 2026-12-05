@@ -963,6 +963,20 @@ fn step_active_cutscene(
     }
 }
 
+/// Keeps Wilbur out of solid AI bodies (enemies), without pushing him into a wall.
+fn block_player_by_bodies(p: &mut play::Play, scripts: Option<&scripts::ScriptRuntime>) {
+    let Some(sc) = scripts else {
+        return;
+    };
+    let pushed = sc.push_out_of_bodies(p.player.pos);
+    if pushed != p.player.pos {
+        let walled = p
+            .world
+            .push_out(pushed + Vec3::Y * 0.5, player::RADIUS);
+        p.player.pos = Vec3::new(walled.x, p.player.pos.y, walled.z);
+    }
+}
+
 /// Vertices for [`upload_movers`]' list at `seconds`.
 fn posed_movers(
     cast: &[cast::CastMember],
@@ -1195,6 +1209,7 @@ fn screenshot(
                 intent_from_keys(&keys, &cam)
             };
             p.step(dt, intent);
+            block_player_by_bodies(p, scripts.as_ref());
             let targets = scripts
                 .as_ref()
                 .map(|s| s.collect_hit_targets(scene))
@@ -1329,6 +1344,7 @@ fn screenshot(
             HashSet::new()
         };
         p.step(1.0 / 60.0, intent_from_keys(&end_keys, &cam));
+        block_player_by_bodies(p, scripts.as_ref());
         println!(
             "after {:.1}s: Wilbur moved {:.2} m to {:.2?}, motion {:?}, on ground {}",
             duration,
@@ -1976,6 +1992,7 @@ impl ApplicationHandler for App {
                             intent_from_keys(&s.keys, &s.camera)
                         };
                         p.step(dt, intent);
+                        block_player_by_bodies(p, self.scripts.as_ref());
                         let targets = self
                             .scripts
                             .as_ref()
