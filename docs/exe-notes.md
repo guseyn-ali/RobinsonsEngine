@@ -173,6 +173,46 @@ VM now makes every native call's stack effect match its signature (it pads missi
 with zeros and drops extras), so a host bug can't unbalance a script again. A whole-install
 `mtr vm` run with a temporary check found no host returning a different count.
 
+## Cheap natives ✅ (the hash table itself is behind SecuROM)
+High-volume natives that were unknown to our VM. Their handlers are short stack code. Tags:
+**E** = run in the emulator (a local study script (not published)), **R** = read from the code,
+**G** = guess.
+
+| Native | Handler | Stack | What it does |
+|---|---|---|---|
+| `sin` `cos` `asin` `acos` `sqrt` `exp` | `0x682ad0`..`0x682c70` | 1/1 | x87 ops in extended precision, rounded once to f32 (E: sin 0.5, asin 0.5; acos(-1.25) = π; sqrt(-4) = NaN). asin out of range enters the CRT error path: clamp is G |
+| `sincos` | `0x682bf0` | 1/2 | sin, then cos (E) |
+| `pow` | `0x682c30` | 2/1 | CRT pow (E: 2^10, 9^0.5) |
+| `mod` | `0x682d30` | 2/1 | fmod; sign of the dividend (E: 7.5,2 → 1.5; -7.5,2 → -1.5; 7,-3 → 1) |
+| `frac` | `0x682d70` | 1/1 | x - trunc(x) (E: -1.25 → -0.25; constant 1.0 at `0x6bbca8`) |
+| `floor` `ceil` | `0x682ca0` `0x682cd0` | 1/1 | CRT floor `0x62b320`, ceil `0x62b7a0` (R; CRT bodies jump into SecuROM) |
+| `round` | `0x682d00` | 1/1 | floor(x + 0.5), constant at `0x6a662c` (R) |
+| `trunc` | `0x682da0` | 1/1 | x ≥ 0 → floor, else ceil (R) |
+| `StrCmpI` | `0x536660` | 2/1 | CRT `0x63599d`, read as `_stricmp` (R/G) |
+| `HashCreate` | `0x4a2d40` | 0/1 | new table handle; the counter starts at 1 (R) |
+| `HashFind(h, key)` | `0x4a2d60` | 2/2 | found flag, then value; the value is 0.0 when not found (R) |
+| `HashAdd(h, key, v)` | `0x4a2ed0` | 3/1 | ok flag (R); overwriting an existing key is G |
+| `HashRemove(h, key)` | `0x4a2f20` | 2/1 | ok flag (R) |
+| `HashClear(h)` / `HashDestroy(h)` | `0x4a2f50` / `0x4a2f70` | 1/0 | (R) |
+| `ActorIsValid(id)` | `0x5bff80` | 1/1 | 1 if an actor has that id (R) |
+| `ActorGetInstanceName` | `0x5bf200` | 1/1 | name string of the actor's instance (`instance+0xd0`) (R) |
+| `ActorGetPositionY` | `0x5be4c0` | 1/1 | position y (`actor+0x5c`), 0.0 without an actor (R) |
+| `ActorGetVelocity` / `ActorSetVelocity` | `0x5be6a0` / `0x5be6c0` | 1/3, 4/0 | read/write `actor+0x94` (R) |
+| `ActorGetScale` / `ActorScale` | `0x5bf500` / `0x5be200` | 1/3, 4/0 | vec3 at `actor+0xb8` (R for get; set is G) |
+| `FindActorByInstanceNameNoAssert` | `0x5be9a0` | 1/1 | like `FindActorByInstanceName` without the assert (R) |
+
+- Hash keys are strings and values floats. The table code (`0x436f90` and others) is behind
+  SecuROM, so case sensitivity is unknown: we use exact keys (G).
+- What moves an actor by `actor+0x94` isn't known, so our `ActorSetVelocity` only stores it.
+  The callers are the crowd `Wander` scripts in a1_sciencefair and a2_oldtown2.
+- Applied to the VM (`WorldHost`, exe signatures in `natives.rs`):
+  - `mtr vm scan` unknown calls over 27 levels: 74,025 → 28,123, 0 faults.
+  - 196 tests; clippy and all scans unchanged.
+  - Player traces on 5 levels identical; a1_robinson screenshot identical.
+  - Ant and hoplight runs: AI traces identical.
+  - One new message in a3_industries: `FindActorByInstanceNameNoAssert("panelA1")` now finds
+    the panel and sends it `DisassembleEnable`.
+
 ## K4a: VM opcodes ✅
 
 The interpreter is `0x57F8A0`. It dispatches `movzwl (pc)` through a 51-entry jump table at

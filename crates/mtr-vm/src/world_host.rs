@@ -65,6 +65,11 @@ pub struct ActorState {
     /// When the motion started by the last `StartAction` / `StartMotion` ends (`MotionEnded`).
     /// `None` until the script starts one: `MotionEnded` then reports "ended".
     pub motion_ends_at: Option<f32>,
+    /// `ActorSetVelocity` / `ActorGetVelocity` (Wilbur.exe `actor+0x94`). Stored only: the
+    /// exe's integrator for this field is unknown, so it doesn't move the actor.
+    pub script_vel: [f32; 3],
+    /// `ActorScale` / `ActorGetScale` (Wilbur.exe `actor+0xb8`). Stored only; not rendered.
+    pub scale: [f32; 3],
 }
 
 /// Stand-in for the game's action layer. In the game an action runs in the actor's
@@ -109,6 +114,19 @@ const TARGET_EYE_OFFSETS: [[f32; 3]; 6] = [
 /// Height above the feet where the eye-point offsets start. The exe adds them to `actor+0xac`,
 /// which we haven't identified. Guess.
 const EYE_HEIGHT: f32 = 0.8;
+
+/// `_stricmp`: compares ASCII-lower-cased bytes; the sign of the first difference.
+fn stricmp(a: &str, b: &str) -> i32 {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).map_or(0, u8::to_ascii_lowercase);
+        let y = b.get(i).map_or(0, u8::to_ascii_lowercase);
+        if x != y {
+            return i32::from(x) - i32::from(y);
+        }
+    }
+    0
+}
 
 fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -308,6 +326,8 @@ impl ActorState {
             running_actions: Vec::new(),
             action_anims: BTreeMap::new(),
             motion_ends_at: None,
+            script_vel: [0.0; 3],
+            scale: [1.0; 3],
         }
     }
 }
@@ -517,6 +537,9 @@ pub struct WorldHost {
     /// Script float arrays (`ArrayCreate`..): id -> values; ids start at 1.
     arrays: BTreeMap<i32, Vec<f32>>,
     next_array: i32,
+    /// Script hash tables (`HashCreate`..): id -> string key -> float; ids start at 1.
+    hashes: BTreeMap<i32, BTreeMap<String, f32>>,
+    next_hash: i32,
     pub world_name: String,
     pub avatar_handle: u32,
     pub game_state: GameState,
@@ -593,6 +616,8 @@ impl WorldHost {
             rng_state: 0x9E37_79B9_7F4A_7C15,
             arrays: BTreeMap::new(),
             next_array: 1,
+            hashes: BTreeMap::new(),
+            next_hash: 1,
             world_name: world_name.into(),
             avatar_handle: 0,
             game_state: GameState::new(),
@@ -2522,6 +2547,54 @@ impl Host for WorldHost {
                 };
                 vec![Value::Int(i32::from(ok))]
             }
+            // Hash tables (handlers 0x4a2d40..0x4a2f70). The handlers are plain stack code;
+            // the table itself runs through SecuROM, so these are guesses: ids from 1,
+            // case-sensitive keys, `HashAdd` overwrites an existing key.
+            "HashCreate" => {
+                self.record_call(name, ImplKind::Real);
+                let id = self.next_hash;
+                self.next_hash += 1;
+                self.hashes.insert(id, BTreeMap::new());
+                vec![Value::Int(id)]
+            }
+            "HashDestroy" | "HashClear" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                if name == "HashDestroy" {
+                    self.hashes.remove(&id);
+                } else if let Some(h) = self.hashes.get_mut(&id) {
+                    h.clear();
+                }
+                Vec::new()
+            }
+            "HashAdd" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let v = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let ok = self.hashes.get_mut(&id).map(|h| h.insert(key, v)).is_some();
+                vec![Value::Int(i32::from(ok))]
+            }
+            "HashFind" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let v = self.hashes.get(&id).and_then(|h| h.get(&key)).copied();
+                vec![
+                    Value::Int(i32::from(v.is_some())),
+                    Value::Float(v.unwrap_or(0.0)),
+                ]
+            }
+            "HashRemove" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let ok = self
+                    .hashes
+                    .get_mut(&id)
+                    .is_some_and(|h| h.remove(&key).is_some());
+                vec![Value::Int(i32::from(ok))]
+            }
             "Vector3Add" => {
                 self.record_call(name, ImplKind::Real);
                 let (a, b) = read_two_vec3(args);
@@ -3465,7 +3538,7 @@ impl Host for WorldHost {
                 let on = self.interactables.get(&h).is_some_and(Interactable::usable);
                 vec![Value::Int(on as i32)]
             }
-            "FindActorByInstanceName" => {
+            "FindActorByInstanceName" | "FindActorByInstanceNameNoAssert" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args
                     .first()
@@ -4885,6 +4958,97 @@ impl Host for WorldHost {
                 let x = args.get(1).map(Value::as_f32).unwrap_or(1.0);
                 vec![Value::Float(y.atan2(x))]
             }
+            // One-float math (handlers 0x682ad0..0x682da0; checked in an emulator where the
+            // CRT stays in .text). Radians. asin/acos clamp to [-1, 1]: acos(-1.25) gave pi;
+            // asin's out-of-range path enters the CRT error code (clamp is a guess there).
+            "sin" | "cos" | "asin" | "acos" | "sqrt" | "exp" | "floor" | "ceil" | "round"
+            | "trunc" | "frac" => {
+                self.record_call(name, ImplKind::Real);
+                // The x87 works in extended precision and rounds once to f32: use f64.
+                let x = f64::from(args.first().map(Value::as_f32).unwrap_or(0.0));
+                let r = match name {
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "asin" => x.clamp(-1.0, 1.0).asin(),
+                    "acos" => x.clamp(-1.0, 1.0).acos(),
+                    "sqrt" => x.sqrt(),
+                    "exp" => x.exp(),
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
+                    // floor(x + 0.5): the constant at 0x6a662c is 0.5.
+                    "round" => (x + 0.5).floor(),
+                    "trunc" => x.trunc(),
+                    _ => x - x.trunc(),
+                };
+                vec![Value::Float(r as f32)]
+            }
+            "sincos" => {
+                self.record_call(name, ImplKind::Real);
+                let x = f64::from(args.first().map(Value::as_f32).unwrap_or(0.0));
+                vec![Value::Float(x.sin() as f32), Value::Float(x.cos() as f32)]
+            }
+            "pow" | "mod" => {
+                self.record_call(name, ImplKind::Real);
+                let a = f64::from(args.first().map(Value::as_f32).unwrap_or(0.0));
+                let b = f64::from(args.get(1).map(Value::as_f32).unwrap_or(1.0));
+                // `mod` is C fmod: the result takes the dividend's sign.
+                let r = if name == "pow" { a.powf(b) } else { a % b };
+                vec![Value::Float(r as f32)]
+            }
+            // Case-insensitive compare (handler 0x536660 calls the CRT at 0x63599d; read as
+            // _stricmp): <0, 0 or >0 by the first differing lower-cased byte.
+            "StrCmpI" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_str).unwrap_or_default();
+                let b = args.get(1).map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(stricmp(&a, &b))]
+            }
+            "ActorIsValid" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(0);
+                vec![Value::Int(i32::from(self.actors.contains_key(&h)))]
+            }
+            "ActorGetInstanceName" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let n = self
+                    .actors
+                    .get(&h)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                vec![Value::Str(n)]
+            }
+            "ActorGetPositionY" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let y = self.actors.get(&h).map_or(0.0, |a| a.position[1]);
+                vec![Value::Float(y)]
+            }
+            "ActorGetVelocity" | "ActorGetScale" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let v = self.actors.get(&h).map_or([0.0; 3], |a| {
+                    if name == "ActorGetVelocity" {
+                        a.script_vel
+                    } else {
+                        a.scale
+                    }
+                });
+                vec![Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]
+            }
+            "ActorSetVelocity" | "ActorScale" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let v = read_vec3(args, 1);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    if name == "ActorSetVelocity" {
+                        a.script_vel = v;
+                    } else {
+                        a.scale = v;
+                    }
+                }
+                Vec::new()
+            }
             "GetFourCCIntFromString" => {
                 self.record_call(name, ImplKind::Real);
                 let s = args.first().map(Value::as_str).unwrap_or_default();
@@ -5810,6 +5974,129 @@ mod tests {
             &call_f(&mut h, "Matrix3x3GetFacingVector", &m),
             &[7.0, 8.0, 9.0]
         ));
+    }
+
+    #[test]
+    fn cheap_math_natives_match_the_exe() {
+        let mut h = WorldHost::new("test");
+        let mut f = |name: &str, args: &[f32]| -> Vec<f32> {
+            let args: Vec<Value> = args.iter().map(|&x| Value::Float(x)).collect();
+            h.call_native(1, name, &args, &signature(name, 0))
+                .unwrap()
+                .iter()
+                .map(Value::as_f32)
+                .collect()
+        };
+        // Values from running the handlers in an emulator (a local study script (not published)).
+        assert_eq!(f("sin", &[0.5]), vec![0.479_425_55]);
+        assert_eq!(f("asin", &[0.5]), vec![std::f32::consts::FRAC_PI_6]);
+        assert_eq!(f("acos", &[-1.25]), vec![std::f32::consts::PI]);
+        assert_eq!(f("mod", &[7.5, 2.0]), vec![1.5]);
+        assert_eq!(f("mod", &[-7.5, 2.0]), vec![-1.5]);
+        assert_eq!(f("mod", &[7.0, -3.0]), vec![1.0]);
+        assert_eq!(f("frac", &[-1.25]), vec![-0.25]);
+        assert_eq!(f("pow", &[2.0, 10.0]), vec![1024.0]);
+        assert_eq!(f("pow", &[9.0, 0.5]), vec![3.0]);
+        assert!(f("sqrt", &[-4.0])[0].is_nan());
+        // Read from the handlers: round = floor(x + 0.5); trunc picks floor or ceil by sign.
+        assert_eq!(f("round", &[-2.5]), vec![-2.0]);
+        assert_eq!(f("round", &[2.5]), vec![3.0]);
+        assert_eq!(f("trunc", &[-2.7]), vec![-2.0]);
+        assert_eq!(f("floor", &[-2.5]), vec![-3.0]);
+        assert_eq!(f("ceil", &[-2.5]), vec![-2.0]);
+        assert_eq!(f("sincos", &[0.0]), vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn hashes_strings_and_actor_queries() {
+        let mut h = WorldHost::new("test");
+        h.actors
+            .insert(5, ActorState::new("Bob_01", [1.0, 2.0, 3.0]));
+        h.name_to_handle.insert("bob_01".into(), 5);
+        let call = |h: &mut WorldHost, name: &str, args: &[Value]| {
+            h.call_native(1, name, args, &signature(name, 0)).unwrap()
+        };
+        let key = |k: &str| Value::Str(k.into());
+        let id = call(&mut h, "HashCreate", &[])[0].clone();
+        assert_eq!(id, Value::Int(1));
+        assert_eq!(
+            call(&mut h, "HashFind", &[id.clone(), key("a")]),
+            vec![Value::Int(0), Value::Float(0.0)]
+        );
+        call(
+            &mut h,
+            "HashAdd",
+            &[id.clone(), key("a"), Value::Float(1.0)],
+        );
+        call(
+            &mut h,
+            "HashAdd",
+            &[id.clone(), key("a"), Value::Float(4.0)],
+        );
+        assert_eq!(
+            call(&mut h, "HashFind", &[id.clone(), key("a")]),
+            vec![Value::Int(1), Value::Float(4.0)]
+        );
+        assert_eq!(
+            call(&mut h, "HashRemove", &[id.clone(), key("a")]),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(&mut h, "HashRemove", &[id.clone(), key("a")]),
+            vec![Value::Int(0)]
+        );
+        call(&mut h, "HashDestroy", std::slice::from_ref(&id));
+        assert_eq!(
+            call(&mut h, "HashAdd", &[id, key("a"), Value::Float(1.0)]),
+            vec![Value::Int(0)]
+        );
+
+        assert_eq!(
+            call(&mut h, "StrCmpI", &[key("ABC"), key("abc")]),
+            vec![Value::Int(0)]
+        );
+        assert!(call(&mut h, "StrCmpI", &[key("ab"), key("AC")])[0].as_i32() < 0);
+        assert!(call(&mut h, "StrCmpI", &[key("abc"), key("AB")])[0].as_i32() > 0);
+
+        let bob = Value::Handle(5);
+        assert_eq!(
+            call(&mut h, "ActorIsValid", std::slice::from_ref(&bob)),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(&mut h, "ActorIsValid", &[Value::Handle(9)]),
+            vec![Value::Int(0)]
+        );
+        assert_eq!(
+            call(&mut h, "ActorGetInstanceName", std::slice::from_ref(&bob)),
+            vec![Value::Str("Bob_01".into())]
+        );
+        assert_eq!(
+            call(&mut h, "ActorGetPositionY", std::slice::from_ref(&bob)),
+            vec![Value::Float(2.0)]
+        );
+        assert_eq!(
+            call(&mut h, "FindActorByInstanceNameNoAssert", &[key("BOB_01")]),
+            vec![Value::Handle(5)]
+        );
+        let v = [
+            bob.clone(),
+            Value::Float(0.0),
+            Value::Float(0.0),
+            Value::Float(4.0),
+        ];
+        call(&mut h, "ActorSetVelocity", &v);
+        assert_eq!(
+            call(&mut h, "ActorGetVelocity", std::slice::from_ref(&bob)),
+            vec![Value::Float(0.0), Value::Float(0.0), Value::Float(4.0)]
+        );
+        assert_eq!(
+            call(&mut h, "ActorGetScale", std::slice::from_ref(&bob)),
+            vec![Value::Float(1.0); 3]
+        );
+        // The stored velocity doesn't move the actor (the exe's integrator is unknown).
+        h.advance(1.0);
+        assert_eq!(h.actors[&5].position, [1.0, 2.0, 3.0]);
     }
 
     #[test]

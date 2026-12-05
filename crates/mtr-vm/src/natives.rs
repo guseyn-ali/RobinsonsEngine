@@ -158,6 +158,28 @@ fn exe_signature(name: &str) -> Option<NativeSig> {
         // Called by scripts but not registered anywhere in Wilbur.exe: no-ops.
         "ResetAvatarClothes" | "Participant_GetTeam" => (0, &[], "not in Wilbur.exe"),
         "ChangeAvatarClothes" => (1, &[], "not in Wilbur.exe"),
+        // Cheap natives (docs/exe-notes.md "Cheap natives"). The "?" pushes in the arity
+        // table are CRT or SecuROM calls, which never touch the script stack.
+        "HashCreate" => (0, &[I], "Wilbur.exe handler 0x4a2d40"),
+        "HashFind" => (2, &[I, F], "Wilbur.exe handler 0x4a2d60"),
+        "HashAdd" => (3, &[I], "Wilbur.exe handler 0x4a2ed0"),
+        "HashRemove" => (2, &[I], "Wilbur.exe handler 0x4a2f20"),
+        "HashClear" => (1, &[], "Wilbur.exe handler 0x4a2f50"),
+        "HashDestroy" => (1, &[], "Wilbur.exe handler 0x4a2f70"),
+        "StrCmpI" => (2, &[I], "Wilbur.exe handler 0x536660"),
+        "ActorGetPositionY" => (1, &[F], "Wilbur.exe handler 0x5be4c0"),
+        "ActorGetVelocity" => (1, &[F, F, F], "Wilbur.exe handler 0x5be6a0"),
+        "ActorSetVelocity" => (4, &[], "Wilbur.exe handler 0x5be6c0"),
+        "ActorScale" => (4, &[], "Wilbur.exe handler 0x5be200"),
+        "ActorGetScale" => (1, &[F, F, F], "Wilbur.exe handler 0x5bf500"),
+        "ActorIsValid" => (1, &[I], "Wilbur.exe handler 0x5bff80"),
+        "ActorGetInstanceName" => (1, &[RetType::Str], "Wilbur.exe handler 0x5bf200"),
+        "FindActorByInstanceNameNoAssert" => (1, &[H], "Wilbur.exe handler 0x5be9a0"),
+        "sin" | "asin" | "cos" | "acos" | "sqrt" | "exp" | "floor" | "ceil" | "round" | "frac"
+        | "trunc" => (1, &[F], "Wilbur.exe handlers 0x682ad0..0x682da0"),
+        "sincos" => (1, &[F, F], "Wilbur.exe handler 0x682bf0"),
+        "pow" => (2, &[F], "Wilbur.exe handler 0x682c30"),
+        "mod" => (2, &[F], "Wilbur.exe handler 0x682d30"),
         _ => return None,
     };
     Some(NativeSig {

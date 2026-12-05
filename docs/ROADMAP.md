@@ -445,6 +445,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
       sighting routine, all 11 message handlers, reset, defaults and the `Aip*` natives.
     - `AnimFrame` read.
     - All of the above applied to the VM.
+  - Cheap natives: math (`sin`..`trunc`), `StrCmpI`, `Hash*` and simple actor queries read
+    or emulated and applied; level unknown calls 74,025 → 28,123.
 - **Next (K4b):**
   - The eye-point base `actor+0xac`.
   - The head-look channel.
