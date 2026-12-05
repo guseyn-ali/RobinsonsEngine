@@ -38,8 +38,175 @@ const RET_HANDLE: &[RetType] = &[RetType::Handle];
 const RET_VEC3: &[RetType] = &[RetType::Float, RetType::Float, RetType::Float];
 const RET_NAVMESH_FOLLOW: &[RetType] = &[RetType::Int, RetType::Float, RetType::Float];
 
+/// Signatures read from the native's handler in Wilbur.exe (R1 K3, docs/exe-natives.md),
+/// for natives whose stack-delta heuristic split arguments and results wrongly.
+fn exe_signature(name: &str) -> Option<NativeSig> {
+    use RetType::{Float as F, Handle as H, Int as I};
+    let (arity, ret_types, note): (usize, &'static [RetType], &'static str) = match name {
+        "ActionInProgressOther" => (2, &[I], "Wilbur.exe handler 0x55f1b0"),
+        "ActorCategoryPositiveMatch" => (2, &[I], "Wilbur.exe handler 0x5bead0"),
+        "ActorGetBodyToWorld" => (
+            1,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x5c0290",
+        ),
+        "ActorGetOrientation" => (
+            1,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x5c0a70",
+        ),
+        "Affliction_Afflicted" => (2, &[I], "Wilbur.exe handler 0x5dbb60"),
+        "AicbtAddTarget" => (3, &[I], "Wilbur.exe handler 0x41d790"),
+        "AicbtReset" => (0, &[], "Wilbur.exe handler 0x41d920"),
+        "AicbtSetTargetOffset" => (4, &[I], "Wilbur.exe handler 0x41d7e0"),
+        "ArrayAdd" => (2, &[I], "Wilbur.exe handler 0x4a2870"),
+        "ArrayGet" => (2, &[I, F], "Wilbur.exe handler 0x4a2970"),
+        "BallisticCalculateFromYVel" => (8, &[F, F], "Wilbur.exe handler 0x53ac40"),
+        "CBHudStop" => (0, &[], "Wilbur.exe handler 0x41dae0"),
+        "CBHudTextAdd" => (2, &[I], "Wilbur.exe handler 0x41dbc0"),
+        "Clamp" => (3, &[F], "Wilbur.exe handler 0x538ac0"),
+        "Cover_GetBestPosition" => (3, &[F, F, F], "Wilbur.exe handler 0x6168a0"),
+        "FadeIn" => (0, &[], "Wilbur.exe handler 0x676960"),
+        "GetHitReactParameters" => (1, &[I, F, F, F, F, F, H], "Wilbur.exe handler 0x41df00"),
+        "GetMotionInt" => (2, &[I], "Wilbur.exe handler 0x676a90"),
+        "GetPropertyFloat" => (2, &[F], "Wilbur.exe handler 0x5dbf90"),
+        "GetPropertyVector" => (2, &[F, F, F], "Wilbur.exe handler 0x5dc6d0"),
+        "GetWeaponBone" => (2, &[I], "Wilbur.exe handler 0x536210"),
+        "HaloAddDynamic" => (18, &[I], "Wilbur.exe handler 0x53d5c0"),
+        "HamsterBallStart" => (0, &[], "Wilbur.exe handler 0x41ddb0"),
+        "HasComponent" => (2, &[I], "Wilbur.exe handler 0x5dbf00"),
+        "HasProperty" => (2, &[I], "Wilbur.exe handler 0x5dbf50"),
+        "HasVoiceSet" => (2, &[I], "Wilbur.exe handler 0x538470"),
+        "InstanceGetBodyToWorld" => (
+            1,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x678cd0",
+        ),
+        "InterpolateCubic" => (3, &[F], "Wilbur.exe handler 0x538b40"),
+        "InterpolateCubicDerivativeVec3" => (7, &[F, F, F], "Wilbur.exe handler 0x53cf70"),
+        "InterpolateCubicVec3" => (7, &[F, F, F], "Wilbur.exe handler 0x53ad40"),
+        "IsStreamedActorDataReady" => (1, &[I], "Wilbur.exe handler 0x5bfc90"),
+        "JukeboxNextTrack" => (0, &[], "Wilbur.exe handler 0x5397f0"),
+        "LinearMap" => (5, &[F], "Wilbur.exe handler 0x538960"),
+        "LinearMapClamped" => (5, &[F], "Wilbur.exe handler 0x5389d0"),
+        "Matrix3x3GetFacingVector" => (9, &[F, F, F], "Wilbur.exe handler 0x683aa0"),
+        "Matrix3x3Multiply" => (
+            18,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x683770",
+        ),
+        "Matrix3x3MultiplyVector" => (12, &[F, F, F], "Wilbur.exe handler 0x6838f0"),
+        "Matrix3x3Rotate" => (
+            12,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x683360",
+        ),
+        "Matrix3x3RotateAxisAngle" => (
+            13,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x6834c0",
+        ),
+        "Matrix3x3SetRow0" => (
+            12,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x683be0",
+        ),
+        "Matrix3x3SetRow1" => (
+            12,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x683ca0",
+        ),
+        "Matrix3x3SetRow2" => (
+            12,
+            &[F, F, F, F, F, F, F, F, F],
+            "Wilbur.exe handler 0x683d50",
+        ),
+        "max" => (2, &[F], "Wilbur.exe handler 0x682e00"),
+        "min" => (2, &[F], "Wilbur.exe handler 0x682e50"),
+        "MiniHamsterHudFree" => (0, &[], "Wilbur.exe handler 0x41d9d0"),
+        "MiniHamsterHudStartGameTimer" => (0, &[], "Wilbur.exe handler 0x41da10"),
+        "MiniHamsterHudStop" => (0, &[], "Wilbur.exe handler 0x41da90"),
+        "MoveToZero" => (2, &[F], "Wilbur.exe handler 0x682f40"),
+        "Path_NearestDistance" => (4, &[F], "Wilbur.exe handler 0x615fe0"),
+        "Path_PointFromDistance" => (2, &[F, F, F], "Wilbur.exe handler 0x6165e0"),
+        "Path_PointFromT" => (2, &[F, F, F], "Wilbur.exe handler 0x616660"),
+        "Path_TangentFromDistance" => (2, &[F, F, F], "Wilbur.exe handler 0x616700"),
+        "Path_TangentFromT" => (2, &[F, F, F], "Wilbur.exe handler 0x616780"),
+        "PathConnection_ConnectToClosestPoint" => (4, &[F, F, F], "Wilbur.exe handler 0x615e80"),
+        "PathFollower_GetPoint" => (2, &[F, F, F], "Wilbur.exe handler 0x539800"),
+        "PathFollower_GetTangent" => (2, &[F, F, F], "Wilbur.exe handler 0x539880"),
+        "SameSign" => (2, &[I], "Wilbur.exe handler 0x682f90"),
+        "ShowHud" => (0, &[], "Wilbur.exe handler 0x539dd0"),
+        "SmoothMap" => (5, &[F], "Wilbur.exe handler 0x53abd0"),
+        "SpawnerGetHeadingFromLookAtPoint" => (6, &[F], "Wilbur.exe handler 0x5c0900"),
+        "SpawnerOwnerManager_GetAliveRevivable" => (2, &[I], "Wilbur.exe handler 0x53b200"),
+        "StrChar" => (2, &[I], "Wilbur.exe handler 0x536690"),
+        "StreamChangeVolume" => (2, &[I], "Wilbur.exe handler 0x57e2b0"),
+        "Vector3CrossProduct" => (6, &[F, F, F], "Wilbur.exe handler 0x6830d0"),
+        "Vector3Rotate" => (6, &[F, F, F], "Wilbur.exe handler 0x683e00"),
+        "Vector3RotateAxisAngle" => (7, &[F, F, F], "Wilbur.exe handler 0x683220"),
+        "ViewLock" => (0, &[], "Wilbur.exe handler 0x55f3d0"),
+        "ArrayRemove" => (
+            2,
+            &[I],
+            "Wilbur.exe handler 0x4a2a30 (2/1 path, matches script delta)",
+        ),
+        // The handler's direct path pops and pushes nothing; its other paths run through
+        // SecuROM. The script's stack change is 0, and the delta heuristic's 1/1 made the
+        // `AieSfxStopAll()` in antsmall.sx's SideSpinFinish underflow once R2 removed a leak.
+        "AieSfxStopAll" => (0, &[], "Wilbur.exe handler 0x537b30 (0/0 path)"),
+        // Called by scripts but not registered anywhere in Wilbur.exe: no-ops.
+        "ResetAvatarClothes" | "Participant_GetTeam" => (0, &[], "not in Wilbur.exe"),
+        "ChangeAvatarClothes" => (1, &[], "not in Wilbur.exe"),
+        // Cheap natives (docs/exe-notes.md "Cheap natives"). The "?" pushes in the arity
+        // table are CRT or SecuROM calls, which never touch the script stack.
+        "HashCreate" => (0, &[I], "Wilbur.exe handler 0x4a2d40"),
+        "HashFind" => (2, &[I, F], "Wilbur.exe handler 0x4a2d60"),
+        "HashAdd" => (3, &[I], "Wilbur.exe handler 0x4a2ed0"),
+        "HashRemove" => (2, &[I], "Wilbur.exe handler 0x4a2f20"),
+        "HashClear" => (1, &[], "Wilbur.exe handler 0x4a2f50"),
+        "HashDestroy" => (1, &[], "Wilbur.exe handler 0x4a2f70"),
+        "StrCmpI" => (2, &[I], "Wilbur.exe handler 0x536660"),
+        "ActorGetPositionY" => (1, &[F], "Wilbur.exe handler 0x5be4c0"),
+        "ActorGetVelocity" => (1, &[F, F, F], "Wilbur.exe handler 0x5be6a0"),
+        "ActorSetVelocity" => (4, &[], "Wilbur.exe handler 0x5be6c0"),
+        "ActorScale" => (4, &[], "Wilbur.exe handler 0x5be200"),
+        "ActorGetScale" => (1, &[F, F, F], "Wilbur.exe handler 0x5bf500"),
+        "ActorIsValid" => (1, &[I], "Wilbur.exe handler 0x5bff80"),
+        "ActorGetInstanceName" => (1, &[RetType::Str], "Wilbur.exe handler 0x5bf200"),
+        "FindActorByInstanceNameNoAssert" => (1, &[H], "Wilbur.exe handler 0x5be9a0"),
+        "sin" | "asin" | "cos" | "acos" | "sqrt" | "exp" | "floor" | "ceil" | "round" | "frac"
+        | "trunc" => (1, &[F], "Wilbur.exe handlers 0x682ad0..0x682da0"),
+        "sincos" => (1, &[F, F], "Wilbur.exe handler 0x682bf0"),
+        "pow" => (2, &[F], "Wilbur.exe handler 0x682c30"),
+        "mod" => (2, &[F], "Wilbur.exe handler 0x682d30"),
+        // R3 natives (docs/exe-notes.md "R3"). Script call sites leave the same stack
+        // change; the heuristic had split arguments and results wrongly for most.
+        "AicbtRemoveTarget" => (1, &[I], "Wilbur.exe handler 0x41d8a0"),
+        "CameraBotUpdateSpotlight" => (6, &[I], "Wilbur.exe handler 0x4206e0 (6/1 path)"),
+        "NavMeshTestPoint" => (3, &[I, F, F, F], "Wilbur.exe handler 0x41ead0"),
+        "GetGroundHeightBelowPointExclude" => (4, &[F], "Wilbur.exe handler 0x53fc10"),
+        "StreamUpdatePosition" => (2, &[], "Wilbur.exe handler 0x57e2f0"),
+        "GetBonePosition" => (2, &[F, F, F], "Wilbur.exe handler 0x53a520"),
+        "SniperAntHoverPoint" => (8, &[], "Wilbur.exe handler 0x41d1c0"),
+        "SniperAntMoveToId" => (1, &[], "Wilbur.exe handler 0x41d250"),
+        "SniperAntIsAtHoverPoint" => (0, &[I], "Wilbur.exe handler 0x41d280"),
+        _ => return None,
+    };
+    Some(NativeSig {
+        arity: Some(arity),
+        ret: ret_types.len(),
+        ret_types,
+        confidence: Confidence::Proven,
+        note,
+    })
+}
+
 /// Looks up a native's `(arity, ret)` signature, falling back to `stack_delta` heuristics.
 pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
+    if let Some(sig) = exe_signature(name) {
+        return sig;
+    }
     let explicit = match name {
         "MotionEnded" => Some((
             Some(1),
@@ -280,7 +447,6 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "UseNavMesh_Deactivate"
         | "AibStopTurning"
         | "AieParticleKill"
-        | "IsStreamedActorDataReady"
         | "StartStreamedActorCreation"
         | "AinmReset"
         | "DisassemblerFXReset"
@@ -486,17 +652,7 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "pops (spawner, param_set, prefix) (3), pushes model_name (delta -2)",
         )),
-        "RegisterSpawnedActor" | "SpawnerGetHeadingFromLookAtPoint" => Some((
-            Some(5),
-            if name == "RegisterSpawnedActor" { 1 } else { 0 },
-            if name == "RegisterSpawnedActor" {
-                RET_INT
-            } else {
-                RET_NONE
-            },
-            Confidence::Proven,
-            "pops 5 args",
-        )),
+        "RegisterSpawnedActor" => Some((Some(5), 1, RET_INT, Confidence::Proven, "pops 5 args")),
         "ActorCreateFromParameterSet" => Some((
             Some(7),
             1,
@@ -858,13 +1014,6 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             RET_FLOAT,
             Confidence::Proven,
             "pops impact handle (1), pushes damage float (delta 0)",
-        )),
-        "GetHitReactParameters" => Some((
-            Some(0),
-            6,
-            RET_NONE,
-            Confidence::High,
-            "pops nothing, pushes (angle, velMag, vel xyz, sender) (6) (delta +6)",
         )),
         "atoi" => Some((
             Some(2),

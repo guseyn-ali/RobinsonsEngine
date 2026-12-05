@@ -11,8 +11,7 @@ Status key: ✅ decoded and tested · 🔍 partly understood · ❓ not started
 | Audio | DirectSound | `kira` / `cpal` + `lewton` (Ogg) |
 | Video | Bink (`binkw32.dll`, `.bik`) | ❓ |
 
-`Wilbur.exe` is packed (sections `rr01`/`rr02`, almost no readable strings), so static
-disassembly of this copy isn't practical. Work from the data first.
+[exe-notes.md](exe-notes.md) has what the executable shows (R1). Data files stay the primary evidence.
 
 ## ✅ `.hog` — archive
 
@@ -836,7 +835,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | `0x04` | 2 | `-0/+1` | `str` | 19,903 | `push_str` (proven: `< string_count`) |
 | `0x05` | 1 | `-1/+0` | — | 1,786 | `pop` (proven: discards assignment/call result) |
 | `0x06` | 2 | `-1/+0` | `var` | 30,145 | `store_var` (proven: pops value into `0x4C` var/param) |
-| `0x07` | 2 | `-1/+0` | `u16` | 12 | `op_0x07`; exact semantics open |
+| `0x07` | 2 | `0/0` | `var` | 12 | `store_keep` (proven from the exe, R1 K4a): assigns the top value to the variable and leaves it on the stack (`a = b = v`, `(n = F()) > 0`) |
 | `0x0A` | 2 | `0/0` | `u16` | 42 | `swap` (E17, proven): exchanges the values at the two stack depths packed in the operand (high byte, low byte). `0x0001` (21×) swaps the top two, `0x0102` (19×) the next two. Used by `a[i] += x` and `a[i]++`-as-a-value so `store_array` finds the index on top; with it, stack analysis goes from 5,903 to 5,920 consistent functions |
 | `0x08` | 2 | `-2/+1` | `var` | 458 | `store_array` (proven: always followed by `0x05` `pop`) |
 | `0x09` | 1 | `-1/+2` | — | 516 | `dup` (stack effect proven by **g**; name: high confidence, seen in `i++`) |
@@ -845,16 +844,16 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 | `0x12..0x16` | 1 | `-2/+1` | — | 2,547 | `+`, `-`, `*`, `/`, `%` (`0x16` int-only; `0x12` in `i++`) |
 | `0x17`, `0x18` | 1 | `-1/+1` | — | 1,019 | `neg` (`-x`, 141×), `abs` (878×). E24 K10 fix: `0x18` is `abs`, not int→float. Proven by `abs(AngleDelta(a, b)) > 2°` in MiniSentry.sx and `abs(angle) < 10` in Prometheus.sx, where the operand is already a float and can be negative; it is also applied to speeds and `a - b` differences |
 | `0x19`, `0x1E..0x20` | 1 | `-2/+1` | — | 335 | `shl` (2×), `bit_and` (`& ~0x80`), `bit_or` (`\| 0x80`), `bit_xor` (`^ 1`) |
-| `0x1B`, `0x1C`, `0x1D` | 1 | `-1/+1` | — | 4,864 | `to_bool` (ends each `&&` chain: 2,290 = 2,290 `jz_and`), `or_bool` (ends each `\|\|` chain: 704 = 704 `jnz_or`), `lnot` (`!`). E17 fix: `0x1C` only converts to 0/1; it is **not** a negation (proven: every `\|\|` chain lands just after it, so a negation would give different answers on the short-circuit and fall-through paths) |
+| `0x1B`, `0x1C`, `0x1D` | 1 | `-2/+1`, `-2/+1`, `-1/+1` | — | 4,864 | In the exe (R1 K4a) `0x1B` is logical AND and `0x1C` logical OR of the top two, with `0x24`/`0x25` only peeking. Our VM's equivalent model: `to_bool` (ends each `&&` chain: 2,290 = 2,290 `jz_and`), `or_bool` (ends each `\|\|` chain: 704 = 704 `jnz_or`), `lnot` (`!`). E17 fix: `0x1C` only converts to 0/1; it is **not** a negation (proven: every `\|\|` chain lands just after it, so a negation would give different answers on the short-circuit and fall-through paths) |
 | `0x22..0x25` | 2 | `-1/+0` | `word` | 14,614 | `jcc_22` (24×), `jz` (11,596×), `jnz_or` (704×), `jz_and` (2,290×) |
 | `0x26` | 2 | `0/0` | `word` | 13,367 | `jmp` (proven: unconditional jump within script) |
 | `0x27` | 2 | callee | `word` | 7,911 | `call` (proven: targets `0x5C` function entries) |
 | `0x28` | 2 | `0x54` | `u16` | 25,194 | `call_ext` (proven: `< table_54_count`) |
 | `0x29` | 1 | `0/0` | — | 7,392 | `return` (high confidence: ends a path, leaves the return value) |
 | `0x2A` | 2 | `-1/+0` | `word` | 365 | `switch` (proven, E22: pops a value; operand = header index in `table_60`, see below) |
-| `0x2B..0x2D` | 2/1/1 | `0/0` | `word`/— | 366 | guess: `try_begin`/`catch`/`try_end` (122 each, always 1:1:1); unproven |
+| `0x2B..0x2D` | 2/1/1 | `0/0` | `word`/— | 366 | guarded block (proven from the exe, R1 K4a): `guard_begin cleanup` / `guard_end` / `cleanup_end`. A state change inside the body runs the cleanup first (see exe-notes.md) |
 | `0x2E` | 1 | `0/0` | — | 346 | `ret` (script/function epilogue, `(0,0)` in `0x44`) |
-| `0x2F`, `0x32` | 1 | `-1/+0`, `0/0` | — | 4,632 | `wait(t)` + `yield` (always adjacent, 2,316 pairs) |
+| `0x2F`, `0x32` | 1 | `-1/+0`, `0/0` | — | 4,632 | `wait(t)` + `yield` (always adjacent, 2,316 pairs). In the exe `0x2F` sets the timer and yields; `0x32` is a no-op (R1 K4a) |
 | `0x30` | 1 | `-(argc+1)/+0` | — | 269 | `debug_log` (variadic trace/assert) |
 
 ### Gameplay map (high-confidence native categories)
@@ -870,7 +869,7 @@ Instructions are 1, 2, or 3 `u16` words (`[op]`, `[op, imm16]`, or `[op, hi16, l
 * Native argument vs. return counts: only the net `stack_delta` is stored and proven. The split into
   arity and return values in `mtr sx natives` / `--pretty` is a heuristic (e.g. net `+2` is shown as
   3 return values); confirm each native's signature before implementing it in the VM (E13).
-* Exact semantics of the 14/5,934 functions where linear stack-depth analysis hit a mismatch, and rare opcodes `0x07`, `0x2A`, `0x2B..0x2D`.
+* Exact semantics of the 14/5,934 functions where linear stack-depth analysis hit a mismatch. (Opcodes `0x07`, `0x2B..0x2D`, `0x21`: settled from the exe in R1 K4a; see [exe-notes.md](exe-notes.md).)
 * Meaning of `0x50` (`table_50`) and `0x58`/`0x60` tables.
 
 ---

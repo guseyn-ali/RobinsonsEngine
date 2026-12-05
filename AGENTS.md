@@ -19,18 +19,17 @@ studying the data files.** Every format claim has to be checked against the whol
    extracted text, screenshots of game content, or excerpts of game scripts. `.gitignore` covers
    the common types; check `git status` before every commit anyway. `extracted/` is local
    scratch output and is ignored.
-2. **No code or data from leaked or pirated sources.**
-3. **Don't touch work you didn't start.** Run `git status` first. If files have uncommitted
+2. **Don't touch work you didn't start.** Run `git status` first. If files have uncommitted
    changes you didn't make, another agent or the owner is working on them: don't edit, format,
    revert or commit them. Pick a task that doesn't touch those files, or ask.
-4. **One task, one branch.** Work on a branch named `ai/<task-id>-<slug>` (e.g.
+3. **One task, one branch.** Work on a branch named `ai/<task-id>-<slug>` (e.g.
    `ai/F3-lights`), ideally in its own `git worktree`. Never commit to `main` directly and never
    force-push. The owner merges.
-5. **Prove it, don't guess.** A format is "decoded" only when a `scan` command parses *every*
+4. **Prove it, don't guess.** A format is "decoded" only when a `scan` command parses *every*
    instance in the game with 0 problems, and anything visual has been checked by eye. Write
    down what you verified and what is still a guess. See
    [docs/reverse-engineering.md](docs/reverse-engineering.md).
-6. **Leave the tree green.** `cargo build --release`, `cargo test` and the relevant
+5. **Leave the tree green.** `cargo build --release`, `cargo test` and the relevant
    `scripts/scan-all.sh` scans must pass before you commit. Don't add new clippy warnings.
 
 ## Setup

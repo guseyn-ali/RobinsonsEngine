@@ -65,6 +65,19 @@ pub struct ActorState {
     /// When the motion started by the last `StartAction` / `StartMotion` ends (`MotionEnded`).
     /// `None` until the script starts one: `MotionEnded` then reports "ended".
     pub motion_ends_at: Option<f32>,
+    /// `ActorSetVelocity` / `ActorGetVelocity` (Wilbur.exe `actor+0x94`). Stored only: the
+    /// exe's integrator for this field is unknown, so it doesn't move the actor.
+    pub script_vel: [f32; 3],
+    /// `ActorScale` / `ActorGetScale` (Wilbur.exe `actor+0xb8`). Stored only; not rendered.
+    pub scale: [f32; 3],
+    /// `AiCbTargets` component (`AicbtAddTarget` / `AicbtRemoveTarget` / `AicbtReset`):
+    /// target handles; adding one already listed does nothing (Wilbur.exe `0x45ad40`).
+    pub cb_targets: Vec<u32>,
+    /// `SniperAntController` hover points (`SniperAntHoverPoint`, Wilbur.exe `0x450ea0`):
+    /// (point, value compared with the squared XZ distance), at most 5.
+    pub hover_points: Vec<([f32; 3], f32)>,
+    /// Hover point selected by `SniperAntMoveToId`.
+    pub hover_index: i32,
 }
 
 /// Stand-in for the game's action layer. In the game an action runs in the actor's
@@ -88,6 +101,46 @@ pub const AOE_FALLBACK_DAMAGE: f32 = 20.0;
 /// How long an action with no known clip stays in progress, in seconds. Guess.
 pub const DEFAULT_ACTION_SECONDS: f32 = 0.5;
 
+/// Eye-point offsets of `AiPerception` (Wilbur.exe `0x54a640`): six per side, cycled by the
+/// sight scan so that a partly hidden target is found within a few scans.
+const SELF_EYE_OFFSETS: [[f32; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [0.0, 0.1, 0.0],
+    [0.1, 0.0, 0.0],
+    [-0.1, 0.0, 0.0],
+    [0.1, -0.1, 0.0],
+    [-0.1, -0.1, 0.0],
+];
+const TARGET_EYE_OFFSETS: [[f32; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [0.0, 0.4, 0.0],
+    [0.3, 0.0, 0.0],
+    [-0.3, 0.0, 0.0],
+    [0.3, -0.4, 0.0],
+    [-0.3, -0.4, 0.0],
+];
+/// Height above the feet where the eye-point offsets start. The exe adds them to `actor+0xac`,
+/// which we haven't identified. Guess.
+const EYE_HEIGHT: f32 = 0.8;
+
+/// `_stricmp`: compares ASCII-lower-cased bytes; the sign of the first difference.
+fn stricmp(a: &str, b: &str) -> i32 {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).map_or(0, u8::to_ascii_lowercase);
+        let y = b.get(i).map_or(0, u8::to_ascii_lowercase);
+        if x != y {
+            return i32::from(x) - i32::from(y);
+        }
+    }
+    0
+}
+
+fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+}
+
 #[derive(Debug, Clone)]
 pub struct AiState {
     pub alert: i32,
@@ -98,10 +151,23 @@ pub struct AiState {
     pub min_aggro_radius: f32,
     pub fov_cos_idle: f32,
     pub fov_cos_alert: f32,
+    /// The actor the perception last spotted (`AiPerception+0x128`); 0 after a reset.
     pub target_handle: u32,
-    pub last_known_pos: Option<[f32; 3]>,
-    pub last_seen_time: f32,
+    /// Whether the target is in sight (`+0x11c`), kept by the per-frame perception update.
     pub in_sight: bool,
+    /// The actor has an `AiPerception` component. We switch it on at the first `Aip*` call.
+    pub has_perception: bool,
+    /// Stimulus A (`+0x12c` time, `+0x144` point): the last sighting.
+    pub sight_stim: Option<(f32, [f32; 3])>,
+    /// Stimulus B (`+0x130`, `+0x150`): heard shots, teammate alerts, `GiveAvatarPosition`,
+    /// `born_knowing`.
+    pub other_stim: Option<(f32, [f32; 3])>,
+    /// Seconds to the next full sight scan (`+0x208`; scans run every 0.1 s).
+    pub scan_timer: f32,
+    /// Which of the six eye-point offsets the next scan uses (`+0x16c`).
+    pub eye_index: usize,
+    /// `AttackForce` target (`+0x218`): scanned instead of Wilbur.
+    pub forced_target: u32,
     pub last_collision_time: f32,
     pub last_enemy_collision_time: f32,
     /// Whether the actor touched Wilbur last frame: contact is counted once when it starts.
@@ -120,9 +186,27 @@ pub struct AiState {
     /// hoplights, sentries, bugs, bots... Such actors are solid to Wilbur and each other.
     pub has_body: bool,
     pub body_deactive: bool,
-    /// `AibSetDeactive(0)` was called: the engine turns the actor toward its target.
+    /// `AiBodyControl`'s active flag (`AibSetDeactive(0)` sets it; Wilbur.exe `0x549170`). An
+    /// active body with no turn command faces its perception target while not moving forward
+    /// (R1 K4b, `0x5493d0`).
     pub body_turning: bool,
+    /// Turn rate of the navmesh follower (guessed rad/s; set by `SetGroundMaxTurnSpeed`).
     pub turn_speed: f32,
+    /// `SimpleGroundController` turn clamp in rad/s (axis 3, default ±1200 from `0x5d0dc0`):
+    /// the rate of body turns. 1200 rad/s lands on the heading within one frame.
+    pub max_turn_speed: f32,
+    /// The explicit `AiBodyControl` turn command (`AibTurnToPoint` / `AibTurnAtSpeed`).
+    pub body_turn: BodyTurn,
+    /// `max_turn_speed` before `AibTurnAtSpeed` raised it; restored when the turn ends.
+    pub saved_max_turn: Option<f32>,
+    /// The point a `MoveToPoint` move faces: Wilbur.exe's move method (`0x5d1a70`) ends with
+    /// a face-point call at full turn input, so a moving actor turns toward where it goes.
+    pub move_face: Option<[f32; 3]>,
+    /// `SimpleGroundController` limits (Wilbur.exe, R1 K4b): the forward and side inputs are
+    /// clamped to ±these; defaults 5 / 5 / 5 from the constructor at `0x5d0dc0`.
+    pub max_forward_speed: f32,
+    pub max_side_speed: f32,
+    pub max_speed: f32,
     pub move_forward_speed: f32,
     pub weapons: Vec<String>,
     pub selected_weapon: Option<String>,
@@ -136,21 +220,40 @@ pub struct AiState {
     pub spy_text: String,
 }
 
+/// An explicit `AiBodyControl` turn (Wilbur.exe R1 K4b).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BodyTurn {
+    #[default]
+    None,
+    /// `AibTurnToPoint`: face the point at the ground controller's max turn speed; done when
+    /// the heading is reached.
+    ToPoint([f32; 3]),
+    /// `AibTurnAtSpeed(v)`: spin at v rad/s (positive = towards +X from +Z) until
+    /// `AibStopTurning`.
+    AtSpeed(f32),
+}
+
 impl Default for AiState {
     fn default() -> Self {
         Self {
             alert: 0,
             perception_deactive: false,
-            visual_radius_idle: 15.0, // guessed default until AipSetVisualRadius
-            visual_radius_alert: 30.0, // guessed default until AipSetVisualRadius
-            hearing_radius: 10.0,     // guessed default until AipSetHearingRadius
-            min_aggro_radius: 0.0,
-            fov_cos_idle: -0.1,
+            // `AiPerception` defaults (Wilbur.exe `0x54a640`, stored squared there: 800, 1600,
+            // 400, 0.1; both FOV thresholds -1, i.e. all round).
+            visual_radius_idle: 800f32.sqrt(),
+            visual_radius_alert: 40.0,
+            hearing_radius: 20.0,
+            min_aggro_radius: 0.1f32.sqrt(),
+            fov_cos_idle: -1.0,
             fov_cos_alert: -1.0,
             target_handle: 0,
-            last_known_pos: None,
-            last_seen_time: -1000.0,
             in_sight: false,
+            has_perception: false,
+            sight_stim: None,
+            other_stim: None,
+            scan_timer: 0.0,
+            eye_index: 0,
+            forced_target: 0,
             last_collision_time: -1.0,
             last_enemy_collision_time: -1.0,
             touching_enemy: false,
@@ -168,6 +271,13 @@ impl Default for AiState {
             body_deactive: false,
             body_turning: false,
             turn_speed: 6.0, // guessed rad/s
+            max_turn_speed: 1200.0,
+            body_turn: BodyTurn::None,
+            saved_max_turn: None,
+            move_face: None,
+            max_forward_speed: 5.0,
+            max_side_speed: 5.0,
+            max_speed: 5.0,
             move_forward_speed: 0.0,
             weapons: Vec::new(),
             selected_weapon: None,
@@ -224,6 +334,11 @@ impl ActorState {
             running_actions: Vec::new(),
             action_anims: BTreeMap::new(),
             motion_ends_at: None,
+            script_vel: [0.0; 3],
+            scale: [1.0; 3],
+            cb_targets: Vec::new(),
+            hover_points: Vec::new(),
+            hover_index: 0,
         }
     }
 }
@@ -417,6 +532,15 @@ pub enum HostAction {
 
 struct LosChecker(Box<dyn Fn([f32; 3], [f32; 3]) -> bool + Send + Sync>);
 
+/// Height of the first static collision surface straight below a point, if any.
+struct GroundChecker(Box<dyn Fn([f32; 3]) -> Option<f32> + Send + Sync>);
+
+impl std::fmt::Debug for GroundChecker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroundChecker(..)")
+    }
+}
+
 impl std::fmt::Debug for LosChecker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LosChecker(..)")
@@ -430,6 +554,12 @@ pub struct WorldHost {
     pub time: f32,
     pub last_dt: f32,
     rng_state: u64,
+    /// Script float arrays (`ArrayCreate`..): id -> values; ids start at 1.
+    arrays: BTreeMap<i32, Vec<f32>>,
+    next_array: i32,
+    /// Script hash tables (`HashCreate`..): id -> string key -> float; ids start at 1.
+    hashes: BTreeMap<i32, BTreeMap<String, f32>>,
+    next_hash: i32,
     pub world_name: String,
     pub avatar_handle: u32,
     pub game_state: GameState,
@@ -472,6 +602,7 @@ pub struct WorldHost {
     munition_impacts: BTreeMap<i32, MunitionImpact>,
     next_impact_id: i32,
     los_checker: Option<LosChecker>,
+    ground_checker: Option<GroundChecker>,
     pub nav_world: crate::nav::NavWorld,
     pub weapon_lib: Option<mtr_formats::varlib::VarLib>,
     pub named_points: BTreeMap<String, [f32; 3]>,
@@ -504,6 +635,10 @@ impl WorldHost {
             time: 0.0,
             last_dt: 1.0 / 30.0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            arrays: BTreeMap::new(),
+            next_array: 1,
+            hashes: BTreeMap::new(),
+            next_hash: 1,
             world_name: world_name.into(),
             avatar_handle: 0,
             game_state: GameState::new(),
@@ -541,6 +676,7 @@ impl WorldHost {
             munition_impacts: BTreeMap::new(),
             next_impact_id: 1,
             los_checker: None,
+            ground_checker: None,
             nav_world: crate::nav::NavWorld::default(),
             weapon_lib: None,
             named_points: BTreeMap::new(),
@@ -556,6 +692,15 @@ impl WorldHost {
         F: Fn([f32; 3], [f32; 3]) -> bool + Send + Sync + 'static,
     {
         self.los_checker = Some(LosChecker(Box::new(f)));
+    }
+
+    /// Sets the downward ray used by `GetGroundHeightBelowPointExclude` (the viewer passes
+    /// its collision world; without one the native returns the point's own height).
+    pub fn set_ground_checker<F>(&mut self, f: F)
+    where
+        F: Fn([f32; 3]) -> Option<f32> + Send + Sync + 'static,
+    {
+        self.ground_checker = Some(GroundChecker(Box::new(f)));
     }
 
     pub fn check_los(&self, from: [f32; 3], to: [f32; 3]) -> bool {
@@ -615,105 +760,394 @@ impl WorldHost {
         h
     }
 
-    fn evaluate_insight(&mut self, caller: u32) -> bool {
-        let av = self.avatar_handle;
-        let Some(me) = self.actors.get(&caller).cloned() else {
-            return false;
+    // ---- AiPerception (Wilbur.exe, R1 K4b) ----
+    //
+    // Each frame (`0x54be00`, skipped while deactivated) a 0.1 s timer runs down; when it
+    // passes 0 a sight scan (`0x54bb90`) runs; between scans a target in sight is re-spotted
+    // at its live position. A sighting (`0x532f60`) is stimulus A and sets alert; heard shots,
+    // teammate alerts and `GiveAvatarPosition` write stimulus B. The target point is the newer
+    // stimulus (A while in sight).
+
+    /// Turns the perception component on for `h` the first time a script uses it. The
+    /// component's init ends with a reset (`0x54a640` → `0x54b440`), which applies
+    /// `born_knowing`.
+    fn ensure_perception(&mut self, h: u32) {
+        if self.actors.get(&h).is_some_and(|a| !a.ai.has_perception) {
+            if let Some(a) = self.actors.get_mut(&h) {
+                a.ai.has_perception = true;
+            }
+            self.perception_reset(h);
+        }
+    }
+
+    /// `0x54b440`: clears the stimuli, target, sight flag, alert, deactivation, timer and
+    /// `AttackForce` target. With the actor parameter `born_knowing` = 1 it then gets stimulus
+    /// B at Wilbur's position.
+    fn perception_reset(&mut self, h: u32) {
+        let now = self.time;
+        let avatar = self.actors.get(&self.avatar_handle).map(|a| a.position);
+        if let Some(a) = self.actors.get_mut(&h) {
+            let ai = &mut a.ai;
+            ai.sight_stim = None;
+            ai.other_stim = None;
+            ai.in_sight = false;
+            ai.target_handle = 0;
+            ai.perception_deactive = false;
+            ai.scan_timer = 0.0;
+            ai.alert = 0;
+            ai.forced_target = 0;
+            let born_knowing = a.params.get("born_knowing").is_some_and(|v| {
+                parse_param_int(v) == 1 || v.as_str().eq_ignore_ascii_case("true")
+            });
+            if born_knowing {
+                a.ai.other_stim = avatar.map(|p| (now, p));
+            }
+        }
+    }
+
+    /// `0x54aa70`: none while deactivated or with no stimulus; stimulus A while the target is
+    /// in sight; else the newer of A and B (B on a tie).
+    fn perceived_point(&self, h: u32) -> Option<[f32; 3]> {
+        let ai = &self.actors.get(&h)?.ai;
+        if ai.perception_deactive {
+            return None;
+        }
+        match (ai.sight_stim, ai.other_stim) {
+            (Some((_, p)), _) if ai.in_sight => Some(p),
+            (Some((ta, pa)), Some((tb, pb))) => Some(if ta > tb { pa } else { pb }),
+            (Some((_, p)), None) | (None, Some((_, p))) => Some(p),
+            (None, None) => None,
+        }
+    }
+
+    /// The newer stimulus time, unless perception is deactivated (`0x54ab10`).
+    fn latest_stimulus_time(&self, h: u32) -> Option<f32> {
+        let ai = &self.actors.get(&h)?.ai;
+        if ai.perception_deactive {
+            return None;
+        }
+        match (ai.sight_stim, ai.other_stim) {
+            (Some((ta, _)), Some((tb, _))) => Some(ta.max(tb)),
+            (Some((t, _)), None) | (None, Some((t, _))) => Some(t),
+            (None, None) => None,
+        }
+    }
+
+    /// The readable body of the sighting routine (`0x532f60`, reached from `0x54ade0`
+    /// through SecuROM): stimulus A at the target's position, target id, sight flag and
+    /// alert. A new sighting without an `AttackForce` target also tells teammates
+    /// (`TeammateAlerted`). The exe skips that when there was "recent contact" within a time
+    /// filled in at run time; we always send it (guess).
+    fn perception_spotted(&mut self, h: u32, target: u32) {
+        let Some(tpos) = self.actors.get(&target).map(|t| t.position) else {
+            return;
         };
-        if me.ai.perception_deactive || me.dead || av == 0 || av == caller {
-            if let Some(a) = self.actors.get_mut(&caller) {
+        let now = self.time;
+        let Some(a) = self.actors.get_mut(&h) else {
+            return;
+        };
+        let newly = !a.ai.in_sight && a.ai.forced_target == 0;
+        a.ai.sight_stim = Some((now, tpos));
+        a.ai.target_handle = target;
+        a.ai.in_sight = true;
+        a.ai.alert = 1;
+        if newly {
+            self.perception_teammate_alerted(h, target);
+        }
+    }
+
+    /// `TeammateAlerted` (`0x54b1c0`): every other perceiving actor that doesn't have the
+    /// target in sight and has the sender within its hearing radius gets stimulus B at the
+    /// target's position.
+    fn perception_teammate_alerted(&mut self, sender: u32, target: u32) {
+        let (Some(spos), Some(tpos)) = (
+            self.actors.get(&sender).map(|a| a.position),
+            self.actors.get(&target).map(|a| a.position),
+        ) else {
+            return;
+        };
+        let now = self.time;
+        let av = self.avatar_handle;
+        for (&h, a) in self.actors.iter_mut() {
+            let ai = &mut a.ai;
+            if h == sender || h == target || !ai.has_perception || a.dead || ai.in_sight {
+                continue;
+            }
+            if sender == av || sender == ai.forced_target {
+                continue;
+            }
+            let d2 = dist_sq(a.position, spos);
+            if d2 <= ai.hearing_radius * ai.hearing_radius {
+                ai.other_stim = Some((now, tpos));
+            }
+        }
+    }
+
+    /// The sight scan (`0x54bb90`).
+    fn perception_scan(&mut self, h: u32) {
+        let Some(me) = self.actors.get(&h) else {
+            return;
+        };
+        let cand = if me.ai.forced_target != 0 {
+            me.ai.forced_target
+        } else {
+            // The exe picks the candidate through SecuROM (`0x54acc0`); Wilbur is our guess.
+            self.avatar_handle
+        };
+        let lost = |host: &mut Self| {
+            if let Some(a) = host.actors.get_mut(&h) {
                 a.ai.in_sight = false;
             }
-            return false;
-        }
-        let Some(tgt) = self.actors.get(&av) else {
-            return false;
         };
-        let dx = tgt.position[0] - me.position[0];
-        let dy = tgt.position[1] - me.position[1];
-        let dz = tgt.position[2] - me.position[2];
-        let dist_sq = dx * dx + dy * dy + dz * dz;
-        let radius = if me.ai.alert > 0 {
+        let Some(t) = self
+            .actors
+            .get(&cand)
+            .filter(|t| cand != h && !t.dead && t.health > 0.0)
+        else {
+            return lost(self);
+        };
+        let d = [
+            t.position[0] - me.position[0],
+            t.position[1] - me.position[1],
+            t.position[2] - me.position[2],
+        ];
+        let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let alert = me.ai.alert != 0;
+        let r = if alert {
             me.ai.visual_radius_alert
         } else {
             me.ai.visual_radius_idle
         };
-        if dist_sq > radius * radius {
-            if let Some(a) = self.actors.get_mut(&caller) {
-                a.ai.in_sight = false;
-            }
-            return false;
+        if d2 > r * r {
+            return lost(self);
         }
-        let dist_xz = (dx * dx + dz * dz).sqrt();
-        let fov_cos = if me.ai.alert > 0 {
+        if d2 < me.ai.min_aggro_radius * me.ai.min_aggro_radius {
+            // Inside the min-aggro radius: seen with no FOV or line-of-sight test.
+            return self.perception_spotted(h, cand);
+        }
+        let len = d2.sqrt();
+        // View direction: the actor's forward axis (`0x54b6d0`; a view override or a head
+        // component would replace it).
+        let dot = if len > 1e-6 {
+            (d[0] * me.facing[0] + d[1] * me.facing[1] + d[2] * me.facing[2]) / len
+        } else {
+            1.0
+        };
+        let fov = if alert {
             me.ai.fov_cos_alert
         } else {
             me.ai.fov_cos_idle
         };
-        if dist_sq > me.ai.min_aggro_radius * me.ai.min_aggro_radius
-            && fov_cos > -0.99
-            && dist_xz > 1e-4
-        {
-            let fxz = (me.facing[0] * me.facing[0] + me.facing[2] * me.facing[2]).sqrt();
-            if fxz > 1e-4 {
-                let dot = (dx * me.facing[0] + dz * me.facing[2]) / (dist_xz * fxz);
-                if dot < fov_cos {
-                    if let Some(a) = self.actors.get_mut(&caller) {
-                        a.ai.in_sight = false;
-                    }
-                    return false;
+        if dot < fov {
+            return lost(self);
+        }
+        // Eye points: base + one of six fixed offsets, the index stepping while the target is
+        // not in sight (`0x54af40` target, `0x54aeb0` self). The base is `actor+0xac`, not
+        // identified; we use the feet plus EYE_HEIGHT (guess).
+        let mut idx = me.ai.eye_index;
+        let in_sight = me.ai.in_sight;
+        if !in_sight {
+            idx = (idx + 1) % 6;
+        }
+        let to_off = TARGET_EYE_OFFSETS[idx];
+        if !in_sight {
+            idx = (idx + 1) % 6;
+        }
+        let from_off = SELF_EYE_OFFSETS[idx];
+        let from = [
+            me.position[0] + from_off[0],
+            me.position[1] + EYE_HEIGHT + from_off[1],
+            me.position[2] + from_off[2],
+        ];
+        let to = [
+            t.position[0] + to_off[0],
+            t.position[1] + EYE_HEIGHT + to_off[1],
+            t.position[2] + to_off[2],
+        ];
+        if let Some(a) = self.actors.get_mut(&h) {
+            a.ai.eye_index = idx;
+        }
+        if self.check_los(from, to) {
+            self.perception_spotted(h, cand);
+        } else {
+            lost(self);
+        }
+    }
+
+    /// The per-frame perception update (`0x54be00`) for every perceiving actor.
+    fn perception_update(&mut self, dt: f32) {
+        let handles: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.ai.has_perception && !a.dead)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in handles {
+            let Some(ai) = self.actors.get(&h).map(|a| a.ai.clone()) else {
+                continue;
+            };
+            // `ActorDied`/`ManDown` from the current target reset the perception (`0x54abc0`);
+            // we check for a dead target here instead of listening for the message.
+            if ai.target_handle != 0
+                && self
+                    .actors
+                    .get(&ai.target_handle)
+                    .is_some_and(|t| t.dead || t.health <= 0.0)
+            {
+                self.perception_reset(h);
+                continue;
+            }
+            if ai.perception_deactive {
+                continue;
+            }
+            let timer = ai.scan_timer - dt;
+            if timer < 0.0 {
+                self.perception_scan(h);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.scan_timer = 0.1;
+                }
+            } else {
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.scan_timer = timer;
+                }
+                if ai.in_sight && ai.target_handle != 0 {
+                    self.perception_spotted(h, ai.target_handle);
                 }
             }
         }
-        let eye_from = [me.position[0], me.position[1] + 0.8, me.position[2]];
-        let eye_to = [tgt.position[0], tgt.position[1] + 0.8, tgt.position[2]];
-        let los = self.check_los(eye_from, eye_to);
-        let tgt_pos = tgt.position;
-        if let Some(a) = self.actors.get_mut(&caller) {
-            a.ai.in_sight = los;
-            if los {
-                a.ai.target_handle = av;
-                a.ai.last_known_pos = Some(tgt_pos);
-                a.ai.last_seen_time = self.time;
+    }
+
+    /// Wilbur fired a munition (`MunitionFired`, `0x54b020`): perceiving actors that don't have
+    /// him in sight and have him within hearing radius get stimulus B at his position.
+    pub fn perception_munition_fired(&mut self, shooter: u32) {
+        let Some(spos) = self.actors.get(&shooter).map(|a| a.position) else {
+            return;
+        };
+        let now = self.time;
+        let av = self.avatar_handle;
+        for (&h, a) in self.actors.iter_mut() {
+            let ai = &mut a.ai;
+            if h == shooter || !ai.has_perception || a.dead || ai.in_sight {
+                continue;
+            }
+            if shooter != av && shooter != ai.forced_target {
+                continue;
+            }
+            if dist_sq(a.position, spos) <= ai.hearing_radius * ai.hearing_radius {
+                ai.other_stim = Some((now, spos));
             }
         }
-        los
     }
 
-    fn ai_target_pos(&self, caller: u32) -> Option<[f32; 3]> {
-        let me = self.actors.get(&caller)?;
-        let h = if me.ai.target_handle != 0 {
-            me.ai.target_handle
-        } else {
-            self.avatar_handle
+    /// `MunitionImpactActor`/`MunitionImpactBlocked` reached `target` (`0x54b110`): a shot
+    /// from Wilbur makes it spot him, wherever he is.
+    pub fn perception_impact(&mut self, target: u32, shooter: u32) {
+        let Some(ai) = self
+            .actors
+            .get(&target)
+            .filter(|a| a.ai.has_perception && !a.dead)
+            .map(|a| a.ai.clone())
+        else {
+            return;
         };
-        if me.ai.in_sight {
-            self.actors.get(&h).map(|t| t.position)
-        } else {
-            me.ai
-                .last_known_pos
-                .or_else(|| self.actors.get(&h).map(|t| t.position))
+        if ai.in_sight && ai.target_handle == shooter {
+            return;
+        }
+        if shooter != self.avatar_handle && shooter != ai.forced_target {
+            return;
+        }
+        if target != shooter {
+            self.perception_spotted(target, shooter);
         }
     }
 
-    fn ai_target_distance_sq(&self, caller: u32) -> f32 {
-        let Some(me) = self.actors.get(&caller) else {
-            return 1e9;
-        };
-        let Some(tp) = self.ai_target_pos(caller) else {
-            return 1e9;
-        };
-        let dx = tp[0] - me.position[0];
-        let dy = tp[1] - me.position[1];
-        let dz = tp[2] - me.position[2];
-        dx * dx + dy * dy + dz * dz
+    /// `ActorDied`/`ManDown` (`0x54abc0`): perceiving actors whose spotted target is `actor`
+    /// reset (so alert drops to 0). That the engine sends `ActorDied` when Wilbur dies is our
+    /// reading of the message name.
+    pub fn perception_actor_died(&mut self, actor: u32) {
+        let watchers: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.ai.has_perception && a.ai.target_handle == actor)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in watchers {
+            self.perception_reset(h);
+        }
+    }
+
+    /// Messages the perception component subscribes to (`0x54a640`).
+    fn perception_message(&mut self, target: Option<u32>, msg: &str, data: &Value) {
+        let receivers: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|(&h, a)| target.is_none_or(|t| t == h) && a.ai.has_perception && !a.dead)
+            .map(|(&h, _)| h)
+            .collect();
+        let av = self.avatar_handle;
+        for h in receivers {
+            match msg {
+                "SuspendPerception" => {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.in_sight = false;
+                        a.ai.perception_deactive = true;
+                    }
+                }
+                "ResumePerception" => {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.perception_deactive = false;
+                    }
+                }
+                "AttackCease" => {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.forced_target = 0;
+                        a.ai.in_sight = false;
+                    }
+                }
+                "GiveAvatarPosition" => {
+                    // `0x54b280`: stimulus B at Wilbur, then a sighting of him.
+                    let Some(apos) = self.actors.get(&av).map(|a| a.position) else {
+                        continue;
+                    };
+                    if self.actors.get(&h).is_some_and(|a| a.ai.in_sight) {
+                        continue;
+                    }
+                    let now = self.time;
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.other_stim = Some((now, apos));
+                    }
+                    self.perception_spotted(h, av);
+                }
+                "AttackForce" => {
+                    // `0x54b3a0`: the data names the actor to attack; it becomes the scan
+                    // candidate and is spotted. The exe also checks the actor's class
+                    // (`0x719368` mask), which we skip.
+                    let name = data.as_str();
+                    let Some(t) = self
+                        .actors
+                        .iter()
+                        .find(|(_, a)| a.name.eq_ignore_ascii_case(&name))
+                        .map(|(&th, _)| th)
+                    else {
+                        continue;
+                    };
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.forced_target = t;
+                        a.ai.in_sight = false;
+                    }
+                    self.perception_spotted(h, t);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn ai_last_known_dot(&self, caller: u32) -> f32 {
+        // `AipGetLastKnownDot` runs through SecuROM; we use the target point (guess).
         let Some(me) = self.actors.get(&caller) else {
             return 1.0;
         };
-        let Some(tp) = self.ai_target_pos(caller) else {
+        let Some(tp) = self.perceived_point(caller) else {
             return 1.0;
         };
         let dx = tp[0] - me.position[0];
@@ -745,16 +1179,6 @@ impl WorldHost {
         if let Some(a) = self.actors.get_mut(&actor) {
             a.motion_ends_at = Some(a.action_start_time + seconds.max(0.1));
         }
-    }
-
-    fn ai_heading_to(&self, caller: u32) -> f32 {
-        let Some(me) = self.actors.get(&caller) else {
-            return 0.0;
-        };
-        let Some(tp) = self.ai_target_pos(caller) else {
-            return 0.0;
-        };
-        (tp[0] - me.position[0]).atan2(tp[2] - me.position[2])
     }
 
     pub fn record_munition_impact(&mut self, impact: MunitionImpact) -> i32 {
@@ -1320,29 +1744,70 @@ impl WorldHost {
         }
         let pre_positions: BTreeMap<u32, [f32; 3]> =
             self.actors.iter().map(|(&h, a)| (h, a.position)).collect();
-        // `Aib` body turning: after `AibSetDeactive(0)` the engine turns the actor toward its
-        // AI target (hoplight.sx's "Pivot" state only calls `AibSetDeactive(0)` and waits).
-        // Skipped while the navmesh follower steers.
-        let body_targets: Vec<(u32, [f32; 3])> = self
+        self.perception_update(dt);
+        // `AiBodyControl` turning (Wilbur.exe, R1 K4b). Explicit commands: `AibTurnAtSpeed`
+        // spins, `AibTurnToPoint` faces a point at the ground controller's max turn speed. With
+        // no command, an active body (`AibSetDeactive(0)`) faces its perception target while
+        // its forward input is 0 (`0x5493d0`); hoplight.sx's "Pivot" state relies on this.
+        // A `MoveToPoint` move faces its point at the same rate (`0x5d1a70`).
+        // Which command channel blocks the automatic turn is simplified: any command does.
+        let body_turns: Vec<(u32, BodyTurn, Option<[f32; 3]>)> = self
             .actors
             .iter()
-            .filter(|(_, a)| a.ai.body_turning && !a.ai.navmesh_active && !a.dead)
-            .filter_map(|(&h, _)| self.ai_target_pos(h).map(|p| (h, p)))
+            .filter(|(_, a)| !a.dead)
+            .filter_map(|(&h, a)| match a.ai.body_turn {
+                BodyTurn::None if a.move_target.is_some() && a.ai.move_face.is_some() => {
+                    Some((h, BodyTurn::None, a.ai.move_face))
+                }
+                BodyTurn::None => {
+                    let still = a.move_target.is_none()
+                        && a.ai.move_forward_speed == 0.0
+                        && !a.ai.navmesh_active;
+                    (a.ai.body_turning && still)
+                        .then(|| self.perceived_point(h))
+                        .flatten()
+                        .map(|p| (h, BodyTurn::None, Some(p)))
+                }
+                BodyTurn::ToPoint(p) => Some((h, a.ai.body_turn, Some(p))),
+                BodyTurn::AtSpeed(_) => Some((h, a.ai.body_turn, None)),
+            })
             .collect();
-        for (handle, tp) in body_targets {
+        for (handle, cmd, point) in body_turns {
             let Some(actor) = self.actors.get_mut(&handle) else {
                 continue;
             };
-            let dx = tp[0] - actor.position[0];
-            let dz = tp[2] - actor.position[2];
-            if dx * dx + dz * dz < 1e-4 {
-                continue;
-            }
-            let target_yaw = dx.atan2(dz);
             let cur_yaw = actor.base_yaw + actor.rot[1];
-            let diff = wrap_angle(target_yaw - cur_yaw);
-            let max_turn = actor.ai.turn_speed.max(0.1) * dt;
-            let new_yaw = cur_yaw + diff.clamp(-max_turn, max_turn);
+            let new_yaw = match (cmd, point) {
+                (BodyTurn::AtSpeed(v), _) => cur_yaw + v * dt,
+                (_, Some(tp)) => {
+                    let dx = tp[0] - actor.position[0];
+                    let dz = tp[2] - actor.position[2];
+                    let diff = if dx == 0.0 && dz == 0.0 {
+                        0.0
+                    } else {
+                        wrap_angle(dx.atan2(dz) - cur_yaw)
+                    };
+                    let step = actor.ai.max_turn_speed.abs() * dt;
+                    if diff.abs() <= step {
+                        // The controller lands exactly on the heading; a finished turn
+                        // command clears and restores the saved max turn (`0x549640`).
+                        if matches!(cmd, BodyTurn::ToPoint(_)) {
+                            actor.ai.body_turn = BodyTurn::None;
+                            if let Some(m) = actor.ai.saved_max_turn.take() {
+                                // Only ever lowered back (`0x549640`).
+                                actor.ai.max_turn_speed = actor.ai.max_turn_speed.min(m);
+                            }
+                        }
+                        if diff == 0.0 {
+                            continue;
+                        }
+                        cur_yaw + diff
+                    } else {
+                        cur_yaw + step * diff.signum()
+                    }
+                }
+                _ => continue,
+            };
             actor.rot[1] = new_yaw - actor.base_yaw;
             actor.facing = [new_yaw.sin(), 0.0, new_yaw.cos()];
             self.pending_actions.push(HostAction::ActorRotated {
@@ -1697,10 +2162,17 @@ impl WorldHost {
         let pending = std::mem::take(&mut self.pending_actions);
         for action in &pending {
             match action {
-                HostAction::SendToActor { target, msg, .. } => {
-                    self.component_message(Some(*target), msg)
+                HostAction::SendToActor {
+                    target, msg, data, ..
+                } => {
+                    self.component_message(Some(*target), msg);
+                    self.perception_message(Some(*target), msg, data);
                 }
-                HostAction::SendToAll { msg, .. } => self.component_message(None, msg),
+                HostAction::SendToAll { msg, data, .. } => {
+                    self.component_message(None, msg);
+                    self.perception_message(None, msg, data);
+                }
+                HostAction::ActorDied { actor } => self.perception_actor_died(*actor),
                 _ => {}
             }
         }
@@ -1808,6 +2280,9 @@ impl Host for WorldHost {
                 a.ai.has_body = true;
             }
         }
+        if name.starts_with("Aip") {
+            self.ensure_perception(caller);
+        }
         let out = match name {
             "GameTime" => {
                 self.record_call(name, ImplKind::Real);
@@ -1851,6 +2326,305 @@ impl Host for WorldHost {
                 let fmt = args.first().map(Value::as_str).unwrap_or_default();
                 let rest = if args.len() > 1 { &args[1..] } else { &[] };
                 vec![Value::Str(format_sprintf(&fmt, rest))]
+            }
+            // Math natives below: formulas read from their Wilbur.exe handlers and checked by
+            // running the handlers in an emulator (R2, docs/exe-notes.md).
+            "min" | "max" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let b = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let r = if name == "min" {
+                    if a < b {
+                        a
+                    } else {
+                        b
+                    }
+                } else if a > b {
+                    a
+                } else {
+                    b
+                };
+                vec![Value::Float(r)]
+            }
+            "Clamp" => {
+                self.record_call(name, ImplKind::Real);
+                let x = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let lo = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let hi = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let r = if x < lo {
+                    lo
+                } else if x > hi {
+                    hi
+                } else {
+                    x
+                };
+                vec![Value::Float(r)]
+            }
+            "SameSign" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let b = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Int(i32::from((a < 0.0) == (b < 0.0)))]
+            }
+            "MoveToZero" => {
+                self.record_call(name, ImplKind::Real);
+                let v = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let d = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                vec![Value::Float(move_to_zero(v, d))]
+            }
+            "LinearMap" | "LinearMapClamped" | "SmoothMap" => {
+                self.record_call(name, ImplKind::Real);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (x, in0, in1, out0, out1) = (f(0), f(1), f(2), f(3), f(4));
+                let mut t = (x - in0) / (in1 - in0);
+                if name == "SmoothMap" {
+                    t = smoothstep(t.clamp(0.0, 1.0));
+                }
+                let mut r = out0 + t * (out1 - out0);
+                if name == "LinearMapClamped" {
+                    let (lo, hi) = if out0 < out1 {
+                        (out0, out1)
+                    } else {
+                        (out1, out0)
+                    };
+                    r = if r < lo {
+                        lo
+                    } else if r > hi {
+                        hi
+                    } else {
+                        r
+                    };
+                }
+                vec![Value::Float(r)]
+            }
+            "InterpolateCubic" => {
+                self.record_call(name, ImplKind::Real);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (a, b, t) = (f(0), f(1), f(2));
+                vec![Value::Float(a + (b - a) * smoothstep(t))]
+            }
+            "InterpolateCubicVec3" | "InterpolateCubicDerivativeVec3" => {
+                self.record_call(name, ImplKind::Real);
+                let (a, b) = read_two_vec3(args);
+                let t = args.get(6).map(Value::as_f32).unwrap_or(0.0);
+                let k = if name == "InterpolateCubicVec3" {
+                    smoothstep(t)
+                } else {
+                    6.0 * t * (1.0 - t)
+                };
+                let base = if name == "InterpolateCubicVec3" {
+                    a
+                } else {
+                    [0.0; 3]
+                };
+                vec3_values([
+                    base[0] + (b[0] - a[0]) * k,
+                    base[1] + (b[1] - a[1]) * k,
+                    base[2] + (b[2] - a[2]) * k,
+                ])
+            }
+            "Vector3CrossProduct" => {
+                self.record_call(name, ImplKind::Real);
+                let (a, b) = read_two_vec3(args);
+                vec3_values([
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ])
+            }
+            "Vector3Rotate" => {
+                self.record_call(name, ImplKind::Real);
+                let (v, ang) = read_two_vec3(args);
+                vec3_values(vec_mul_mat(v, &euler_matrix(ang)))
+            }
+            "Vector3RotateAxisAngle" => {
+                self.record_call(name, ImplKind::Real);
+                let (v, axis) = read_two_vec3(args);
+                let deg = args.get(6).map(Value::as_f32).unwrap_or(0.0);
+                vec3_values(vec_mul_mat(v, &axis_angle_matrix(axis, deg)))
+            }
+            "Matrix3x3Multiply" => {
+                self.record_call(name, ImplKind::Real);
+                let (m, n) = (read_mat3(args, 0), read_mat3(args, 9));
+                let mut r = [[0.0f32; 3]; 3];
+                for (i, row) in r.iter_mut().enumerate() {
+                    *row = vec_mul_mat(m[i], &n);
+                }
+                mat3_values(&r)
+            }
+            "Matrix3x3MultiplyVector" => {
+                self.record_call(name, ImplKind::Real);
+                let m = read_mat3(args, 0);
+                vec3_values(vec_mul_mat(read_vec3(args, 9), &m))
+            }
+            "Matrix3x3SetRow0" | "Matrix3x3SetRow1" | "Matrix3x3SetRow2" => {
+                self.record_call(name, ImplKind::Real);
+                let mut m = read_mat3(args, 0);
+                let row = (name.as_bytes()[name.len() - 1] - b'0') as usize;
+                m[row] = read_vec3(args, 9);
+                mat3_values(&m)
+            }
+            "Matrix3x3GetFacingVector" => {
+                self.record_call(name, ImplKind::Real);
+                vec3_values(read_mat3(args, 0)[2])
+            }
+            "Matrix3x3Rotate" => {
+                self.record_call(name, ImplKind::Real);
+                // M x (Ry . Rx . Rz): a different order from Vector3Rotate's builder; found by
+                // running the handler on random inputs (only order that matches).
+                let m = read_mat3(args, 0);
+                let a = read_vec3(args, 9);
+                let r = mat_mul(
+                    &mat_mul(&axis_rot(1, a[1]), &axis_rot(0, a[0])),
+                    &axis_rot(2, a[2]),
+                );
+                let mut out = [[0.0f32; 3]; 3];
+                for (i, row) in out.iter_mut().enumerate() {
+                    *row = vec_mul_mat(m[i], &r);
+                }
+                mat3_values(&out)
+            }
+            // Its handler calls engine helpers outside plain math (1 script call): returns the
+            // matrix unrotated, like before the signature fix.
+            "Matrix3x3RotateAxisAngle" => {
+                self.record_call(name, ImplKind::Stub);
+                mat3_values(&read_mat3(args, 0))
+            }
+            "StrChar" => {
+                self.record_call(name, ImplKind::Real);
+                let s = args.first().map(Value::as_str).unwrap_or_default();
+                let i = args.get(1).map(Value::as_i32).unwrap_or(0);
+                let c = usize::try_from(i)
+                    .ok()
+                    .and_then(|i| s.as_bytes().get(i))
+                    .map_or(0, |&b| b as i8 as i32);
+                vec![Value::Int(c)]
+            }
+            "SpawnerGetHeadingFromLookAtPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let (from, to) = read_two_vec3(args);
+                vec![Value::Float((to[0] - from[0]).atan2(to[2] - from[2]))]
+            }
+            // Orientation as a 3x3 row matrix: right, up, forward. Built from the actor's
+            // facing (yaw only), matching the exe's Euler matrix for a pure yaw.
+            "ActorGetOrientation" | "ActorGetBodyToWorld" | "InstanceGetBodyToWorld" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = self.actors.get(&h).map_or([0.0, 0.0, 1.0], |a| a.facing);
+                let len = (f[0] * f[0] + f[2] * f[2]).sqrt();
+                let fw = if len > 1e-6 {
+                    [f[0] / len, 0.0, f[2] / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                mat3_values(&[[fw[2], 0.0, -fw[0]], [0.0, 1.0, 0.0], fw])
+            }
+            // Float arrays (handlers 0x4A2870..0x4A2C30). ArrayCreate/Destroy/Remove run
+            // through SecuROM code, so their details are guesses: ids from 1, ordered removal.
+            "ArrayCreate" => {
+                self.record_call(name, ImplKind::Real);
+                let id = self.next_array;
+                self.next_array += 1;
+                self.arrays.insert(id, Vec::new());
+                vec![Value::Int(id)]
+            }
+            "ArrayDestroy" | "ArrayClear" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                if name == "ArrayDestroy" {
+                    self.arrays.remove(&id);
+                } else if let Some(a) = self.arrays.get_mut(&id) {
+                    a.clear();
+                }
+                Vec::new()
+            }
+            "ArrayAdd" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let v = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                let ok = self.arrays.get_mut(&id).map(|a| a.push(v)).is_some();
+                vec![Value::Int(i32::from(ok))]
+            }
+            "ArrayGet" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let i = args.get(1).map(Value::as_i32).unwrap_or(-1);
+                let v = self
+                    .arrays
+                    .get(&id)
+                    .and_then(|a| usize::try_from(i).ok().and_then(|i| a.get(i)))
+                    .copied();
+                vec![
+                    Value::Int(i32::from(v.is_some())),
+                    Value::Float(v.unwrap_or(0.0)),
+                ]
+            }
+            "ArraySize" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let n = self.arrays.get(&id).map_or(0, Vec::len);
+                vec![Value::Int(n as i32)]
+            }
+            "ArrayRemove" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let i = args.get(1).map(Value::as_i32).unwrap_or(-1);
+                let ok = match (self.arrays.get_mut(&id), usize::try_from(i)) {
+                    (Some(a), Ok(i)) if i < a.len() => {
+                        a.remove(i);
+                        true
+                    }
+                    _ => false,
+                };
+                vec![Value::Int(i32::from(ok))]
+            }
+            // Hash tables (handlers 0x4a2d40..0x4a2f70). The handlers are plain stack code;
+            // the table itself runs through SecuROM, so these are guesses: ids from 1,
+            // case-sensitive keys, `HashAdd` overwrites an existing key.
+            "HashCreate" => {
+                self.record_call(name, ImplKind::Real);
+                let id = self.next_hash;
+                self.next_hash += 1;
+                self.hashes.insert(id, BTreeMap::new());
+                vec![Value::Int(id)]
+            }
+            "HashDestroy" | "HashClear" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                if name == "HashDestroy" {
+                    self.hashes.remove(&id);
+                } else if let Some(h) = self.hashes.get_mut(&id) {
+                    h.clear();
+                }
+                Vec::new()
+            }
+            "HashAdd" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let v = args.get(2).map(Value::as_f32).unwrap_or(0.0);
+                let ok = self.hashes.get_mut(&id).map(|h| h.insert(key, v)).is_some();
+                vec![Value::Int(i32::from(ok))]
+            }
+            "HashFind" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let v = self.hashes.get(&id).and_then(|h| h.get(&key)).copied();
+                vec![
+                    Value::Int(i32::from(v.is_some())),
+                    Value::Float(v.unwrap_or(0.0)),
+                ]
+            }
+            "HashRemove" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let key = args.get(1).map(Value::as_str).unwrap_or_default();
+                let ok = self
+                    .hashes
+                    .get_mut(&id)
+                    .is_some_and(|h| h.remove(&key).is_some());
+                vec![Value::Int(i32::from(ok))]
             }
             "Vector3Add" => {
                 self.record_call(name, ImplKind::Real);
@@ -2650,29 +3424,63 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "MoveToPoint" => {
-                // `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed, not a duration.
-                // Scripts pass variables named `speed` (wanderer.sx), `Roam__speed` /
-                // `Scatter__speed` (rat.sx) and `navSpeed` (hoplight.sx, re-issued every frame
-                // while chasing). Read as m/s (unit is a guess); 0 still means "snap".
+                // `MoveToPoint(x, y, z, speed)`. From Wilbur.exe (R1 K4b, `SimpleGroundController`
+                // method `0x5d1a70`): the direction is horizontal (the height difference is
+                // dropped); within 0.5 of the point (d² < 0.25) the speed is scaled by 4·d²; the
+                // speed is a controller input clamped to ±max forward speed (default 5, raised by
+                // `SetGroundMaxForwardSpeed`). The real call sets that frame's input; scripts
+                // re-issue it every frame. Ours starts a move at that speed that carries on until
+                // the next call. Height: the ground controller follows terrain, which we don't
+                // model, so the height is still interpolated toward the point (stand-in).
                 self.record_call(name, ImplKind::Real);
                 let target = read_vec3(args, 0);
                 let speed = args.get(3).map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     let dx = target[0] - a.position[0];
-                    let dy = target[1] - a.position[1];
                     let dz = target[2] - a.position[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    let dur = if speed > 1e-4 { dist / speed } else { 0.0 };
-                    if dur <= 1e-4 {
-                        a.position = target;
-                        a.move_target = None;
-                        self.pending_actions.push(HostAction::ActorMoved {
-                            actor: caller,
-                            position: target,
-                        });
-                    } else {
-                        a.move_target = Some((a.position, target, 0.0, dur));
+                    let d2 = dx * dx + dz * dz;
+                    let mut eff = speed.abs().min(a.ai.max_forward_speed.abs());
+                    if d2 < 0.25 {
+                        eff *= 4.0 * d2;
                     }
+                    let dist = d2.sqrt();
+                    // Speed 0 is a zero input: the actor stops (before K4b we snapped to the point).
+                    if dist <= 1e-3 || eff <= 1e-6 {
+                        a.move_target = None;
+                        a.ai.move_face = None;
+                    } else {
+                        a.move_target = Some((a.position, target, 0.0, dist / eff));
+                        // Which point the exe faces is simplified: the target (its second path)
+                        // or the position plus a travel direction (its first path).
+                        a.ai.move_face = Some(target);
+                    }
+                }
+                Vec::new()
+            }
+            "SetGroundMaxForwardSpeed" | "SetGroundMaxSideSpeed" | "SetGroundMaxSpeed" => {
+                // `(actor, v)`: forward range (axis 1), side range (axis 0), and the scalar cap at
+                // `+0x60` of the `SimpleGroundController` (Wilbur.exe `0x5d0b60`/`0x5d0b90`/`0x5d0bf0`).
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let v = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    match name {
+                        "SetGroundMaxForwardSpeed" => a.ai.max_forward_speed = v,
+                        "SetGroundMaxSideSpeed" => a.ai.max_side_speed = v,
+                        _ => a.ai.max_speed = v,
+                    }
+                }
+                Vec::new()
+            }
+            "SetGroundMaxSpeeds" => {
+                // `(actor, forward, side, max)` (Wilbur.exe `0x5d0c10`).
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.max_forward_speed = f(1);
+                    a.ai.max_side_speed = f(2);
+                    a.ai.max_speed = f(3);
                 }
                 Vec::new()
             }
@@ -2761,7 +3569,7 @@ impl Host for WorldHost {
                 let on = self.interactables.get(&h).is_some_and(Interactable::usable);
                 vec![Value::Int(on as i32)]
             }
-            "FindActorByInstanceName" => {
+            "FindActorByInstanceName" | "FindActorByInstanceNameNoAssert" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args
                     .first()
@@ -3152,43 +3960,49 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 Vec::new()
             }
+            // Perception natives (Wilbur.exe, R1 K4b): setters write the `AiPerception` fields
+            // (radii are stored squared there); getters read the state kept by
+            // `perception_update`.
             "AipSetAlert" => {
+                // `0x536cf0`: alert = (x != 0).
                 self.record_call(name, ImplKind::Real);
                 let alert = args.first().map(Value::as_i32).unwrap_or(0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.alert = alert;
+                    a.ai.alert = i32::from(alert != 0);
                 }
                 Vec::new()
             }
             "AipSetVisualRadius" => {
+                // `0x536ba0`: (idle, alert).
                 self.record_call(name, ImplKind::Real);
-                let idle = args.first().map(Value::as_f32).unwrap_or(15.0).max(0.0);
-                let alert = args.get(1).map(Value::as_f32).unwrap_or(idle).max(idle);
+                let idle = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let alert = args.get(1).map(Value::as_f32).unwrap_or(idle);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.visual_radius_idle = idle;
-                    a.ai.visual_radius_alert = alert;
+                    a.ai.visual_radius_idle = idle.abs();
+                    a.ai.visual_radius_alert = alert.abs();
                 }
                 Vec::new()
             }
             "AipSetHearingRadius" => {
                 self.record_call(name, ImplKind::Real);
-                let r = args.first().map(Value::as_f32).unwrap_or(10.0).max(0.0);
+                let r = args.first().map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.hearing_radius = r;
+                    a.ai.hearing_radius = r.abs();
                 }
                 Vec::new()
             }
             "AipSetMinAggroRadius" => {
                 self.record_call(name, ImplKind::Real);
-                let r = args.first().map(Value::as_f32).unwrap_or(0.0).max(0.0);
+                let r = args.first().map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.min_aggro_radius = r;
+                    a.ai.min_aggro_radius = r.abs();
                 }
                 Vec::new()
             }
             "AipSetFov" => {
+                // `0x536cb0` → `0x54a370`: (idle, alert) dot thresholds, stored as given.
                 self.record_call(name, ImplKind::Real);
-                let idle = args.first().map(Value::as_f32).unwrap_or(-0.1);
+                let idle = args.first().map(Value::as_f32).unwrap_or(-1.0);
                 let alert = args.get(1).map(Value::as_f32).unwrap_or(-1.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.ai.fov_cos_idle = idle;
@@ -3197,46 +4011,45 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "AipSetDeactive" => {
+                // `0x536d20`: the flag only; the update and target point honour it.
                 self.record_call(name, ImplKind::Real);
                 let deactive = args.first().is_some_and(Value::as_bool);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.ai.perception_deactive = deactive;
-                    if deactive {
-                        a.ai.in_sight = false;
-                    }
                 }
                 Vec::new()
             }
             "AipReset" => {
                 self.record_call(name, ImplKind::Real);
-                if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.alert = 0;
-                    a.ai.target_handle = 0;
-                    a.ai.last_known_pos = None;
-                    a.ai.last_seen_time = -1000.0;
-                    a.ai.in_sight = false;
-                }
+                self.perception_reset(caller);
                 Vec::new()
             }
             "AipInsight" => {
+                // `0x536b20`: the sight flag, 0 while deactivated. It computes nothing.
                 self.record_call(name, ImplKind::Real);
-                let seen = self.evaluate_insight(caller);
+                let seen = self
+                    .actors
+                    .get(&caller)
+                    .is_some_and(|a| a.ai.in_sight && !a.ai.perception_deactive);
                 vec![Value::Int(i32::from(seen))]
             }
             "AipDistanceSqrd" => {
+                // `0x536c70` → `0x54ad30`: 3D distance² to the target point, else 10000.
                 self.record_call(name, ImplKind::Real);
-                let d2 = self.ai_target_distance_sq(caller);
+                let d2 = match (self.perceived_point(caller), self.actors.get(&caller)) {
+                    (Some(p), Some(a)) => dist_sq(p, a.position),
+                    _ => 10000.0,
+                };
                 vec![Value::Float(d2)]
             }
             "AipGetTargetPosition" => {
+                // `0x53c470`: the target point, or (0, 0, 0) when there is none.
                 self.record_call(name, ImplKind::Real);
-                let p = self
-                    .ai_target_pos(caller)
-                    .or_else(|| self.actors.get(&caller).map(|a| a.position))
-                    .unwrap_or([0.0; 3]);
+                let p = self.perceived_point(caller).unwrap_or([0.0; 3]);
                 vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
             }
             "AipTargetHandle" => {
+                // `0x53a280`: the spotted actor (`+0x128`).
                 self.record_call(name, ImplKind::Real);
                 let h = self
                     .actors
@@ -3251,25 +4064,27 @@ impl Host for WorldHost {
                 vec![Value::Float(dot)]
             }
             "AipGetRecentContact" => {
+                // `0x536d50` → `0x54ab10`: the newer stimulus is at most `t` seconds old.
                 self.record_call(name, ImplKind::Real);
                 let max_age = args.first().map(Value::as_f32).unwrap_or(0.0);
-                let recent = self.actors.get(&caller).is_some_and(|a| {
-                    a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= max_age
-                });
+                let recent = self
+                    .latest_stimulus_time(caller)
+                    .is_some_and(|t| self.time - t <= max_age);
                 vec![Value::Int(i32::from(recent))]
             }
             "AipGetHeadingTo" => {
+                // `0x536df0` → `0x54afd0`: atan2(dx, dz) to the target point, else 0.
                 self.record_call(name, ImplKind::Real);
-                let yaw = self.ai_heading_to(caller);
+                let yaw = match (self.perceived_point(caller), self.actors.get(&caller)) {
+                    (Some(p), Some(a)) => (p[0] - a.position[0]).atan2(p[2] - a.position[2]),
+                    _ => 0.0,
+                };
                 vec![Value::Float(yaw)]
             }
             "AipGetAtLeastOneStimulis" => {
+                // `0x54a300`: there is a target point.
                 self.record_call(name, ImplKind::Real);
-                let stim = self.actors.get(&caller).is_some_and(|a| {
-                    a.ai.in_sight
-                        // Guess: a sighting counts as a stimulus for 2 s.
-                        || (a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= 2.0)
-                });
+                let stim = self.perceived_point(caller).is_some();
                 vec![Value::Int(i32::from(stim))]
             }
             "AipLastCollisionTime" => {
@@ -3469,43 +4284,56 @@ impl Host for WorldHost {
                 }
             }
             "AibTurnToPoint" => {
+                // Wilbur.exe `0x5494b0` (part of it runs through SecuROM; the readable end calls
+                // `0x5492b0`): face the point through the ground controller at its full turn
+                // input, i.e. at `max_turn_speed`. Skipped when the point is the actor's own x/z.
                 self.record_call(name, ImplKind::Real);
                 let pt = read_vec3(args, 0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    let dx = pt[0] - a.position[0];
-                    let dz = pt[2] - a.position[2];
-                    if dx * dx + dz * dz > 1e-6 {
-                        let yaw = dx.atan2(dz);
-                        let rel = yaw - a.base_yaw;
-                        let dur = 0.15;
-                        a.rot_target = Some((a.rot, [a.rot[0], rel, a.rot[2]], 0.0, dur));
+                    a.rot_target = None;
+                    if pt[0] != a.position[0] || pt[2] != a.position[2] {
+                        a.ai.body_turn = BodyTurn::ToPoint(pt);
                     }
                 }
                 Vec::new()
             }
             "AibStopTurning" => {
+                // Wilbur.exe `0x549130(0)`: zeroes every ground-controller input (so the forward
+                // drive stops too) and clears the turn command. The saved max turn stays.
                 self.record_call(name, ImplKind::Real);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.ang_vel = [0.0; 3];
                     a.rot_target = None;
+                    a.ai.body_turn = BodyTurn::None;
+                    a.move_target = None;
+                    a.ai.move_face = None;
+                    a.ai.move_forward_speed = 0.0;
                 }
                 Vec::new()
             }
             "AibTurnAtSpeed" => {
+                // Wilbur.exe `0x549590(v, 0, 0)`: turn input = v (rad/s) until `AibStopTurning`;
+                // raises the max turn to |v| first if it is lower, saving the old value.
                 self.record_call(name, ImplKind::Real);
-                let spd = args.first().map(Value::as_f32).unwrap_or(6.0);
+                let v = args.first().map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.turn_speed = spd;
+                    if a.ai.max_turn_speed < v.abs() {
+                        a.ai.saved_max_turn = Some(a.ai.max_turn_speed);
+                        a.ai.max_turn_speed = v.abs();
+                    }
+                    a.ai.body_turn = BodyTurn::AtSpeed(v);
                 }
                 Vec::new()
             }
             "SetGroundMaxTurnSpeed" => {
-                // `SetGroundMaxTurnSpeed(actor, speed)`: scripts pass 1, 3, 5 or 10.
-                // Read as rad/s, the turn rate of the `Aib` body turning below (unit is a guess).
+                // `SetGroundMaxTurnSpeed(actor, speed)`: scripts pass 0.01 to 1000. Wilbur.exe
+                // (`0x5d0bc0`) sets the clamp range ±speed of the ground controller's turn input
+                // (axis 3, default ±1200), in rad/s (R1 K4b). Our navmesh follower also uses it.
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let spd = args.get(1).map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.max_turn_speed = spd.abs();
                     if spd > 0.0 {
                         a.ai.turn_speed = spd;
                     }
@@ -3920,10 +4748,7 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Int(1)]
             }
-            "StartStreamedActorCreation"
-            | "EndStreamedActorCreation"
-            | "SpawnerGetHeadingFromLookAtPoint"
-            | "ParamaterSet_Free" => {
+            "StartStreamedActorCreation" | "EndStreamedActorCreation" | "ParamaterSet_Free" => {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
@@ -4164,6 +4989,205 @@ impl Host for WorldHost {
                 let x = args.get(1).map(Value::as_f32).unwrap_or(1.0);
                 vec![Value::Float(y.atan2(x))]
             }
+            // One-float math (handlers 0x682ad0..0x682da0; checked in an emulator where the
+            // CRT stays in .text). Radians. asin/acos clamp to [-1, 1]: acos(-1.25) gave pi;
+            // asin's out-of-range path enters the CRT error code (clamp is a guess there).
+            "sin" | "cos" | "asin" | "acos" | "sqrt" | "exp" | "floor" | "ceil" | "round"
+            | "trunc" | "frac" => {
+                self.record_call(name, ImplKind::Real);
+                // The x87 works in extended precision and rounds once to f32: use f64.
+                let x = f64::from(args.first().map(Value::as_f32).unwrap_or(0.0));
+                let r = match name {
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "asin" => x.clamp(-1.0, 1.0).asin(),
+                    "acos" => x.clamp(-1.0, 1.0).acos(),
+                    "sqrt" => x.sqrt(),
+                    "exp" => x.exp(),
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
+                    // floor(x + 0.5): the constant at 0x6a662c is 0.5.
+                    "round" => (x + 0.5).floor(),
+                    "trunc" => x.trunc(),
+                    _ => x - x.trunc(),
+                };
+                vec![Value::Float(r as f32)]
+            }
+            "sincos" => {
+                self.record_call(name, ImplKind::Real);
+                let x = f64::from(args.first().map(Value::as_f32).unwrap_or(0.0));
+                vec![Value::Float(x.sin() as f32), Value::Float(x.cos() as f32)]
+            }
+            "pow" | "mod" => {
+                self.record_call(name, ImplKind::Real);
+                let a = f64::from(args.first().map(Value::as_f32).unwrap_or(0.0));
+                let b = f64::from(args.get(1).map(Value::as_f32).unwrap_or(1.0));
+                // `mod` is C fmod: the result takes the dividend's sign.
+                let r = if name == "pow" { a.powf(b) } else { a % b };
+                vec![Value::Float(r as f32)]
+            }
+            // Case-insensitive compare (handler 0x536660 calls the CRT at 0x63599d; read as
+            // _stricmp): <0, 0 or >0 by the first differing lower-cased byte.
+            "StrCmpI" => {
+                self.record_call(name, ImplKind::Real);
+                let a = args.first().map(Value::as_str).unwrap_or_default();
+                let b = args.get(1).map(Value::as_str).unwrap_or_default();
+                vec![Value::Int(stricmp(&a, &b))]
+            }
+            "ActorIsValid" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(0);
+                vec![Value::Int(i32::from(self.actors.contains_key(&h)))]
+            }
+            "ActorGetInstanceName" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let n = self
+                    .actors
+                    .get(&h)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                vec![Value::Str(n)]
+            }
+            "ActorGetPositionY" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let y = self.actors.get(&h).map_or(0.0, |a| a.position[1]);
+                vec![Value::Float(y)]
+            }
+            "ActorGetVelocity" | "ActorGetScale" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let v = self.actors.get(&h).map_or([0.0; 3], |a| {
+                    if name == "ActorGetVelocity" {
+                        a.script_vel
+                    } else {
+                        a.scale
+                    }
+                });
+                vec![Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]
+            }
+            // AiCbTargets (handlers 0x41d790 / 0x41d8a0 / 0x41d920). Add skips a target already
+            // listed and always pushes 0. Remove runs through SecuROM: returning whether the
+            // target was listed is a guess.
+            "AicbtAddTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let t = args.first().map(Value::as_handle).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    if !a.cb_targets.contains(&t) {
+                        a.cb_targets.push(t);
+                    }
+                }
+                vec![Value::Int(0)]
+            }
+            "AicbtRemoveTarget" => {
+                self.record_call(name, ImplKind::Real);
+                let t = args.first().map(Value::as_handle).unwrap_or(0);
+                let removed = self.actors.get_mut(&caller).is_some_and(|a| {
+                    let n = a.cb_targets.len();
+                    a.cb_targets.retain(|&x| x != t);
+                    a.cb_targets.len() != n
+                });
+                vec![Value::Int(i32::from(removed))]
+            }
+            "AicbtReset" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.cb_targets.clear();
+                }
+                Vec::new()
+            }
+            // SniperAntController (handlers 0x41d1c0 / 0x41d250 / 0x41d280). The id argument
+            // is only checked (< 5); points are stored in call order. The last argument is
+            // compared with the squared XZ distance as it is (scripts pass 1.5).
+            "SniperAntHoverPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let point = read_vec3(args, 1);
+                let value = args.get(7).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    if id < 5 && a.hover_points.len() < 5 {
+                        a.hover_points.push((point, value));
+                    }
+                }
+                Vec::new()
+            }
+            "SniperAntMoveToId" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&caller) {
+                    a.hover_index = id;
+                }
+                Vec::new()
+            }
+            "SniperAntIsAtHoverPoint" => {
+                self.record_call(name, ImplKind::Real);
+                let at = self.actors.get(&caller).is_none_or(|a| {
+                    let Some(&(p, value)) = usize::try_from(a.hover_index)
+                        .ok()
+                        .and_then(|i| a.hover_points.get(i))
+                    else {
+                        return a.hover_points.is_empty();
+                    };
+                    let (dx, dz) = (p[0] - a.position[0], p[2] - a.position[2]);
+                    dx * dx + dz * dz <= value
+                });
+                vec![Value::Int(i32::from(at))]
+            }
+            // Ray from the point 1000 m straight down (handler 0x53fc10); the hit height, or
+            // the point's own height on a miss. We test static collision only and ignore the
+            // excluded category.
+            "GetGroundHeightBelowPointExclude" => {
+                self.record_call(name, ImplKind::Real);
+                let p = read_vec3(args, 0);
+                let y = self
+                    .ground_checker
+                    .as_ref()
+                    .and_then(|g| (g.0)(p))
+                    .unwrap_or(p[1]);
+                vec![Value::Float(y)]
+            }
+            // Needs the navigation mesh, which we don't load: report the point as valid and
+            // unchanged (the exe returns the input point when the test fails).
+            "NavMeshTestPoint" => {
+                self.record_call(name, ImplKind::Stub);
+                let p = read_vec3(args, 0);
+                vec![
+                    Value::Int(1),
+                    Value::Float(p[0]),
+                    Value::Float(p[1]),
+                    Value::Float(p[2]),
+                ]
+            }
+            // Needs the skeleton: the actor's position stands in for the bone's.
+            "GetBonePosition" => {
+                self.record_call(name, ImplKind::Stub);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let p = self.actors.get(&h).map_or([0.0; 3], |a| a.position);
+                vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
+            }
+            // Positional audio stream update and the camera-bot spotlight: no effect here.
+            "StreamUpdatePosition" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "CameraBotUpdateSpotlight" => {
+                self.record_call(name, ImplKind::Stub);
+                vec![Value::Int(0)]
+            }
+            "ActorSetVelocity" | "ActorScale" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let v = read_vec3(args, 1);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    if name == "ActorSetVelocity" {
+                        a.script_vel = v;
+                    } else {
+                        a.scale = v;
+                    }
+                }
+                Vec::new()
+            }
             "GetFourCCIntFromString" => {
                 self.record_call(name, ImplKind::Real);
                 let s = args.first().map(Value::as_str).unwrap_or_default();
@@ -4233,17 +5257,19 @@ impl Host for WorldHost {
                 vec![Value::Float(dmg)]
             }
             "GetHitReactParameters" => {
-                // Called with no arguments from wilbur.sx's React*Msg handlers, which store the
-                // six results as hitAngle, hitVelMag, hitVel (xyz) and hitSender. Reads the latest
-                // impact; angle and speed are guesses (no data for them yet).
+                // `GetHitReactParameters(data)` (Wilbur.exe 0x41DF00) reads the hit record the
+                // message's data points to and pushes reactType, angle, velMag, vel (xyz),
+                // sender; wilbur.sx's React*Msg handlers store all seven. We read the latest
+                // impact instead of the record; angle and speed are guesses (no data yet).
                 self.record_call(name, ImplKind::Real);
-                let (dir, sender) = self
+                let (dir, sender, react) = self
                     .munition_impacts
                     .values()
                     .next_back()
-                    .map(|m| (m.from_dir, m.sender))
-                    .unwrap_or(([0.0, 0.0, 1.0], 0));
+                    .map(|m| (m.from_dir, m.sender, m.hit_reaction))
+                    .unwrap_or(([0.0, 0.0, 1.0], 0, 0));
                 vec![
+                    Value::Int(react),
                     Value::Float(0.0),
                     Value::Float(1.0),
                     Value::Float(dir[0]),
@@ -4488,13 +5514,14 @@ impl Host for WorldHost {
                 vec![Value::Str(action)]
             }
             "AnimFrame" => {
-                // Frames since the current action started, at 30 fps (guess; the clip data's
-                // own frame rate is not decoded). hoplight.sx swing windows reach frame 26.
+                // `AnimFrame(layer)`. Wilbur.exe (`0x677100`): the layer's time × 30 + 0.5,
+                // truncated, so 30 fps rounded to the nearest frame. We use the time since the
+                // current action started for every layer (layers aren't modelled).
                 self.record_call(name, ImplKind::Real);
                 let frame = self
                     .actors
                     .get(&caller)
-                    .map(|a| ((self.time - a.action_start_time).max(0.0) * 30.0) as i32)
+                    .map(|a| ((self.time - a.action_start_time).max(0.0) * 30.0 + 0.5) as i32)
                     .unwrap_or(0);
                 vec![Value::Int(frame)]
             }
@@ -4604,6 +5631,100 @@ fn read_vec3(args: &[Value], offset: usize) -> [f32; 3] {
 
 fn read_two_vec3(args: &[Value]) -> ([f32; 3], [f32; 3]) {
     (read_vec3(args, 0), read_vec3(args, 3))
+}
+
+fn vec3_values(v: [f32; 3]) -> Vec<Value> {
+    v.iter().map(|&x| Value::Float(x)).collect()
+}
+
+fn read_mat3(args: &[Value], offset: usize) -> [[f32; 3]; 3] {
+    [
+        read_vec3(args, offset),
+        read_vec3(args, offset + 3),
+        read_vec3(args, offset + 6),
+    ]
+}
+
+fn mat3_values(m: &[[f32; 3]; 3]) -> Vec<Value> {
+    m.iter().flatten().map(|&x| Value::Float(x)).collect()
+}
+
+/// Row vector times row-major 3x3 matrix.
+fn vec_mul_mat(v: [f32; 3], m: &[[f32; 3]; 3]) -> [f32; 3] {
+    let mut r = [0.0; 3];
+    for (j, out) in r.iter_mut().enumerate() {
+        *out = v[0] * m[0][j] + v[1] * m[1][j] + v[2] * m[2][j];
+    }
+    r
+}
+
+/// Rotation matrix from angles (radians) as built by Wilbur.exe 0x4F2530.
+fn euler_matrix(ang: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sa, ca) = ang[0].sin_cos();
+    let (sb, cb) = ang[1].sin_cos();
+    let (sc, cc) = ang[2].sin_cos();
+    [
+        [cc * cb, sc, -cc * sb],
+        [sa * sb - ca * cb * sc, ca * cc, sa * cb + ca * sb * sc],
+        [ca * sb + sa * sc * cb, -sa * cc, ca * cb - sa * sb * sc],
+    ]
+}
+
+/// `Vector3RotateAxisAngle`: quaternion (axis * sin(θ/2), cos(θ/2)) with θ in degrees and
+/// the axis used as given (not normalised), through the unit-quaternion matrix formula.
+fn axis_angle_matrix(axis: [f32; 3], deg: f32) -> [[f32; 3]; 3] {
+    let (s, w) = (deg.to_radians() * 0.5).sin_cos();
+    let (x, y, z) = (axis[0] * s, axis[1] * s, axis[2] * s);
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + w * z),
+            2.0 * (x * z - w * y),
+        ],
+        [
+            2.0 * (x * y - w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + w * x),
+        ],
+        [
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+fn mat_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    [
+        vec_mul_mat(a[0], b),
+        vec_mul_mat(a[1], b),
+        vec_mul_mat(a[2], b),
+    ]
+}
+
+/// Single-axis rotation (0 = x, 1 = y, 2 = z), same sign convention as `euler_matrix`.
+fn axis_rot(axis: usize, ang: f32) -> [[f32; 3]; 3] {
+    let (s, c) = ang.sin_cos();
+    match axis {
+        0 => [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]],
+        1 => [[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]],
+        _ => [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]],
+    }
+}
+
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Moves `v` toward 0 by `d` without crossing it (Wilbur.exe 0x498B60).
+fn move_to_zero(v: f32, d: f32) -> f32 {
+    if v > 0.0 {
+        (v - d).max(0.0)
+    } else if v < 0.0 {
+        (v + d).min(0.0)
+    } else {
+        v
+    }
 }
 
 /// Minimal `sprintf` formatter supporting `%%`, `%d`, `%i`, `%u`, `%x`, `%X`, `%f`, `%.Nf`, `%s`.
@@ -4881,13 +6002,345 @@ mod tests {
             .call_native(
                 9,
                 "GetHitReactParameters",
-                &[],
+                &[Value::Int(0)],
                 &signature("GetHitReactParameters", 6),
             )
             .unwrap();
-        assert_eq!(r.len(), 6);
-        assert_eq!(r[2], Value::Float(1.0));
-        assert_eq!(r[5], Value::Handle(1));
+        assert_eq!(r.len(), 7);
+        assert_eq!(r[3], Value::Float(1.0));
+        assert_eq!(r[6], Value::Handle(1));
+    }
+
+    /// Calls `name` with float args through its real signature.
+    fn call_f(host: &mut WorldHost, name: &str, args: &[f32]) -> Vec<f32> {
+        let args: Vec<Value> = args.iter().map(|&x| Value::Float(x)).collect();
+        let sig = signature(name, 0);
+        assert_eq!(sig.arity, Some(args.len()), "{name} arity");
+        let r = host.call_native(1, name, &args, &sig).unwrap();
+        assert_eq!(r.len(), sig.ret, "{name} result count");
+        r.iter().map(Value::as_f32).collect()
+    }
+
+    fn close(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    #[test]
+    fn math_natives_match_wilbur_exe() {
+        // Expected values come from running the original handlers in an emulator (R2).
+        let mut h = WorldHost::new("test");
+        let cases: &[(&str, &[f32], &[f32])] = &[
+            ("max", &[2.0, 5.0], &[5.0]),
+            ("min", &[2.0, 5.0], &[2.0]),
+            ("Clamp", &[7.0, 0.0, 5.0], &[5.0]),
+            ("LinearMap", &[5.0, 0.0, 10.0, 100.0, 200.0], &[150.0]),
+            (
+                "LinearMapClamped",
+                &[20.0, 0.0, 10.0, 200.0, 100.0],
+                &[100.0],
+            ),
+            ("SmoothMap", &[2.5, 0.0, 10.0, 100.0, 200.0], &[115.625]),
+            ("SmoothMap", &[20.0, 0.0, 10.0, 100.0, 200.0], &[200.0]),
+            ("InterpolateCubic", &[10.0, 20.0, 0.25], &[11.5625]),
+            ("MoveToZero", &[5.0, 2.0], &[3.0]),
+            ("MoveToZero", &[-1.0, 2.0], &[0.0]),
+            ("SameSign", &[-1.0, 2.0], &[0.0]),
+            ("SameSign", &[0.0, 2.0], &[1.0]),
+            (
+                "Vector3CrossProduct",
+                &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0.0, 0.0, 1.0],
+            ),
+            (
+                "Vector3Rotate",
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+                &[0.877_582_55, 0.479_425_55, 0.0],
+            ),
+            (
+                "Vector3RotateAxisAngle",
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 90.0],
+                &[-3.0, 2.0, 0.0],
+            ),
+            (
+                "InterpolateCubicVec3",
+                &[1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 0.25],
+                &[2.40625, 4.8125, 7.21875],
+            ),
+            (
+                "InterpolateCubicDerivativeVec3",
+                &[1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 0.25],
+                &[10.125, 20.25, 30.375],
+            ),
+            (
+                "SpawnerGetHeadingFromLookAtPoint",
+                &[5.0, 0.0, 5.0, 6.0, 3.0, 5.0],
+                &[std::f32::consts::FRAC_PI_2],
+            ),
+        ];
+        for (name, args, want) in cases {
+            let got = call_f(&mut h, name, args);
+            assert!(close(&got, want), "{name}{args:?} = {got:?}, want {want:?}");
+        }
+        let m = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let n = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0];
+        let got = call_f(&mut h, "Matrix3x3Multiply", &[m, n].concat());
+        assert!(close(&got[..3], &[300.0, 360.0, 420.0]), "{got:?}");
+        let got = call_f(
+            &mut h,
+            "Matrix3x3MultiplyVector",
+            &[&m[..], &[1.0, 10.0, 100.0]].concat(),
+        );
+        assert!(close(&got, &[741.0, 852.0, 963.0]), "{got:?}");
+        let got = call_f(
+            &mut h,
+            "Matrix3x3Rotate",
+            &[&m[..], &[0.0, 0.0, 0.5]].concat(),
+        );
+        assert!(
+            close(&got[..3], &[-0.081_268_55, 2.234_590_5, 3.0]),
+            "{got:?}"
+        );
+        let got = call_f(
+            &mut h,
+            "Matrix3x3SetRow1",
+            &[&m[..], &[-1.0, -2.0, -3.0]].concat(),
+        );
+        assert!(
+            close(&got, &[1.0, 2.0, 3.0, -1.0, -2.0, -3.0, 7.0, 8.0, 9.0]),
+            "{got:?}"
+        );
+        assert!(close(
+            &call_f(&mut h, "Matrix3x3GetFacingVector", &m),
+            &[7.0, 8.0, 9.0]
+        ));
+    }
+
+    #[test]
+    fn cheap_math_natives_match_the_exe() {
+        let mut h = WorldHost::new("test");
+        let mut f = |name: &str, args: &[f32]| -> Vec<f32> {
+            let args: Vec<Value> = args.iter().map(|&x| Value::Float(x)).collect();
+            h.call_native(1, name, &args, &signature(name, 0))
+                .unwrap()
+                .iter()
+                .map(Value::as_f32)
+                .collect()
+        };
+        // Values from running the handlers in an emulator (a local study script (not published)).
+        assert_eq!(f("sin", &[0.5]), vec![0.479_425_55]);
+        assert_eq!(f("asin", &[0.5]), vec![std::f32::consts::FRAC_PI_6]);
+        assert_eq!(f("acos", &[-1.25]), vec![std::f32::consts::PI]);
+        assert_eq!(f("mod", &[7.5, 2.0]), vec![1.5]);
+        assert_eq!(f("mod", &[-7.5, 2.0]), vec![-1.5]);
+        assert_eq!(f("mod", &[7.0, -3.0]), vec![1.0]);
+        assert_eq!(f("frac", &[-1.25]), vec![-0.25]);
+        assert_eq!(f("pow", &[2.0, 10.0]), vec![1024.0]);
+        assert_eq!(f("pow", &[9.0, 0.5]), vec![3.0]);
+        assert!(f("sqrt", &[-4.0])[0].is_nan());
+        // Read from the handlers: round = floor(x + 0.5); trunc picks floor or ceil by sign.
+        assert_eq!(f("round", &[-2.5]), vec![-2.0]);
+        assert_eq!(f("round", &[2.5]), vec![3.0]);
+        assert_eq!(f("trunc", &[-2.7]), vec![-2.0]);
+        assert_eq!(f("floor", &[-2.5]), vec![-3.0]);
+        assert_eq!(f("ceil", &[-2.5]), vec![-2.0]);
+        assert_eq!(f("sincos", &[0.0]), vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn r3_natives_targets_hover_points_and_ground() {
+        let mut h = WorldHost::new("test");
+        h.actors.insert(1, ActorState::new("Ant", [0.0, 0.0, 0.0]));
+        let call = |h: &mut WorldHost, name: &str, args: &[Value]| {
+            h.call_native(1, name, args, &signature(name, 0)).unwrap()
+        };
+        let t = Value::Handle(7);
+        assert_eq!(
+            call(&mut h, "AicbtRemoveTarget", std::slice::from_ref(&t)),
+            vec![Value::Int(0)]
+        );
+        let add = [t.clone(), Value::Int(0), Value::Float(1.0)];
+        assert_eq!(call(&mut h, "AicbtAddTarget", &add), vec![Value::Int(0)]);
+        call(&mut h, "AicbtAddTarget", &add);
+        assert_eq!(h.actors[&1].cb_targets, vec![7]);
+        assert_eq!(
+            call(&mut h, "AicbtRemoveTarget", std::slice::from_ref(&t)),
+            vec![Value::Int(1)]
+        );
+
+        // No hover points: "at the point".
+        assert_eq!(
+            call(&mut h, "SniperAntIsAtHoverPoint", &[]),
+            vec![Value::Int(1)]
+        );
+        let f = Value::Float;
+        let hover = |x: f32| {
+            [
+                Value::Int(0),
+                f(x),
+                f(5.0),
+                f(0.0),
+                f(0.0),
+                f(0.0),
+                f(1.0),
+                f(1.5),
+            ]
+        };
+        call(&mut h, "SniperAntHoverPoint", &hover(1.0));
+        call(&mut h, "SniperAntHoverPoint", &hover(3.0));
+        // Point 0 is 1 m away: 1 <= 1.5 (squared distance against the value as given).
+        assert_eq!(
+            call(&mut h, "SniperAntIsAtHoverPoint", &[]),
+            vec![Value::Int(1)]
+        );
+        call(&mut h, "SniperAntMoveToId", &[Value::Int(1)]);
+        assert_eq!(
+            call(&mut h, "SniperAntIsAtHoverPoint", &[]),
+            vec![Value::Int(0)]
+        );
+
+        let ground = [f(1.0), f(4.0), f(2.0), Value::Str("X".into())];
+        assert_eq!(
+            call(&mut h, "GetGroundHeightBelowPointExclude", &ground),
+            vec![f(4.0)]
+        );
+        h.set_ground_checker(|p| Some(p[1] - 3.5));
+        assert_eq!(
+            call(&mut h, "GetGroundHeightBelowPointExclude", &ground),
+            vec![f(0.5)]
+        );
+    }
+
+    #[test]
+    fn hashes_strings_and_actor_queries() {
+        let mut h = WorldHost::new("test");
+        h.actors
+            .insert(5, ActorState::new("Bob_01", [1.0, 2.0, 3.0]));
+        h.name_to_handle.insert("bob_01".into(), 5);
+        let call = |h: &mut WorldHost, name: &str, args: &[Value]| {
+            h.call_native(1, name, args, &signature(name, 0)).unwrap()
+        };
+        let key = |k: &str| Value::Str(k.into());
+        let id = call(&mut h, "HashCreate", &[])[0].clone();
+        assert_eq!(id, Value::Int(1));
+        assert_eq!(
+            call(&mut h, "HashFind", &[id.clone(), key("a")]),
+            vec![Value::Int(0), Value::Float(0.0)]
+        );
+        call(
+            &mut h,
+            "HashAdd",
+            &[id.clone(), key("a"), Value::Float(1.0)],
+        );
+        call(
+            &mut h,
+            "HashAdd",
+            &[id.clone(), key("a"), Value::Float(4.0)],
+        );
+        assert_eq!(
+            call(&mut h, "HashFind", &[id.clone(), key("a")]),
+            vec![Value::Int(1), Value::Float(4.0)]
+        );
+        assert_eq!(
+            call(&mut h, "HashRemove", &[id.clone(), key("a")]),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(&mut h, "HashRemove", &[id.clone(), key("a")]),
+            vec![Value::Int(0)]
+        );
+        call(&mut h, "HashDestroy", std::slice::from_ref(&id));
+        assert_eq!(
+            call(&mut h, "HashAdd", &[id, key("a"), Value::Float(1.0)]),
+            vec![Value::Int(0)]
+        );
+
+        assert_eq!(
+            call(&mut h, "StrCmpI", &[key("ABC"), key("abc")]),
+            vec![Value::Int(0)]
+        );
+        assert!(call(&mut h, "StrCmpI", &[key("ab"), key("AC")])[0].as_i32() < 0);
+        assert!(call(&mut h, "StrCmpI", &[key("abc"), key("AB")])[0].as_i32() > 0);
+
+        let bob = Value::Handle(5);
+        assert_eq!(
+            call(&mut h, "ActorIsValid", std::slice::from_ref(&bob)),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(&mut h, "ActorIsValid", &[Value::Handle(9)]),
+            vec![Value::Int(0)]
+        );
+        assert_eq!(
+            call(&mut h, "ActorGetInstanceName", std::slice::from_ref(&bob)),
+            vec![Value::Str("Bob_01".into())]
+        );
+        assert_eq!(
+            call(&mut h, "ActorGetPositionY", std::slice::from_ref(&bob)),
+            vec![Value::Float(2.0)]
+        );
+        assert_eq!(
+            call(&mut h, "FindActorByInstanceNameNoAssert", &[key("BOB_01")]),
+            vec![Value::Handle(5)]
+        );
+        let v = [
+            bob.clone(),
+            Value::Float(0.0),
+            Value::Float(0.0),
+            Value::Float(4.0),
+        ];
+        call(&mut h, "ActorSetVelocity", &v);
+        assert_eq!(
+            call(&mut h, "ActorGetVelocity", std::slice::from_ref(&bob)),
+            vec![Value::Float(0.0), Value::Float(0.0), Value::Float(4.0)]
+        );
+        assert_eq!(
+            call(&mut h, "ActorGetScale", std::slice::from_ref(&bob)),
+            vec![Value::Float(1.0); 3]
+        );
+        // The stored velocity doesn't move the actor (the exe's integrator is unknown).
+        h.advance(1.0);
+        assert_eq!(h.actors[&5].position, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn script_arrays_and_str_char() {
+        let mut h = WorldHost::new("test");
+        let call = |h: &mut WorldHost, name: &str, args: &[Value]| {
+            h.call_native(1, name, args, &signature(name, 0)).unwrap()
+        };
+        let id = call(&mut h, "ArrayCreate", &[])[0].clone();
+        assert_eq!(
+            call(&mut h, "ArrayAdd", &[id.clone(), Value::Float(2.5)]),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(&mut h, "ArrayGet", &[id.clone(), Value::Int(0)]),
+            vec![Value::Int(1), Value::Float(2.5)]
+        );
+        assert_eq!(
+            call(&mut h, "ArrayGet", &[id.clone(), Value::Int(3)]),
+            vec![Value::Int(0), Value::Float(0.0)]
+        );
+        assert_eq!(
+            call(&mut h, "ArraySize", std::slice::from_ref(&id)),
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            call(
+                &mut h,
+                "StrChar",
+                &[Value::Str("abc".into()), Value::Int(1)]
+            ),
+            vec![Value::Int(98)]
+        );
+        assert_eq!(
+            call(
+                &mut h,
+                "StrChar",
+                &[Value::Str("abc".into()), Value::Int(9)]
+            ),
+            vec![Value::Int(0)]
+        );
     }
 
     #[test]
@@ -5627,11 +7080,25 @@ mod tests {
         )
         .unwrap();
 
-        // Clear LOS, inside radius & FOV -> AipInsight = 1.
-        let r = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+        // Wilbur.exe: AipInsight reads the flag the per-frame scan (every 0.1 s) keeps.
+        let insight = |host: &mut WorldHost| {
+            host.call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+                .unwrap()[0]
+                .as_i32()
+        };
+        let set_alert = |host: &mut WorldHost, v: i32| {
+            host.call_native(
+                2,
+                "AipSetAlert",
+                &[Value::Int(v)],
+                &signature("AipSetAlert", -1),
+            )
             .unwrap();
-        assert_eq!(r[0].as_i32(), 1);
+        };
+        // Clear LOS, inside radius & FOV -> seen after the next scan; a sighting sets alert.
+        host.advance(0.05);
+        assert_eq!(insight(&mut host), 1);
+        assert_eq!(host.actors[&2].ai.alert, 1);
         assert_eq!(
             host.call_native(2, "AipTargetHandle", &[], &signature("AipTargetHandle", 1))
                 .unwrap()[0]
@@ -5639,13 +7106,10 @@ mod tests {
             1
         );
 
-        // Wall at z = 5.0 blocks LOS -> AipInsight = 0.
+        // Wall at z = 5.0 blocks LOS -> lost at the next scan.
         host.set_los_checker(|from, to| !(from[2] < 5.0 && to[2] > 5.0));
-        let blocked = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
-            .unwrap();
-        assert_eq!(blocked[0].as_i32(), 0);
-        // Recent contact still true within 20s!
+        host.advance(0.15);
+        assert_eq!(insight(&mut host), 0);
         let recent = host
             .call_native(
                 2,
@@ -5655,21 +7119,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recent[0].as_i32(), 1);
+        let d2 = host
+            .call_native(2, "AipDistanceSqrd", &[], &signature("AipDistanceSqrd", 1))
+            .unwrap();
+        assert_eq!(d2[0].as_f32(), 100.0, "distance to the last sighting");
 
-        // Clear LOS, but move Wilbur behind ant (z = -5.0) -> outside FOV 0.5 -> 0.
+        // Idle again, clear LOS, Wilbur behind the ant (z = -5.0) -> outside FOV 0.5 -> 0.
+        set_alert(&mut host, 0);
         host.set_los_checker(|_, _| true);
         host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, -5.0];
-        let behind = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
-            .unwrap();
-        assert_eq!(behind[0].as_i32(), 0);
+        host.advance(0.15);
+        assert_eq!(insight(&mut host), 0);
 
-        // Move Wilbur out of visual radius (z = 25.0) -> 0.
+        // Out of the idle radius (z = 25.0) -> 0.
         host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, 25.0];
-        let far = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+        host.advance(0.15);
+        assert_eq!(insight(&mut host), 0);
+
+        // Wilbur fires within the hearing radius (default 20) -> stimulus B at him.
+        host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, -12.0];
+        host.perception_munition_fired(1);
+        let p = host
+            .call_native(
+                2,
+                "AipGetTargetPosition",
+                &[],
+                &signature("AipGetTargetPosition", 3),
+            )
             .unwrap();
-        assert_eq!(far[0].as_i32(), 0);
+        assert_eq!(p[2].as_f32(), -12.0);
+
+        // AipReset clears everything.
+        host.call_native(2, "AipReset", &[], &signature("AipReset", 0))
+            .unwrap();
+        let stim = host
+            .call_native(
+                2,
+                "AipGetAtLeastOneStimulis",
+                &[],
+                &signature("AipGetAtLeastOneStimulis", 1),
+            )
+            .unwrap();
+        assert_eq!(stim[0].as_i32(), 0);
     }
 
     #[test]
@@ -5745,11 +7236,14 @@ mod tests {
             .unwrap();
         host.advance(1.0);
         assert!((host.actors[&2].position[0] - 2.0).abs() < 1e-3);
+        // Wilbur.exe 0x5d1a70 faces the point at the max turn speed (default 1200 rad/s).
+        assert!((host.actors[&2].facing[0] - 1.0).abs() < 1e-4);
     }
 
     #[test]
     fn active_body_turns_toward_its_target() {
-        // hoplight.sx "Pivot": AibSetDeactive(0), then the engine turns the actor.
+        // hoplight.sx "Pivot": AibSetDeactive(0), then the engine turns the actor toward its
+        // perception target (Wilbur.exe 0x5493d0), once something was perceived.
         let mut host = WorldHost::new("test");
         host.register_actor(1, "player", [10.0, 0.0, 0.0]);
         host.set_avatar(1);
@@ -5761,6 +7255,26 @@ mod tests {
             &signature("AibSetDeactive", -1),
         )
         .unwrap();
+        host.advance(0.1);
+        assert_eq!(
+            host.actors[&2].facing,
+            [0.0, 0.0, 1.0],
+            "nothing perceived yet"
+        );
+        let pos = host
+            .call_native(
+                2,
+                "AipGetTargetPosition",
+                &[],
+                &signature("AipGetTargetPosition", 0),
+            )
+            .unwrap();
+        assert_eq!(pos, vec![Value::Float(0.0); 3], "no stimulus: (0, 0, 0)");
+        // Perception starts with the first Aip call; the next frame's scan sees Wilbur.
+        let seen = host
+            .call_native(2, "AipInsight", &[], &signature("AipInsight", 0))
+            .unwrap();
+        assert_eq!(seen, vec![Value::Int(0)], "no scan yet");
         let args = [Value::Handle(2), Value::Float(5.0)];
         host.call_native(
             2,
@@ -5781,5 +7295,87 @@ mod tests {
         }
         let f = host.actors[&2].facing;
         assert!((f[0] - 1.0).abs() < 1e-3 && f[2].abs() < 1e-3);
+    }
+
+    #[test]
+    fn body_turn_commands_follow_ai_body_control() {
+        // Wilbur.exe 0x549590 / 0x549130 / 0x5494b0: AibTurnAtSpeed spins at v rad/s until
+        // AibStopTurning; AibTurnToPoint faces the point at the max turn speed.
+        let yaw = |host: &WorldHost| {
+            let f = host.actors[&2].facing;
+            f[0].atan2(f[2])
+        };
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Sentry", [0.0; 3]);
+        host.call_native(
+            2,
+            "AibTurnAtSpeed",
+            &[Value::Float(1.0)],
+            &signature("AibTurnAtSpeed", -1),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            host.advance(0.1);
+        }
+        assert!((yaw(&host) - 0.5).abs() < 1e-4, "spun 1 rad/s for 0.5 s");
+        host.call_native(2, "AibStopTurning", &[], &signature("AibStopTurning", 0))
+            .unwrap();
+        host.advance(0.5);
+        assert!((yaw(&host) - 0.5).abs() < 1e-4, "stopped");
+        let args = [Value::Handle(2), Value::Float(1.0)];
+        host.call_native(
+            2,
+            "SetGroundMaxTurnSpeed",
+            &args,
+            &signature("SetGroundMaxTurnSpeed", -2),
+        )
+        .unwrap();
+        let pt = [-10.0, 0.0, 0.0].map(Value::Float);
+        host.call_native(2, "AibTurnToPoint", &pt, &signature("AibTurnToPoint", -3))
+            .unwrap();
+        host.advance(0.5);
+        assert!(
+            yaw(&host).abs() < 1e-4,
+            "turned 0.5 rad at 1 rad/s, got {}",
+            yaw(&host)
+        );
+        for _ in 0..20 {
+            host.advance(0.1);
+        }
+        assert!((yaw(&host) + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(host.actors[&2].ai.body_turn, BodyTurn::None, "done");
+    }
+
+    #[test]
+    fn move_to_point_follows_the_ground_controller() {
+        // Wilbur.exe 0x5d1a70: speed clamped to the max forward speed (default 5), scaled by
+        // 4·d² within 0.5 of the point; speed 0 doesn't move.
+        let mv = |host: &mut WorldHost, x: f32, speed: f32| {
+            let args = [x, 0.0, 0.0, speed].map(Value::Float);
+            host.call_native(2, "MoveToPoint", &args, &signature("MoveToPoint", -4))
+                .unwrap();
+        };
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Rat", [0.0; 3]);
+        mv(&mut host, 100.0, 20.0);
+        host.advance(1.0);
+        assert!((host.actors[&2].position[0] - 5.0).abs() < 1e-3);
+        host.call_native(
+            2,
+            "SetGroundMaxForwardSpeed",
+            &[Value::Handle(2), Value::Float(1000.0)],
+            &signature("SetGroundMaxForwardSpeed", -2),
+        )
+        .unwrap();
+        mv(&mut host, 100.0, 20.0);
+        host.advance(1.0);
+        assert!((host.actors[&2].position[0] - 25.0).abs() < 1e-3);
+        // 0.25 from the point at speed 2: 2 * 4 * 0.0625 = 0.5 per second.
+        mv(&mut host, 25.25, 2.0);
+        host.advance(0.1);
+        assert!((host.actors[&2].position[0] - 25.05).abs() < 1e-3);
+        mv(&mut host, 0.0, 0.0);
+        host.advance(1.0);
+        assert!((host.actors[&2].position[0] - 25.05).abs() < 1e-3);
     }
 }

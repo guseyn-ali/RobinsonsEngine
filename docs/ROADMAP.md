@@ -397,3 +397,123 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
     unchanged, scans equal to main, clippy per file equal to main, 188 tests.
 - **Open:** real body sizes (per model?); NPCs without `Aib*` (human.sx, encounterNPC*) are
   not solid; no push-back/knock-back feel.
+
+### E26: Path followers walk on `path_name`, lean by `orien_path`
+- **Status:** open (found 2026-12-05 in the owner's window test; owner: do later) · **Size:** S (step 1) + M (step 2) · **Depends:** E24
+- **Touches:** `crates/mtr-vm/src/world_host.rs` (`AttachComponent` PathFollower setup, path
+  follower update), maybe `crates/mtr-viewer/src/scripts.rs` / renderer for pitch and roll
+- **Symptom:** the a2_oldtown gate ant (`antsmall.sx`) appears in the air, walks along about
+  1.2 m above its path, hangs there at the end, and drops to the street when it charges.
+- **Cause:** our `AttachComponent("PathFollower")` prefers `.AP` `orien_path` over
+  `path_name`, so the actor walks on the orientation path.
+- **Evidence:** every actor with `orien_path` also has `path_name` (40 of 40 in all `.AP`
+  files). Each pair has the same point count and lies at a small offset that points to the
+  actor's head:
+  - straight up 1.19 m: a2_oldtown gate and roof (`path_grunt_*` / `pathorient_grunt_*`),
+    and chargeball (`AntPath*_curve` / `AntPath*_orient`, 1.05 m);
+  - sideways about 0.4 m: a2_altfuture `GP_WallPath*`, ants walking on a wall;
+  - turning from tilted to upright: a2_altfuture_warehouse(2) `GruntAntPath*` /
+    `WH2_AntPath*`, ants coming down onto the floor.
+- **Step 1:** follow `path_name`; keep `orien_path` only for orientation. At the gate the ant
+  then walks at y = 0.44. The street there is at 0.01; whether 0.44 is a curb or the gate's
+  base isn't checked.
+- **Step 2:** orient the body: up = normalise(orient point − path point) at the same
+  distance along the path, forward = path tangent. Needs full pitch and roll for actors
+  (today only yaw is used for enemies). Then the altfuture ants can walk on walls.
+- **Check:** gate ant trace: y follows `path_grunt_gate`, no 1.6 m drop; a2_altfuture wall ants
+  in a screenshot; scans, traces and enemy runs as usual.
+
+## Research (original executable)
+
+### R1: Study Wilbur.exe (notes only)
+- **Status:** in progress (Claude, branch ai/R1-exe-study): K1–K3 done, K4 next · **Size:** L
+- **Touches:** `docs/exe-notes.md`, `docs/exe-natives.md`, `.gitignore`
+- **Rules:** see [exe-notes.md](exe-notes.md). Unpacked images, disassembly and Ghidra
+  projects stay in `extracted/`; nothing decompiled goes into the repo.
+- **Done:**
+  - K3: 1,222 natives with handler addresses. 837 of the 840 that scripts call are
+    registered. Pop/push counts were compared with our `signature()`: 470 agree, 159 agree on
+    one path, 141 can't be read statically, 67 differ, 3 aren't in the exe.
+  - K4a: all VM opcodes from the interpreter loop (`0x57F8A0`).
+  - K4b (in progress):
+    - `SimpleGroundController` decoded enough for `MoveToPoint`, the `SetGroundMax*` setters
+      and turning (turn units are rad/s).
+    - `AiBodyControl` read: auto-facing while standing, `AibTurnToPoint`/`AtSpeed`/
+      `StopTurning`.
+    - `AiPerception` read in full except two SecuROM entry points: the sight scan, the
+      sighting routine, all 11 message handlers, reset, defaults and the `Aip*` natives.
+    - `AnimFrame` read.
+    - All of the above applied to the VM.
+  - Cheap natives: math (`sin`..`trunc`), `StrCmpI`, `Hash*` and simple actor queries read
+    or emulated and applied; level unknown calls 74,025 → 28,123.
+- **Next (K4b):**
+  - The eye-point base `actor+0xac`.
+  - The head-look channel.
+  - Camera/cutscene code.
+
+### R2: Fix native signatures from the exe table
+- **Status:** done (R2 branch `ai/R2-vm-from-exe`) · **Size:** M · **Depends:** R1 K3
+- **Touches:** `crates/mtr-vm/src/natives.rs`, `crates/mtr-vm/src/world_host.rs`, `docs/vm.md`
+- Correct the 67 ❌ entries in [exe-natives.md](exe-natives.md). Most are math, path and
+  vector helpers (`min`/`max`/`Clamp`/`LinearMap`, `Path_*`, `Vector3*`, `Matrix3x3*`,
+  `ActorGetOrientation`…) plus `GetHitReactParameters` (1/7, not 0/6),
+  `IsStreamedActorDataReady` (1/1) and `SpawnerGetHeadingFromLookAtPoint` (6/1). Hand-check
+  the ones flagged `indirect-call` first.
+- Make the three natives missing from the exe (`ChangeAvatarClothes`, `ResetAvatarClothes`,
+  `Participant_GetTeam`) explicit no-ops.
+- Mark the signatures the exe confirms as `Proven`.
+- Check: `mtr vm` scans (0 faults), player traces unchanged, enemy runs (ant, hoplight)
+  unchanged.
+- **Result:** the 67 are set from the exe (`exe_signature()`), the 3 missing natives are
+  no-ops, and the opcodes `0x07` (store and keep), `0x21` (bitwise NOT) and `0x1A` (shift
+  right) follow the exe. 23 math natives are implemented and match the original handler in a
+  CPU emulator (25 random inputs each). Checks: 191 tests, `mtr vm` 247 clean / 0 faults,
+  unknown native calls 122,804 -> 74,159, all scans ok, player traces on 5 levels and the
+  ant/hoplight combat logs byte-identical to main, baseline screenshot md5 unchanged.
+- **Left:** `Matrix3x3RotateAxisAngle` (stub), actor orientation matrices (yaw-only guess),
+  the 141 natives that run through SecuROM, guarded-block cleanup, typed variables.
+
+### R3: Study `Wilbur.exe` for behaviour & remaining systems (notes only)
+- **Status:** done (R3 branch `ai/R3-exe-behaviour`, Part A skipped by owner) · **Size:** L · **Depends:** R1, R2
+- **Touches:** `docs/exe-notes.md`, `docs/ROADMAP.md`
+- **Read in `Wilbur.exe`:**
+  - **Wilbur's player controller:** `ViewRelativeDriver` (`0x52dcf0`), `SimpleGroundController`
+    (`0x5d0dc0` — `gravity = -22.0`, terminal velocity `-20.0`, `6.0`/`3.0` m/s normal vs strafe
+    speeds via `TetherCamHelper`), `Controller` settings (`0x5452c0`), `GroundFollower` (`0x5e9040` —
+    `groundEscapeVelocity = 5.5`, `maxSlopeAngle = 65°`), `JumpScanner` (`0x442f80` — `45°` wall
+    facing, `0.5 m` ray height, `0.1 m` probe; jump velocities come from `wilbur.mdb` clips via
+    `SG_StartMotion`, no double jump), `GetFallToDeathDistance` (`0x5356e0`).
+  - **Camera:** `tethercam` (`0x403920`) and `View` (`0x545160`) defaults + `tethercam.var`/`view.var`
+    (`distance = 2.7 m`, `defaultPitch = 0.087 rad`, `focalYAdjust = 1.6 m`), `PathFollowerCam`
+    (`0x5d25a0`), and `CameraBot*` natives (`0x41df50`..`0x4206e0`).
+  - **Top 7 unknown natives:** `AicbtRemoveTarget` (`0x41d8a0`, `1/1`), `CameraBotUpdateSpotlight`
+    (`0x4206e0`, `6/1` early exit), `NavMeshTestPoint` (`0x41ead0`, `3/4`),
+    `GetGroundHeightBelowPointExclude` (`0x53fc10`, `4/1`), `StreamUpdatePosition` (`0x57e2f0`, `2/0`),
+    `GetBonePosition` (`0x53a520`, `2/3`), `SniperAntIsAtHoverPoint` (`0x41d280`, `0/1`).
+  - **K4b leftovers:** `actor+0xac` is previous/cached world position (`0x5b2113`, `0x5b21bd`,
+    `0x5b3937`), head-look channel `0x549240`, `actor+0x94` integrated in world space by
+    `SimpleGroundController` (`0x5d1a12`) and `VelocityController` (`0x5edb50`).
+  - **Action/animation layer:** `StartAction`/`EndAction` → `ActionHandler` (`0x5ee150`, priority/override
+    only); clips/blending via `StartMotion`/`StartMotionByIndex` (`0x6762a0`/`0x676d30`); `MotionEnded`
+    (`0x676e70` → `0x4d3010`).
+  - **File loaders:** `playerdb.txt` unused; `DICT` (`0x5a08b0`) self-relative offsets; `.fnt`
+    (`0x606880`) page table + kerning; particle `0x65` (`0x4d7d90`..`0x4d8100`) flags & `curve[2..5]` RGBA.
+- **Still open:** `tethercam` update body / collision push-in (behind SecuROM), `.sc` binary UI screen
+  parser (`screens/*.sc` table in `.securom`), `0x203`/`0x210` camera path chunk loader, and `0x281`/save
+  format loaders.
+
+### R4: Apply the R3 findings
+- **Status:** done (branch `ai/R4-apply-exe-behaviour`, on R3) · **Size:** M · **Depends:** R3
+- **Touches:** `crates/mtr-viewer/src/{player,collide,play,gamecam,main,scripts}.rs`,
+  `crates/mtr-vm/src/{natives,world_host}.rs`, `docs/exe-notes.md`
+- **Done:**
+  - Player gravity −22, fall cap −20, 65° walkable slope.
+  - Tether camera values from `tethercam.var`.
+  - Exe signatures and host code for the R3 natives and the sniper-ant hover points; level
+    unknown calls 28,123 → 6,633.
+- **Left:**
+  - Moving actors by velocity (`VelocityController` + `GroundFollower` landing).
+  - Camera auto-centre and push-in.
+  - Controller acceleration.
+  - Jump speeds from the clips.
+  - Navmesh and bone positions.

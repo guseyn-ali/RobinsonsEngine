@@ -38,10 +38,8 @@ impl CamView {
     }
 }
 
-/// Default third-person follow parameters.
-/// `distance = 3.5 m` and `pitch = 0.3 rad` (`17.2 deg`) match `main.rs`'s
-/// `ORBIT_DISTANCE`/`ORBIT_PITCH` and sit inside the observed `cameravolume.sx`
-/// `.AP` ranges (`1.0..12.0 m`, `-3..60 deg`).
+/// Default third-person follow parameters: `distance` and `defaultPitch` from the game's
+/// `tethercam.var` (2.7 m, 0.087 rad), like `main.rs`'s `ORBIT_DISTANCE`/`ORBIT_PITCH`.
 #[derive(Debug, Clone, Copy)]
 pub struct FollowSettings {
     pub distance: f32,
@@ -53,8 +51,8 @@ pub struct FollowSettings {
 impl Default for FollowSettings {
     fn default() -> Self {
         Self {
-            distance: 3.5,
-            pitch_rad: 0.3,
+            distance: 2.7,
+            pitch_rad: 0.087,
             speed_threshold: 0.5,
         }
     }
@@ -337,7 +335,8 @@ impl GameCamera {
 
     pub fn apply_manual_orbit(&mut self, dyaw: f32, dpitch: f32, hold_secs: f32) {
         self.yaw += dyaw;
-        self.pitch = (self.pitch + dpitch).clamp(-1.2, 1.35);
+        // `minPitch` / `maxPitch` in `tethercam.var`.
+        self.pitch = (self.pitch + dpitch).clamp(-0.65, 1.2);
         self.manual_timer = hold_secs;
     }
 
@@ -428,7 +427,8 @@ impl GameCamera {
         let desired = self.desired_follow();
         if dt > 0.0 {
             self.manual_timer = (self.manual_timer - dt).max(0.0);
-            let alpha = 1.0 - (-dt * 4.5).exp();
+            // `distanceFilterTimeConstant = 0.25` s in `tethercam.var`.
+            let alpha = 1.0 - (-dt / 0.25).exp();
             self.current.distance += (desired.distance - self.current.distance) * alpha;
             self.current.pitch_rad += (desired.pitch_rad - self.current.pitch_rad) * alpha;
             self.current.speed_threshold +=

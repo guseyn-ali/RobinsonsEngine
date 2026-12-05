@@ -4,8 +4,9 @@
 use glam::{Vec2, Vec3};
 use mtr_formats::collision::CollisionObject;
 
-/// Surfaces at most this steep (normal.y at least this) can be stood on: about 60°.
-pub const WALKABLE_NORMAL_Y: f32 = 0.5;
+/// Surfaces at most 65° steep (normal.y at least cos 65°) can be stood on: Wilbur.exe's
+/// `GroundFollower` (`0x5e92b1`, test at `0x5ea076`).
+pub const WALKABLE_NORMAL_Y: f32 = 0.422_618_26;
 const CELL: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug)]

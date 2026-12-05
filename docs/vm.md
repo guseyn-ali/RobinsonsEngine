@@ -10,12 +10,14 @@
   - Entry point: every script begins at `word 0` (`<entry_0>` when unnamed, or the `0x5C` function at word 0 in 32 of 247 scripts).
   - Cooperative coroutines: `wait` (`0x2F`) suspends for `dt` seconds; `yield` (`0x32`) suspends until the next `step(dt)`.
   - Calls and frames: supports `call` (`0x27`), `return` (`0x29`), `ret` (`0x2E`), negative `i16` parameter slots, `load_array`/`store_array` (`0x01`/`0x08`), and `abs` (`0x18`; it was read as `i2f` before E24 K10).
-  - Approximate opcodes (`0x07`, `0x2A..0x2D`): execute with their proven stack effects and increment `approximate_ops` instead of guessing semantics. `0x0A` is `swap` (E17; see docs/formats.md).
+  - Approximate opcodes (`0x2B..0x2D`, the guarded block): execute with their proven stack effects and increment `approximate_ops`; cleanup when a state change interrupts the body isn't modelled. `0x0A` is `swap` (E17; see docs/formats.md).
+  - **Opcode fixes from Wilbur.exe (R2, proven from the interpreter loop, docs/exe-notes.md K4a):** `0x07` stores the top value into a variable and *keeps* it on the stack (it used to pop); `0x21` is bitwise NOT on ints (anything else gives 0); `0x1A` is arithmetic shift right.
   - **Opcode fixes (E17, proven, see docs/formats.md):** `0x0D` is `<=` and `0x0E` is `>` (they were swapped), and `0x1C` ends `||` chains without negating (it was run as `!`). Before this, every `||` condition in the game ran inverted. One visible effect: the science fair kids in `human.sx` hid themselves in lockers right after appearing (9 hide/unhide pairs at `--time 3`; now only the 3 story kids, `sciencegeek1`/`2` and `hallpasskid`, hide).
   - **States (E17, high confidence):** a message handler or state loop that returns the name of a function in the same script switches the script's main thread to that function; `""` means stay. Across the install, handlers returning a string return `""` 300 times and a same-script function name 344 times (1 other). Trigger scripts depend on it: `walkintrigger.sx` returns `"Busy"` to start polling `TriggerBox_ActorCount`.
   - Faults: every bad jump, underflow, invalid var/string/native index, or step-limit overrun returns a `VmFault` (`script`, `function`, `word`, `FaultKind`) without panicking.
   - `ScriptWorld`: manages multiple `ScriptInstance`s and a `QueuedMessage` queue (`send_to_actor`, `send_to_all`, `step_all`) invoking registered `RouteMessageToFunction` handlers.
 - **`natives.rs` (`Host`, `StubHost`, `NativeSig`, `signature()`)**:
+  - **R2:** `exe_signature()` overrides `signature()` for the 67 natives whose pop/push counts in Wilbur.exe differ from what we had, plus the 3 natives that aren't in the exe (no-ops). Those are marked `Proven` with the handler address. Before R2 the VM pushed whatever the host returned whatever `ret` said, so e.g. `Path_PointFromT` (exe 2/3, ours was 0/1) left 2 extra stack slots per call.
   - Signature table mapping `0x54` native names + `stack_delta` to `(Option<arity>, ret, ret_types, Confidence, note)`.
   - Runtime scan over all 247 `.sx` scripts uncovered two systematic heuristic gaps in `stack_delta == 0` and `stack_delta < 0` natives (`SfxInit`, `UseNavMesh_Init`, `ActorSetShutdownDistanceToMax`, `StartMission`, `HideHud`, `Players_GetAvatar`, `Vector3DotProduct`, `GetMotionFloat`, etc.); fixing those reduced whole-install runtime faults from **77 to 0**.
   - Top 50 natives by call count have explicit signatures (`Proven` or `High` confidence).
@@ -148,8 +150,9 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
     it lasts 0.5 s (guess). Wilbur is excluded.
   - `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed (scripts pass variables named
     `speed`, `Roam__speed`, `navSpeed`). Unit read as m/s (guess).
-  - `AibSetDeactive(0)` turns the actor toward its AI target at `SetGroundMaxTurnSpeed`
-    (scripts pass 0.01–10; read as rad/s, guess). hoplight.sx "Pivot" relies on this.
+  - Body turning and perception are now from Wilbur.exe (R1 K4b; see the movement bullet
+    below). Still guessed: the sight candidate (Wilbur), the eye height (0.8 m), and that
+    teammate alerts are always sent.
   - `ActorGetUpVector` returns `(0, 1, 0)`; `AiwCreateAoe` uses the `weapons.lib` radius and
     damage (fallback 2.0 / 20, guesses).
   - Viewer guesses: enemy-player contact is edge-triggered within 0.85 m; enemy body radius
@@ -173,3 +176,26 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
 - **Cutscenes:** `PlayCutScene` is logged only (needs F11).
 - **Combat & gadget natives (E9b):** `ActorIsWeaponSelectedAndVisible`, `TargetSelectActive`, `TargetRelativeModeActive`, `SetInvulnerable`, `GetMunitionImpactFourCCInt`, `GetMunitionImpactIntersection`, `GetMunitionImpactDamage`, `GetHitReactParameters`, plus logged `DisassemblerFX*` stubs (`DisassemblerFXStart`, `DisassemblerFXReset`, `DisassemblerFXSetAlpha`, `DisassemblerCrateCableHack`).
 - **Remaining `unknown` natives (`3.7%` across levels; `26,347` standalone):** mostly minigame-specific helpers (`CBHud*`, `DigDug*`) and remaining character-specific natives.
+- **Math natives checked against the exe (R2):** `min`, `max`, `Clamp`, `SameSign`, `MoveToZero`, `LinearMap`, `LinearMapClamped`, `SmoothMap`, `InterpolateCubic`, `InterpolateCubicVec3`, `InterpolateCubicDerivativeVec3`, `Vector3CrossProduct`, `Vector3Rotate`, `Vector3RotateAxisAngle`, `Matrix3x3Multiply`, `MultiplyVector`, `SetRow0/1/2`, `GetFacingVector`, `Matrix3x3Rotate`, `AngleDelta`, `StrChar`, `SpawnerGetHeadingFromLookAtPoint`: each was run in a CPU emulator on the original handler (a local study script (not published), local unpacked exe) for 25 random inputs and our `WorldHost` gave the same results. `Matrix3x3RotateAxisAngle` is still a stub that returns its matrix.
+- **Cheap natives from Wilbur.exe (R1):** `sin`/`cos`/`asin`/`acos`/`sincos`/`sqrt`/`exp`/`pow`/`mod`/`frac`/`floor`/`ceil`/`round`/`trunc`, `StrCmpI`, `Hash*`, `ActorIsValid`, `ActorGetInstanceName`, `ActorGetPositionY`, `ActorGet/SetVelocity`, `ActorGetScale`/`ActorScale`, `FindActorByInstanceNameNoAssert`. Level `unknown` calls 74,025 → 28,123. Hash internals and what integrates `ActorSetVelocity` are guesses (stored only). Details in docs/exe-notes.md "Cheap natives".
+- **R3/R4 natives:** exe signatures for `AicbtRemoveTarget`, `CameraBotUpdateSpotlight`, `NavMeshTestPoint`, `GetGroundHeightBelowPointExclude`, `StreamUpdatePosition`, `GetBonePosition` and the sniper-ant natives (the heuristic had split several of them wrongly). `GetGroundHeightBelowPointExclude` uses the viewer's collision through `WorldHost::set_ground_checker`; `NavMeshTestPoint` and `GetBonePosition` are stubs (no navmesh or skeleton in the host). Level `unknown` 28,123 → 6,633.
+- **Guesses added in R2 (labelled in code):** `ActorGetOrientation`/`ActorGetBodyToWorld`/`InstanceGetBodyToWorld` build a yaw-only matrix from the actor's facing; script arrays (`ArrayCreate`/`Add`/`Get`/`Size`/`Remove`/`Clear`/`Destroy`) are float lists, `ArrayRemove` keeps order.
+- **Movement from Wilbur.exe (R1 K4b):** `MoveToPoint` follows the `SimpleGroundController` (horizontal direction, capped by the max forward speed, default 5, slowed by 4·d² inside 0.5, speed 0 stops); `SetGroundMaxForwardSpeed`/`SideSpeed`/`Speed`/`Speeds` set those caps; `AnimFrame` is 30 fps rounded to the nearest frame.
+  - Turning, in rad/s:
+    - `MoveToPoint` turns the actor toward its point at the ground controller's max turn
+      speed (`SetGroundMaxTurnSpeed`, default 1200).
+    - An active body (`AibSetDeactive(0)`) faces the perception target at that speed while it
+      isn't moving and has no turn command.
+    - `AibTurnToPoint` faces a point at the same speed.
+    - `AibTurnAtSpeed(v)` spins until `AibStopTurning`, which also zeroes the movement.
+  - Perception runs every frame (`WorldHost::perception_update`), the way Wilbur.exe's
+    `AiPerception` does:
+    - a sight scan every 0.1 s, against the radius, FOV and line of sight;
+    - a sighting sets alert;
+    - hearing Wilbur's shots, his hits, teammate alerts and the `.AP` perception messages
+      give stimuli.
+    - `AipInsight` only reads the result.
+    - With nothing perceived, `AipGetTargetPosition` is (0, 0, 0) and `AipDistanceSqrd` is
+      10000.
+  - Details in docs/exe-notes.md K4b.
+- **Native stack effect (R2):** after a native call the VM pushes exactly `sig.ret` values (missing ones padded with zeros of the declared type, extras dropped). Before, it pushed whatever the host returned. `AieSfxStopAll` is 0/0 (it was 1/1 and made `antsmall.sx` underflow after `SideSpinFinish`).

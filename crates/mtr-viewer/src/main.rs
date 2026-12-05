@@ -162,10 +162,14 @@ struct Cli {
     mission_complete: Vec<String>,
 }
 
-/// Default distance of the third-person camera from Wilbur (metres).
-const ORBIT_DISTANCE: f32 = 3.5;
-/// Starting pitch of the third-person camera (radians, looking slightly down).
-const ORBIT_PITCH: f32 = 0.3;
+/// Default distance of the third-person camera from Wilbur (metres): `tethercam.var`.
+const ORBIT_DISTANCE: f32 = 2.7;
+/// Starting pitch of the third-person camera (radians, looking slightly down): `defaultPitch`
+/// in `tethercam.var`.
+const ORBIT_PITCH: f32 = 0.087;
+/// Pitch range and manual turn rates (rad/s) of the third-person camera: `tethercam.var`.
+const ORBIT_PITCH_RANGE: (f32, f32) = (-0.65, 1.2);
+const ORBIT_TURN_RATE: f32 = 1.5;
 
 /// Play-mode input: movement relative to where the camera looks, on the ground plane.
 fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
@@ -1220,6 +1224,9 @@ fn screenshot(
                     .as_ref()
                     .is_some_and(|s| s.host.game_state.cball_upgraded);
                 combat.fire_aimed(fire, owner, upgraded, &targets, &p.world, p.player.target_locked);
+                if let Some(s) = scripts.as_mut() {
+                    s.host.perception_munition_fired(owner);
+                }
             }
             if let Some(s) = scripts.as_mut() {
                 s.drain_ai_attacks(&mut combat);
@@ -2015,6 +2022,9 @@ impl ApplicationHandler for App {
                                 &p.world,
                                 p.player.target_locked,
                             );
+                            if let Some(sc) = self.scripts.as_mut() {
+                                sc.host.perception_munition_fired(owner);
+                            }
                         }
                         if let Some(sc) = self.scripts.as_mut() {
                             sc.drain_ai_attacks(&mut self.combat);
@@ -2049,26 +2059,26 @@ impl ApplicationHandler for App {
                         let mut dyaw = 0.0f32;
                         let mut dpitch = 0.0f32;
                         if s.keys.contains(&KeyCode::ArrowLeft) {
-                            dyaw -= 2.0 * dt;
+                            dyaw -= ORBIT_TURN_RATE * dt;
                         }
                         if s.keys.contains(&KeyCode::ArrowRight) {
-                            dyaw += 2.0 * dt;
+                            dyaw += ORBIT_TURN_RATE * dt;
                         }
                         if s.keys.contains(&KeyCode::ArrowUp) {
-                            dpitch += 1.5 * dt;
+                            dpitch += ORBIT_TURN_RATE * dt;
                         }
                         if s.keys.contains(&KeyCode::ArrowDown) {
-                            dpitch -= 1.5 * dt;
+                            dpitch -= ORBIT_TURN_RATE * dt;
                         }
                         if dyaw != 0.0 || dpitch != 0.0 {
                             s.camera.yaw += dyaw;
-                            s.camera.pitch = (s.camera.pitch + dpitch).clamp(-0.5, 1.3);
+                            s.camera.pitch = (s.camera.pitch + dpitch).clamp(ORBIT_PITCH_RANGE.0, ORBIT_PITCH_RANGE.1);
                             self.gamecam.apply_manual_orbit(dyaw, dpitch, 2.5);
                         } else {
                             self.gamecam.yaw = s.camera.yaw;
                             self.gamecam.pitch = s.camera.pitch;
                         }
-                        s.camera.pitch = s.camera.pitch.clamp(-0.5, 1.3);
+                        s.camera.pitch = s.camera.pitch.clamp(ORBIT_PITCH_RANGE.0, ORBIT_PITCH_RANGE.1);
                         s.camera.pos = p.camera_position(s.camera.forward(), s.orbit);
                         self.gamecam.step(dt, p, s.renderer.look.fov);
                         if let Some(sc) = &mut self.scripts {
