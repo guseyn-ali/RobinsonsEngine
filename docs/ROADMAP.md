@@ -429,8 +429,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Status:** in progress (Claude, branch ai/R1-exe-study): K1–K3 done, K4 next · **Size:** L
 - **Touches:** `docs/exe-notes.md`, `docs/exe-natives.md`, `.gitignore`
 - **Rules:** see [exe-notes.md](exe-notes.md). Unpacked images, disassembly and Ghidra
-  projects stay in `extracted/`; nothing decompiled goes into the repo; SecuROM code is not
-  run, patched or traced.
+  projects stay in `extracted/`; nothing decompiled goes into the repo.
 - **Done:**
   - K3: 1,222 natives with handler addresses. 837 of the 840 that scripts call are
     registered. Pop/push counts were compared with our `signature()`: 470 agree, 159 agree on
