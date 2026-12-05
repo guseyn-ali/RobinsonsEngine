@@ -155,8 +155,10 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
   - Viewer guesses: enemy-player contact is edge-triggered within 0.85 m; enemy body radius
     0.45 m; enemy fall speed 9.8 m/s; Wilbur gets 1 s of invulnerability after an AI hit
     (wilbur.sx sets none itself).
-  - Not modelled: root motion (pivot animations rotating the body), actor-actor collision
-    (a still Wilbur can end up inside an ant).
+  - Not modelled: root motion (pivot animations rotating the body).
+- **E25:** `AiState::has_body` is set when an actor calls an `Aib*` native or
+  `AicSetTerrainCollisions`. The viewer makes those actors solid to each other and to Wilbur
+  (see the E25 card in ROADMAP).
   - After K10, `mtr vm scan`: 247/247 clean, 0 problems; standalone natives called
     `351,623 → 333,562` (real 288,848, stub 20,014, unknown 24,700). Fewer calls, because
     actions and motions now end, so wait-loops on `MotionEnded` / `ActionInProgress` finish. 27
