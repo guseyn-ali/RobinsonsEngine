@@ -182,8 +182,11 @@ mod tests {
 /// order, so a route can be replayed without working out camera-relative keys.
 #[derive(Debug, Clone, Default)]
 pub struct Waypoints {
-    points: Vec<[f32; 2]>,
+    /// x, z and seconds to wait there once reached.
+    points: Vec<[f32; 3]>,
     next: usize,
+    /// When the current wait ends (script time).
+    wait_until: Option<f32>,
     /// Position and time of the last progress check, for [`Waypoints::stuck`].
     check: Option<([f32; 3], f32)>,
 }
@@ -201,29 +204,40 @@ impl Waypoints {
                 .collect::<Result<_, _>>()
                 .map_err(|e| format!("waypoint {raw:?}: {e}"))?;
             match v.as_slice() {
-                [x, z] => points.push([*x, *z]),
-                _ => return Err(format!("waypoint {raw:?}: want x,z")),
+                [x, z] => points.push([*x, *z, 0.0]),
+                [x, z, w] => points.push([*x, *z, *w]),
+                _ => return Err(format!("waypoint {raw:?}: want x,z or x,z,wait")),
             }
         }
         Ok(Waypoints {
             points,
             next: 0,
+            wait_until: None,
             check: None,
         })
     }
 
-    /// Unit direction (y = 0) towards the next waypoint from `pos`, moving on past any that
-    /// are reached (returned so the caller can log them); `None` once all are reached.
-    pub fn steer(&mut self, pos: [f32; 3]) -> (Option<[f32; 3]>, Vec<usize>) {
+    /// Unit direction (y = 0) towards the next waypoint from `pos` at script time `t`, moving
+    /// on past any that are reached (returned so the caller can log them) once their wait is
+    /// over; `None` while waiting and once all are reached.
+    pub fn steer(&mut self, pos: [f32; 3], t: f32) -> (Option<[f32; 3]>, Vec<usize>) {
         let mut reached = Vec::new();
         while let Some(p) = self.points.get(self.next) {
+            if let Some(until) = self.wait_until {
+                if t < until {
+                    return (None, reached);
+                }
+                self.wait_until = None;
+                self.next += 1;
+                continue;
+            }
             let (dx, dz) = (p[0] - pos[0], p[1] - pos[2]);
             let d = (dx * dx + dz * dz).sqrt();
             if d > Self::REACHED {
                 return (Some([dx / d, 0.0, dz / d]), reached);
             }
             reached.push(self.next);
-            self.next += 1;
+            self.wait_until = Some(t + p[2]);
         }
         (None, reached)
     }
@@ -240,7 +254,7 @@ impl Waypoints {
         }
         self.check = Some((pos, t));
         let moved = ((pos[0] - p[0]).powi(2) + (pos[2] - p[2]).powi(2)).sqrt();
-        moved < 0.4 && self.next < self.points.len()
+        moved < 0.4 && self.next < self.points.len() && self.wait_until.is_none()
     }
 
     pub fn len(&self) -> usize {
@@ -254,15 +268,18 @@ mod waypoint_tests {
 
     #[test]
     fn steers_to_each_waypoint_in_turn() {
-        let mut w = Waypoints::parse("3,0; 3,4").unwrap();
-        let (d, r) = w.steer([0.0, 0.0, 0.0]);
+        let mut w = Waypoints::parse("3,0; 3,4,1").unwrap();
+        let (d, r) = w.steer([0.0, 0.0, 0.0], 0.0);
         assert_eq!(d, Some([1.0, 0.0, 0.0]));
         assert!(r.is_empty());
-        let (d, r) = w.steer([3.0, 5.0, 0.2]);
+        let (d, r) = w.steer([3.0, 5.0, 0.2], 1.0);
         assert_eq!(r, vec![0]);
         let d = d.unwrap();
         assert!(d[0].abs() < 1e-6 && (d[2] - 1.0).abs() < 1e-6);
-        assert_eq!(w.steer([3.0, 0.0, 4.0]), (None, vec![1]));
-        assert!(Waypoints::parse("1,2,3").is_err());
+        // The last waypoint waits a second, then the route is done.
+        assert_eq!(w.steer([3.0, 0.0, 4.0], 2.0), (None, vec![1]));
+        assert_eq!(w.steer([3.0, 0.0, 4.0], 2.5), (None, vec![]));
+        assert_eq!(w.steer([3.0, 0.0, 4.0], 3.5), (None, vec![]));
+        assert!(Waypoints::parse("1,2,3,4").is_err());
     }
 }

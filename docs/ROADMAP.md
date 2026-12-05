@@ -454,7 +454,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   command (no script handles it; 5 in the install) now plays the `.cut` in its `data`
   (`egy001.cut`), and when a cutscene ends Wilbur is put where its `MainCharacter` track ends: for
   `egy001` that is exactly `CP1b_Start` (182.58, 1.33, -129.84) in the sand room, 70 m from the
-  hole he falls through.
+  hole he falls through. Room 3's floor collapses as you go (`Trigger_Set14` drops the `Fall14`
+  pieces): the gap at x 70.5–71.5 and another at x 77 need a jump; running straight in falls to
+  `Death_Area1` and restarts at `CP1` (the next checkpoint, `CP1b_Start`, is in the sand room).
+  Checked headless: `--at R1_PressurePlate_1 --goto "55.6,-9,3;80,-8.5" --run --input Space@5.75`
+  clears the first gap (`x,z,wait` waypoints wait on the plate while `Door2` opens).
 - **Open:** `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
 - **Next:** walk the rest of the route (sand room from `CP1b_Start` → `CP2_Start` → R3 → `Final_spawn`,
   exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in

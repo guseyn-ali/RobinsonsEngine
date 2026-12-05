@@ -137,7 +137,7 @@ struct Cli {
     /// animation it started)
     #[arg(long, default_value_t = 0.0)]
     msg_time: f32,
-    /// Headless autopilot: level-space waypoints "x,z;x,z;..." Wilbur walks through in order
+    /// Headless autopilot: level-space waypoints "x,z;x,z,wait;..." Wilbur walks through in order
     /// (runs with --run; other --input keys such as Space still apply; time from --walk)
     #[arg(long)]
     goto: Option<String>,
@@ -1247,7 +1247,7 @@ fn screenshot(
                 intent_from_keys(&keys, &cam)
             };
             if let Some(w) = goto.as_mut() {
-                let (dir, reached) = w.steer(p.player.pos.to_array());
+                let (dir, reached) = w.steer(p.player.pos.to_array(), t);
                 for i in reached {
                     let at = p.player.pos;
                     println!(
