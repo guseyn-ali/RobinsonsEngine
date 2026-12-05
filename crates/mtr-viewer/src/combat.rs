@@ -34,6 +34,7 @@ pub struct HitTarget {
     pub pos: Vec3,
     pub radius: f32,
     pub bounds: Option<(Vec3, Vec3)>,
+    pub priority: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +98,7 @@ impl CombatSystem {
         if fire.kind != GadgetKind::HavocGlove {
             let fwd_xz = Vec3::new(fire.dir.x, 0.0, fire.dir.z).normalize_or_zero();
             let min_dot = if target_locked { 0.5 } else { 0.85 };
+            let mut best_prio = i32::MIN;
             let mut best_score = 0.0f32;
             let mut best_center = None;
             for tgt in targets {
@@ -124,7 +126,8 @@ impl CombatSystem {
                     }
                 }
                 let score = dot / (1.0 + 0.1 * dist);
-                if score > best_score {
+                if tgt.priority > best_prio || (tgt.priority == best_prio && score > best_score) {
+                    best_prio = tgt.priority;
                     best_score = score;
                     best_center = Some(center);
                 }
@@ -415,6 +418,7 @@ mod tests {
             pos: Vec3::new(2.0, 0.3, 0.0),
             radius: 0.75,
             bounds: None,
+            priority: 0,
         }];
         let hits = sys.step(0.15, &world, &targets);
         assert!(matches!(
@@ -443,6 +447,7 @@ mod tests {
             pos: Vec3::new(4.0, 0.3, 0.0),
             radius: 0.75,
             bounds: None,
+            priority: 0,
         }];
         let hits2 = sys2.step(0.25, &world, &behind);
         assert!(matches!(hits2.as_slice(), [CombatHit::Timeout { .. }]));
@@ -493,12 +498,14 @@ mod tests {
                 pos: Vec3::new(1.4, 0.0, 0.0),
                 radius: 0.75,
                 bounds: None,
+                priority: 0,
             },
             HitTarget {
                 handle: 11,
                 pos: Vec3::new(2.5, 0.0, 0.0), // behind wall at x = 2.0
                 radius: 0.75,
                 bounds: None,
+                priority: 0,
             },
         ];
         let hits = sys.step(0.016, &world, &targets);
@@ -536,6 +543,7 @@ mod tests {
             pos: Vec3::new(1.5, 0.3, 0.0),
             radius: 0.75,
             bounds: None,
+            priority: 0,
         }];
         let hits = sys.step(0.05, &world, &targets);
         assert!(matches!(
@@ -546,5 +554,41 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn aim_assist_prefers_higher_priority_target() {
+        let world = CollisionWorld::from_tris(floor(0.0));
+        let mut sys = CombatSystem::default();
+        let targets = vec![
+            HitTarget {
+                handle: 1,
+                pos: Vec3::new(2.0, 0.0, 0.3),
+                radius: 0.75,
+                bounds: None,
+                priority: 0,
+            },
+            HitTarget {
+                handle: 2,
+                pos: Vec3::new(5.0, 2.5, -0.3),
+                radius: 0.75,
+                bounds: None,
+                priority: 1,
+            },
+        ];
+        sys.fire_aimed(
+            GadgetFire {
+                kind: GadgetKind::ChargeGlove,
+                origin: Vec3::new(0.0, 1.0, 0.0),
+                dir: Vec3::X,
+                charged: false,
+            },
+            99,
+            false,
+            &targets,
+            &world,
+            false,
+        );
+        assert!(sys.projectiles[0].vel.y > 0.5, "should pitch up toward priority=1 target");
     }
 }

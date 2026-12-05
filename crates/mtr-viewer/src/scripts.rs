@@ -1642,11 +1642,17 @@ impl ScriptRuntime {
                         .find(|tb| tb.handle == handle)
                         .map(|tb| (glam::Vec3::from(tb.min), glam::Vec3::from(tb.max)))
                 });
+            let priority = actor
+                .params
+                .get("proptargetablepriority")
+                .map(mtr_vm::Value::as_i32)
+                .unwrap_or(0);
             out.push(crate::combat::HitTarget {
                 handle,
                 pos,
                 radius: 0.75,
                 bounds,
+                priority,
             });
         }
         out
