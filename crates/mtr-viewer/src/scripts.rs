@@ -427,7 +427,13 @@ impl ScriptRuntime {
         let mut added_other_collision = false;
         for (ni, tris) in &scene.other_node_tris {
             if let Some((name, _, _)) = scene.node_positions.get(*ni) {
-                if collision_actors.contains(&name.to_ascii_lowercase()) {
+                // Driven pieces are solid and their collision follows the animation: the
+                // a1_egypt breakable floors have no level collision under them, so they are
+                // what Wilbur stands on until they fall.
+                let driven_piece = driven
+                    .as_ref()
+                    .is_some_and(|d| d.animated_nodes().any(|n| n == *ni));
+                if driven_piece || collision_actors.contains(&name.to_ascii_lowercase()) {
                     collision_node_tris.push((*ni, tris.clone()));
                     added_other_collision = true;
                 }

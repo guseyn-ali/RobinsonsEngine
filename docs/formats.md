@@ -603,7 +603,7 @@ collapsing pillars, crumbling floors, shattering statues and rumbling rocks.
 | A pillar falls by eye | ✅ | `a1_egypt`, `--send-msg Go_Controller_Set1 --msg-time 9`: `PillarBig9Pcs_1` topples into pieces on the floor |
 | Bit `0x20` on some targets, `layer` 0/1 (summed), the `0x98` flags word, the curve flags word | ❓ | |
 | The `Time` driver (160 `a1_egypt` nodes) | ❓ | no controller names it; the viewer leaves it at 0 (the rest pose) |
-| Does collision follow? | ❓ | `0x280` is static and keeps `a1_egypt` Room 1's floor walkable after its pieces fall. Collision objects 1–31 sit where driven pieces are; `0x281` (not decoded) may tie them together |
+| Driven pieces are solid and their collision moves with them | 🔍 | `a1_egypt` Room 1's breakable tiles (`Room_02BrokFloor*`, `Rm1Flr_BigChunk*`) sit at floor height over holes in `0x280`, with the kill plane `Death_Area1` underneath: the game must collide with the pieces. The viewer uses each animated node's mesh. Checked headless: Wilbur crosses the tiles, and dies when he rides `Rm1Flr_BigChunk7` down. Open: 3 never-animated tiles (`Room_02BrokFloor6`/`15`/`16`) over a hole have no collision yet; `0x281` (not decoded) may say what the game really uses |
 
 ## ❓ Binary formats still to decode
 

@@ -443,6 +443,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   only rebuilt while shown (a moving door cost ~25 ms a frame); driven animation (F17).
   Verified headless: plate → `Door4` rises; running (Shift) gets through before it closes; the
   Room 1 walk-in triggers start `Fall1`, `Fall1B`, `fall4`, `fall5`, `fall9`; a pillar falls by eye.
+  Animated pieces are solid (Room 1's breakable tiles have no level collision under them;
+  without this, walking on them dropped Wilbur into `Death_Area1`, found in the owner's window
+  test); a chunk that falls takes Wilbur with it.
+- **Open:** `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
 - **Next:** walk the rest of the route (checkpoints `CP1b_Start` → `CP2_Start` → R3 → `Final_spawn`,
   cutscene `egy001.cut`, exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in
   the window. Then the next story levels: `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.

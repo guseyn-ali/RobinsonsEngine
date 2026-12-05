@@ -82,6 +82,11 @@ impl DrivenPlayer {
         Some(p)
     }
 
+    /// Scene nodes this level animates.
+    pub fn animated_nodes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.record_of_node.keys().map(|&n| n as usize)
+    }
+
     pub fn driver_count(&self) -> usize {
         self.anim.drivers.len()
     }
