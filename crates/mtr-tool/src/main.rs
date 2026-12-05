@@ -1,3 +1,4 @@
+mod ai;
 mod anim;
 mod camera;
 mod campath;
@@ -41,6 +42,11 @@ enum Cmd {
     Hog {
         #[command(subcommand)]
         cmd: HogCmd,
+    },
+    /// Inspect enemy AI scripts, parameters, and weapons
+    Ai {
+        #[command(subcommand)]
+        cmd: AiCmd,
     },
     /// Work with .dbl chunk bundles
     Dbl {
@@ -268,6 +274,16 @@ pub(crate) enum DblCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum AiCmd {
+    /// Survey enemy AI scripts, .AP parameters, and weapons.lib records
+    Survey {
+        dir: PathBuf,
+        #[arg(long)]
+        script: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum HogCmd {
     /// List the files in an archive
     List { archive: PathBuf },
@@ -304,5 +320,6 @@ fn main() -> Result<()> {
         Cmd::Particle { cmd } => particle::run(cmd),
         Cmd::Tables { cmd } => tables::run(cmd),
         Cmd::Varlib { cmd } => varlib::run(cmd),
+        Cmd::Ai { cmd } => ai::run(cmd),
     }
 }
