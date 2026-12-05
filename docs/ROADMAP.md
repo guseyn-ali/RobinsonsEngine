@@ -450,9 +450,14 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   `collisiontoggle.sx`): the rotunda's layer 2 starts off, which frees the way from the stairs to
   `CP1b` (owner's test was walled in). Headless autopilot `--goto "x,z;..."` (jumps when stuck):
   `--at Trigger_Set2 --goto "20,-12;30,-12;38,-12;40.5,-5.5;46,-5.5"` reaches `CP1b` and x 45.
+  Owner's window run then went through Room 3 to `CutsceneTrigger2`. A `sendMsg PlayCutScene`
+  command (no script handles it; 5 in the install) now plays the `.cut` in its `data`
+  (`egy001.cut`), and when a cutscene ends Wilbur is put where its `MainCharacter` track ends: for
+  `egy001` that is exactly `CP1b_Start` (182.58, 1.33, -129.84) in the sand room, 70 m from the
+  hole he falls through.
 - **Open:** `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
-- **Next:** walk the rest of the route (checkpoints `CP1b_Start` → `CP2_Start` → R3 → `Final_spawn`,
-  cutscene `egy001.cut`, exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in
+- **Next:** walk the rest of the route (sand room from `CP1b_Start` → `CP2_Start` → R3 → `Final_spawn`,
+  exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in
   the window. Then the next story levels: `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.
 
 ## Research (original executable)

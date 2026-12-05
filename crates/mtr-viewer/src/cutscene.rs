@@ -656,6 +656,19 @@ impl CutscenePlayer {
         self.step(clamped).events
     }
 
+    /// Where the `MainCharacter` track leaves Wilbur (level position, facing yaw), so play
+    /// can carry on from there: `a1_egypt` `egy001.cut` drops him from Room 3's collapsing
+    /// floor into the sand room, 70 m away (where `CP1b_Start` sits).
+    pub fn main_character_end(&self) -> Option<([f32; 3], f32)> {
+        let track = self
+            .actors
+            .iter()
+            .find(|a| a.track_type == "MainCharacter")?;
+        let (pos, rot, _) = track.eval_pose(self.duration);
+        let fwd = rot * Vec3::Z;
+        Some((pos, fwd.x.atan2(fwd.z)))
+    }
+
     pub fn view(&self) -> Option<CamView> {
         self.camera.as_ref().map(|c| c.eval_view(self.time))
     }

@@ -179,6 +179,9 @@ pub struct ScriptRuntime {
     pub pending_respawn: Option<[f32; 3]>,
     pub pending_respawn_yaw: Option<f32>,
     pub pending_cutscene: Option<String>,
+    /// Where the last cutscene left Wilbur (`CutscenePlayer::main_character_end`), for play
+    /// to move him there.
+    pub cutscene_player_end: Option<([f32; 3], f32)>,
     pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
     pub pending_music: Option<(String, bool, f32, f32)>,
     pub pending_sfx: Vec<PendingSfx>,
@@ -595,6 +598,7 @@ impl ScriptRuntime {
             pending_respawn: None,
             pending_respawn_yaw: None,
             pending_cutscene: None,
+            cutscene_player_end: None,
             pending_pickups: Vec::new(),
             pending_music: None,
             pending_sfx: Vec::new(),

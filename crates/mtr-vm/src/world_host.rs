@@ -2202,8 +2202,24 @@ impl WorldHost {
                     self.component_message(None, msg);
                     self.perception_message(None, msg, data);
                 }
-                HostAction::ActorDied { actor } => self.perception_actor_died(*actor),
                 _ => {}
+            }
+            // No script handles a `PlayCutScene` message: the engine does, playing the `.cut`
+            // named by the command's `data` (5 `.AP` commands, e.g. `a1_egypt`
+            // `CutsceneTrigger2` → `cutscene/egy001.cut`).
+            if let HostAction::SendToAll { msg, data, .. } | HostAction::SendToActor { msg, data, .. } =
+                action
+            {
+                if let Value::Str(cut) = data {
+                    if msg.eq_ignore_ascii_case("PlayCutScene") && !cut.trim().is_empty() {
+                        external.push(HostAction::PlayCutScene {
+                            name: cut.trim().to_owned(),
+                        });
+                    }
+                }
+            }
+            if let HostAction::ActorDied { actor } = action {
+                self.perception_actor_died(*actor);
             }
         }
         for action in pending {

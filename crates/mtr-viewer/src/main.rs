@@ -902,15 +902,33 @@ fn stop_active_cutscene(
     r: &mut gpu::Renderer,
     pickups: &[pickups::Pickup],
 ) {
+    let mut end = None;
     if let Some(mut cs) = cs_opt.take() {
         if cs.detach_cast(cast) {
             upload_movers(r, cast, pickups);
         }
         println!("cutscene: finished {}", cs.name);
+        end = cs.main_character_end();
     }
     if let Some(sc) = scripts {
         sc.host.cutscene_playing = false;
+        sc.cutscene_player_end = end;
     }
+}
+
+/// Puts Wilbur where the cutscene that just ended left him.
+fn place_after_cutscene(p: &mut play::Play, scripts: Option<&mut scripts::ScriptRuntime>) {
+    let Some((pos, yaw)) = scripts.and_then(|s| s.cutscene_player_end.take()) else {
+        return;
+    };
+    p.player.pos = Vec3::from(pos);
+    p.player.facing = yaw;
+    p.player.vel_y = 0.0;
+    p.player.settle(&p.world);
+    println!(
+        "cutscene: Wilbur placed at [{:.2}, {:.2}, {:.2}]",
+        p.player.pos.x, p.player.pos.y, p.player.pos.z
+    );
 }
 
 /// Advances the active cutscene by `dt`, dispatching sounds/messages and finishing at end.
@@ -1304,6 +1322,7 @@ fn screenshot(
                     &mut r,
                     &pickups,
                 );
+                place_after_cutscene(p, scripts.as_mut());
             }
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
@@ -2017,6 +2036,9 @@ impl ApplicationHandler for App {
                     &mut s.renderer,
                     &self.pickups,
                 );
+                if let Some(p) = self.play.as_mut() {
+                    place_after_cutscene(p, self.scripts.as_mut());
+                }
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
                     s.renderer.update_cast_vertices(&posed_movers(
