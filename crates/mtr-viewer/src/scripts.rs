@@ -1339,6 +1339,7 @@ impl ScriptRuntime {
         println!("scripts: Wilbur died -> respawning at {dest:.2?}");
         self.player_health = self.player_max_health;
         let av = self.host.avatar_handle;
+        self.host.perception_actor_died(av);
         if let Some(a) = self.host.actors.get_mut(&av) {
             a.health = a.max_health;
             a.position = dest;
@@ -2012,6 +2013,7 @@ impl ScriptRuntime {
                         "MunitionImpactActor".into(),
                         Value::Int(id),
                     );
+                    self.host.perception_impact(*target, avatar);
                     if *damage > 0.0 {
                         let mut died = false;
                         let mut hp_now = None;
@@ -2121,6 +2123,7 @@ impl ScriptRuntime {
                             "MunitionImpactActor".into(),
                             Value::Int(id),
                         );
+                        self.host.perception_impact(*target, avatar);
                     }
                     if !particle.is_empty() {
                         self.pending_particles.push(PendingParticle::SpawnEffect {

@@ -88,6 +88,33 @@ pub const AOE_FALLBACK_DAMAGE: f32 = 20.0;
 /// How long an action with no known clip stays in progress, in seconds. Guess.
 pub const DEFAULT_ACTION_SECONDS: f32 = 0.5;
 
+/// Eye-point offsets of `AiPerception` (Wilbur.exe `0x54a640`): six per side, cycled by the
+/// sight scan so that a partly hidden target is found within a few scans.
+const SELF_EYE_OFFSETS: [[f32; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [0.0, 0.1, 0.0],
+    [0.1, 0.0, 0.0],
+    [-0.1, 0.0, 0.0],
+    [0.1, -0.1, 0.0],
+    [-0.1, -0.1, 0.0],
+];
+const TARGET_EYE_OFFSETS: [[f32; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [0.0, 0.4, 0.0],
+    [0.3, 0.0, 0.0],
+    [-0.3, 0.0, 0.0],
+    [0.3, -0.4, 0.0],
+    [-0.3, -0.4, 0.0],
+];
+/// Height above the feet where the eye-point offsets start. The exe adds them to `actor+0xac`,
+/// which we haven't identified. Guess.
+const EYE_HEIGHT: f32 = 0.8;
+
+fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+}
+
 #[derive(Debug, Clone)]
 pub struct AiState {
     pub alert: i32,
@@ -98,10 +125,23 @@ pub struct AiState {
     pub min_aggro_radius: f32,
     pub fov_cos_idle: f32,
     pub fov_cos_alert: f32,
+    /// The actor the perception last spotted (`AiPerception+0x128`); 0 after a reset.
     pub target_handle: u32,
-    pub last_known_pos: Option<[f32; 3]>,
-    pub last_seen_time: f32,
+    /// Whether the target is in sight (`+0x11c`), kept by the per-frame perception update.
     pub in_sight: bool,
+    /// The actor has an `AiPerception` component. We switch it on at the first `Aip*` call.
+    pub has_perception: bool,
+    /// Stimulus A (`+0x12c` time, `+0x144` point): the last sighting.
+    pub sight_stim: Option<(f32, [f32; 3])>,
+    /// Stimulus B (`+0x130`, `+0x150`): heard shots, teammate alerts, `GiveAvatarPosition`,
+    /// `born_knowing`.
+    pub other_stim: Option<(f32, [f32; 3])>,
+    /// Seconds to the next full sight scan (`+0x208`; scans run every 0.1 s).
+    pub scan_timer: f32,
+    /// Which of the six eye-point offsets the next scan uses (`+0x16c`).
+    pub eye_index: usize,
+    /// `AttackForce` target (`+0x218`): scanned instead of Wilbur.
+    pub forced_target: u32,
     pub last_collision_time: f32,
     pub last_enemy_collision_time: f32,
     /// Whether the actor touched Wilbur last frame: contact is counted once when it starts.
@@ -172,16 +212,22 @@ impl Default for AiState {
         Self {
             alert: 0,
             perception_deactive: false,
-            visual_radius_idle: 15.0, // guessed default until AipSetVisualRadius
-            visual_radius_alert: 30.0, // guessed default until AipSetVisualRadius
-            hearing_radius: 10.0,     // guessed default until AipSetHearingRadius
-            min_aggro_radius: 0.0,
-            fov_cos_idle: -0.1,
+            // `AiPerception` defaults (Wilbur.exe `0x54a640`, stored squared there: 800, 1600,
+            // 400, 0.1; both FOV thresholds -1, i.e. all round).
+            visual_radius_idle: 800f32.sqrt(),
+            visual_radius_alert: 40.0,
+            hearing_radius: 20.0,
+            min_aggro_radius: 0.1f32.sqrt(),
+            fov_cos_idle: -1.0,
             fov_cos_alert: -1.0,
             target_handle: 0,
-            last_known_pos: None,
-            last_seen_time: -1000.0,
             in_sight: false,
+            has_perception: false,
+            sight_stim: None,
+            other_stim: None,
+            scan_timer: 0.0,
+            eye_index: 0,
+            forced_target: 0,
             last_collision_time: -1.0,
             last_enemy_collision_time: -1.0,
             touching_enemy: false,
@@ -658,124 +704,394 @@ impl WorldHost {
         h
     }
 
-    fn evaluate_insight(&mut self, caller: u32) -> bool {
-        let av = self.avatar_handle;
-        let Some(me) = self.actors.get(&caller).cloned() else {
-            return false;
+    // ---- AiPerception (Wilbur.exe, R1 K4b) ----
+    //
+    // Each frame (`0x54be00`, skipped while deactivated) a 0.1 s timer runs down; when it
+    // passes 0 a sight scan (`0x54bb90`) runs; between scans a target in sight is re-spotted
+    // at its live position. A sighting (`0x532f60`) is stimulus A and sets alert; heard shots,
+    // teammate alerts and `GiveAvatarPosition` write stimulus B. The target point is the newer
+    // stimulus (A while in sight).
+
+    /// Turns the perception component on for `h` the first time a script uses it. The
+    /// component's init ends with a reset (`0x54a640` → `0x54b440`), which applies
+    /// `born_knowing`.
+    fn ensure_perception(&mut self, h: u32) {
+        if self.actors.get(&h).is_some_and(|a| !a.ai.has_perception) {
+            if let Some(a) = self.actors.get_mut(&h) {
+                a.ai.has_perception = true;
+            }
+            self.perception_reset(h);
+        }
+    }
+
+    /// `0x54b440`: clears the stimuli, target, sight flag, alert, deactivation, timer and
+    /// `AttackForce` target. With the actor parameter `born_knowing` = 1 it then gets stimulus
+    /// B at Wilbur's position.
+    fn perception_reset(&mut self, h: u32) {
+        let now = self.time;
+        let avatar = self.actors.get(&self.avatar_handle).map(|a| a.position);
+        if let Some(a) = self.actors.get_mut(&h) {
+            let ai = &mut a.ai;
+            ai.sight_stim = None;
+            ai.other_stim = None;
+            ai.in_sight = false;
+            ai.target_handle = 0;
+            ai.perception_deactive = false;
+            ai.scan_timer = 0.0;
+            ai.alert = 0;
+            ai.forced_target = 0;
+            let born_knowing = a.params.get("born_knowing").is_some_and(|v| {
+                parse_param_int(v) == 1 || v.as_str().eq_ignore_ascii_case("true")
+            });
+            if born_knowing {
+                a.ai.other_stim = avatar.map(|p| (now, p));
+            }
+        }
+    }
+
+    /// `0x54aa70`: none while deactivated or with no stimulus; stimulus A while the target is
+    /// in sight; else the newer of A and B (B on a tie).
+    fn perceived_point(&self, h: u32) -> Option<[f32; 3]> {
+        let ai = &self.actors.get(&h)?.ai;
+        if ai.perception_deactive {
+            return None;
+        }
+        match (ai.sight_stim, ai.other_stim) {
+            (Some((_, p)), _) if ai.in_sight => Some(p),
+            (Some((ta, pa)), Some((tb, pb))) => Some(if ta > tb { pa } else { pb }),
+            (Some((_, p)), None) | (None, Some((_, p))) => Some(p),
+            (None, None) => None,
+        }
+    }
+
+    /// The newer stimulus time, unless perception is deactivated (`0x54ab10`).
+    fn latest_stimulus_time(&self, h: u32) -> Option<f32> {
+        let ai = &self.actors.get(&h)?.ai;
+        if ai.perception_deactive {
+            return None;
+        }
+        match (ai.sight_stim, ai.other_stim) {
+            (Some((ta, _)), Some((tb, _))) => Some(ta.max(tb)),
+            (Some((t, _)), None) | (None, Some((t, _))) => Some(t),
+            (None, None) => None,
+        }
+    }
+
+    /// The readable body of the sighting routine (`0x532f60`, reached from `0x54ade0`
+    /// through SecuROM): stimulus A at the target's position, target id, sight flag and
+    /// alert. A new sighting without an `AttackForce` target also tells teammates
+    /// (`TeammateAlerted`). The exe skips that when there was "recent contact" within a time
+    /// filled in at run time; we always send it (guess).
+    fn perception_spotted(&mut self, h: u32, target: u32) {
+        let Some(tpos) = self.actors.get(&target).map(|t| t.position) else {
+            return;
         };
-        if me.ai.perception_deactive || me.dead || av == 0 || av == caller {
-            if let Some(a) = self.actors.get_mut(&caller) {
+        let now = self.time;
+        let Some(a) = self.actors.get_mut(&h) else {
+            return;
+        };
+        let newly = !a.ai.in_sight && a.ai.forced_target == 0;
+        a.ai.sight_stim = Some((now, tpos));
+        a.ai.target_handle = target;
+        a.ai.in_sight = true;
+        a.ai.alert = 1;
+        if newly {
+            self.perception_teammate_alerted(h, target);
+        }
+    }
+
+    /// `TeammateAlerted` (`0x54b1c0`): every other perceiving actor that doesn't have the
+    /// target in sight and has the sender within its hearing radius gets stimulus B at the
+    /// target's position.
+    fn perception_teammate_alerted(&mut self, sender: u32, target: u32) {
+        let (Some(spos), Some(tpos)) = (
+            self.actors.get(&sender).map(|a| a.position),
+            self.actors.get(&target).map(|a| a.position),
+        ) else {
+            return;
+        };
+        let now = self.time;
+        let av = self.avatar_handle;
+        for (&h, a) in self.actors.iter_mut() {
+            let ai = &mut a.ai;
+            if h == sender || h == target || !ai.has_perception || a.dead || ai.in_sight {
+                continue;
+            }
+            if sender == av || sender == ai.forced_target {
+                continue;
+            }
+            let d2 = dist_sq(a.position, spos);
+            if d2 <= ai.hearing_radius * ai.hearing_radius {
+                ai.other_stim = Some((now, tpos));
+            }
+        }
+    }
+
+    /// The sight scan (`0x54bb90`).
+    fn perception_scan(&mut self, h: u32) {
+        let Some(me) = self.actors.get(&h) else {
+            return;
+        };
+        let cand = if me.ai.forced_target != 0 {
+            me.ai.forced_target
+        } else {
+            // The exe picks the candidate through SecuROM (`0x54acc0`); Wilbur is our guess.
+            self.avatar_handle
+        };
+        let lost = |host: &mut Self| {
+            if let Some(a) = host.actors.get_mut(&h) {
                 a.ai.in_sight = false;
             }
-            return false;
-        }
-        let Some(tgt) = self.actors.get(&av) else {
-            return false;
         };
-        let dx = tgt.position[0] - me.position[0];
-        let dy = tgt.position[1] - me.position[1];
-        let dz = tgt.position[2] - me.position[2];
-        let dist_sq = dx * dx + dy * dy + dz * dz;
-        let radius = if me.ai.alert > 0 {
+        let Some(t) = self
+            .actors
+            .get(&cand)
+            .filter(|t| cand != h && !t.dead && t.health > 0.0)
+        else {
+            return lost(self);
+        };
+        let d = [
+            t.position[0] - me.position[0],
+            t.position[1] - me.position[1],
+            t.position[2] - me.position[2],
+        ];
+        let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let alert = me.ai.alert != 0;
+        let r = if alert {
             me.ai.visual_radius_alert
         } else {
             me.ai.visual_radius_idle
         };
-        if dist_sq > radius * radius {
-            if let Some(a) = self.actors.get_mut(&caller) {
-                a.ai.in_sight = false;
-            }
-            return false;
+        if d2 > r * r {
+            return lost(self);
         }
-        let dist_xz = (dx * dx + dz * dz).sqrt();
-        let fov_cos = if me.ai.alert > 0 {
+        if d2 < me.ai.min_aggro_radius * me.ai.min_aggro_radius {
+            // Inside the min-aggro radius: seen with no FOV or line-of-sight test.
+            return self.perception_spotted(h, cand);
+        }
+        let len = d2.sqrt();
+        // View direction: the actor's forward axis (`0x54b6d0`; a view override or a head
+        // component would replace it).
+        let dot = if len > 1e-6 {
+            (d[0] * me.facing[0] + d[1] * me.facing[1] + d[2] * me.facing[2]) / len
+        } else {
+            1.0
+        };
+        let fov = if alert {
             me.ai.fov_cos_alert
         } else {
             me.ai.fov_cos_idle
         };
-        if dist_sq > me.ai.min_aggro_radius * me.ai.min_aggro_radius
-            && fov_cos > -0.99
-            && dist_xz > 1e-4
-        {
-            let fxz = (me.facing[0] * me.facing[0] + me.facing[2] * me.facing[2]).sqrt();
-            if fxz > 1e-4 {
-                let dot = (dx * me.facing[0] + dz * me.facing[2]) / (dist_xz * fxz);
-                if dot < fov_cos {
-                    if let Some(a) = self.actors.get_mut(&caller) {
-                        a.ai.in_sight = false;
-                    }
-                    return false;
+        if dot < fov {
+            return lost(self);
+        }
+        // Eye points: base + one of six fixed offsets, the index stepping while the target is
+        // not in sight (`0x54af40` target, `0x54aeb0` self). The base is `actor+0xac`, not
+        // identified; we use the feet plus EYE_HEIGHT (guess).
+        let mut idx = me.ai.eye_index;
+        let in_sight = me.ai.in_sight;
+        if !in_sight {
+            idx = (idx + 1) % 6;
+        }
+        let to_off = TARGET_EYE_OFFSETS[idx];
+        if !in_sight {
+            idx = (idx + 1) % 6;
+        }
+        let from_off = SELF_EYE_OFFSETS[idx];
+        let from = [
+            me.position[0] + from_off[0],
+            me.position[1] + EYE_HEIGHT + from_off[1],
+            me.position[2] + from_off[2],
+        ];
+        let to = [
+            t.position[0] + to_off[0],
+            t.position[1] + EYE_HEIGHT + to_off[1],
+            t.position[2] + to_off[2],
+        ];
+        if let Some(a) = self.actors.get_mut(&h) {
+            a.ai.eye_index = idx;
+        }
+        if self.check_los(from, to) {
+            self.perception_spotted(h, cand);
+        } else {
+            lost(self);
+        }
+    }
+
+    /// The per-frame perception update (`0x54be00`) for every perceiving actor.
+    fn perception_update(&mut self, dt: f32) {
+        let handles: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.ai.has_perception && !a.dead)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in handles {
+            let Some(ai) = self.actors.get(&h).map(|a| a.ai.clone()) else {
+                continue;
+            };
+            // `ActorDied`/`ManDown` from the current target reset the perception (`0x54abc0`);
+            // we check for a dead target here instead of listening for the message.
+            if ai.target_handle != 0
+                && self
+                    .actors
+                    .get(&ai.target_handle)
+                    .is_some_and(|t| t.dead || t.health <= 0.0)
+            {
+                self.perception_reset(h);
+                continue;
+            }
+            if ai.perception_deactive {
+                continue;
+            }
+            let timer = ai.scan_timer - dt;
+            if timer < 0.0 {
+                self.perception_scan(h);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.scan_timer = 0.1;
+                }
+            } else {
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.ai.scan_timer = timer;
+                }
+                if ai.in_sight && ai.target_handle != 0 {
+                    self.perception_spotted(h, ai.target_handle);
                 }
             }
         }
-        let eye_from = [me.position[0], me.position[1] + 0.8, me.position[2]];
-        let eye_to = [tgt.position[0], tgt.position[1] + 0.8, tgt.position[2]];
-        let los = self.check_los(eye_from, eye_to);
-        let tgt_pos = tgt.position;
-        if let Some(a) = self.actors.get_mut(&caller) {
-            a.ai.in_sight = los;
-            if los {
-                a.ai.target_handle = av;
-                a.ai.last_known_pos = Some(tgt_pos);
-                a.ai.last_seen_time = self.time;
+    }
+
+    /// Wilbur fired a munition (`MunitionFired`, `0x54b020`): perceiving actors that don't have
+    /// him in sight and have him within hearing radius get stimulus B at his position.
+    pub fn perception_munition_fired(&mut self, shooter: u32) {
+        let Some(spos) = self.actors.get(&shooter).map(|a| a.position) else {
+            return;
+        };
+        let now = self.time;
+        let av = self.avatar_handle;
+        for (&h, a) in self.actors.iter_mut() {
+            let ai = &mut a.ai;
+            if h == shooter || !ai.has_perception || a.dead || ai.in_sight {
+                continue;
+            }
+            if shooter != av && shooter != ai.forced_target {
+                continue;
+            }
+            if dist_sq(a.position, spos) <= ai.hearing_radius * ai.hearing_radius {
+                ai.other_stim = Some((now, spos));
             }
         }
-        los
     }
 
-    fn ai_target_pos(&self, caller: u32) -> Option<[f32; 3]> {
-        let me = self.actors.get(&caller)?;
-        let h = if me.ai.target_handle != 0 {
-            me.ai.target_handle
-        } else {
-            self.avatar_handle
+    /// `MunitionImpactActor`/`MunitionImpactBlocked` reached `target` (`0x54b110`): a shot
+    /// from Wilbur makes it spot him, wherever he is.
+    pub fn perception_impact(&mut self, target: u32, shooter: u32) {
+        let Some(ai) = self
+            .actors
+            .get(&target)
+            .filter(|a| a.ai.has_perception && !a.dead)
+            .map(|a| a.ai.clone())
+        else {
+            return;
         };
-        if me.ai.in_sight {
-            self.actors.get(&h).map(|t| t.position)
-        } else {
-            me.ai
-                .last_known_pos
-                .or_else(|| self.actors.get(&h).map(|t| t.position))
+        if ai.in_sight && ai.target_handle == shooter {
+            return;
+        }
+        if shooter != self.avatar_handle && shooter != ai.forced_target {
+            return;
+        }
+        if target != shooter {
+            self.perception_spotted(target, shooter);
         }
     }
 
-    /// `AiPerception`'s target point (Wilbur.exe `0x54aa70`, R1 K4b): none while perception is
-    /// deactivated or nothing was perceived since `AipReset`; else the latest stimulus point.
-    /// Our only stimulus is a sighting by `AipInsight` (that the exe's stimulus A is sight is a
-    /// guess); while the target is in sight the stimulus is its live position.
-    fn perceived_point(&self, caller: u32) -> Option<[f32; 3]> {
-        let me = self.actors.get(&caller)?;
-        if me.ai.perception_deactive {
-            return None;
+    /// `ActorDied`/`ManDown` (`0x54abc0`): perceiving actors whose spotted target is `actor`
+    /// reset (so alert drops to 0). That the engine sends `ActorDied` when Wilbur dies is our
+    /// reading of the message name.
+    pub fn perception_actor_died(&mut self, actor: u32) {
+        let watchers: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.ai.has_perception && a.ai.target_handle == actor)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in watchers {
+            self.perception_reset(h);
         }
-        let last = me.ai.last_known_pos?;
-        if me.ai.in_sight {
-            let h = me.ai.target_handle;
-            if let Some(t) = self.actors.get(&h) {
-                return Some(t.position);
+    }
+
+    /// Messages the perception component subscribes to (`0x54a640`).
+    fn perception_message(&mut self, target: Option<u32>, msg: &str, data: &Value) {
+        let receivers: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|(&h, a)| target.is_none_or(|t| t == h) && a.ai.has_perception && !a.dead)
+            .map(|(&h, _)| h)
+            .collect();
+        let av = self.avatar_handle;
+        for h in receivers {
+            match msg {
+                "SuspendPerception" => {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.in_sight = false;
+                        a.ai.perception_deactive = true;
+                    }
+                }
+                "ResumePerception" => {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.perception_deactive = false;
+                    }
+                }
+                "AttackCease" => {
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.forced_target = 0;
+                        a.ai.in_sight = false;
+                    }
+                }
+                "GiveAvatarPosition" => {
+                    // `0x54b280`: stimulus B at Wilbur, then a sighting of him.
+                    let Some(apos) = self.actors.get(&av).map(|a| a.position) else {
+                        continue;
+                    };
+                    if self.actors.get(&h).is_some_and(|a| a.ai.in_sight) {
+                        continue;
+                    }
+                    let now = self.time;
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.other_stim = Some((now, apos));
+                    }
+                    self.perception_spotted(h, av);
+                }
+                "AttackForce" => {
+                    // `0x54b3a0`: the data names the actor to attack; it becomes the scan
+                    // candidate and is spotted. The exe also checks the actor's class
+                    // (`0x719368` mask), which we skip.
+                    let name = data.as_str();
+                    let Some(t) = self
+                        .actors
+                        .iter()
+                        .find(|(_, a)| a.name.eq_ignore_ascii_case(&name))
+                        .map(|(&th, _)| th)
+                    else {
+                        continue;
+                    };
+                    if let Some(a) = self.actors.get_mut(&h) {
+                        a.ai.forced_target = t;
+                        a.ai.in_sight = false;
+                    }
+                    self.perception_spotted(h, t);
+                }
+                _ => {}
             }
         }
-        Some(last)
-    }
-
-    fn ai_target_distance_sq(&self, caller: u32) -> f32 {
-        let Some(me) = self.actors.get(&caller) else {
-            return 1e9;
-        };
-        let Some(tp) = self.ai_target_pos(caller) else {
-            return 1e9;
-        };
-        let dx = tp[0] - me.position[0];
-        let dy = tp[1] - me.position[1];
-        let dz = tp[2] - me.position[2];
-        dx * dx + dy * dy + dz * dz
     }
 
     fn ai_last_known_dot(&self, caller: u32) -> f32 {
+        // `AipGetLastKnownDot` runs through SecuROM; we use the target point (guess).
         let Some(me) = self.actors.get(&caller) else {
             return 1.0;
         };
-        let Some(tp) = self.ai_target_pos(caller) else {
+        let Some(tp) = self.perceived_point(caller) else {
             return 1.0;
         };
         let dx = tp[0] - me.position[0];
@@ -807,16 +1123,6 @@ impl WorldHost {
         if let Some(a) = self.actors.get_mut(&actor) {
             a.motion_ends_at = Some(a.action_start_time + seconds.max(0.1));
         }
-    }
-
-    fn ai_heading_to(&self, caller: u32) -> f32 {
-        let Some(me) = self.actors.get(&caller) else {
-            return 0.0;
-        };
-        let Some(tp) = self.ai_target_pos(caller) else {
-            return 0.0;
-        };
-        (tp[0] - me.position[0]).atan2(tp[2] - me.position[2])
     }
 
     pub fn record_munition_impact(&mut self, impact: MunitionImpact) -> i32 {
@@ -1382,6 +1688,7 @@ impl WorldHost {
         }
         let pre_positions: BTreeMap<u32, [f32; 3]> =
             self.actors.iter().map(|(&h, a)| (h, a.position)).collect();
+        self.perception_update(dt);
         // `AiBodyControl` turning (Wilbur.exe, R1 K4b). Explicit commands: `AibTurnAtSpeed`
         // spins, `AibTurnToPoint` faces a point at the ground controller's max turn speed. With
         // no command, an active body (`AibSetDeactive(0)`) faces its perception target while
@@ -1799,10 +2106,17 @@ impl WorldHost {
         let pending = std::mem::take(&mut self.pending_actions);
         for action in &pending {
             match action {
-                HostAction::SendToActor { target, msg, .. } => {
-                    self.component_message(Some(*target), msg)
+                HostAction::SendToActor {
+                    target, msg, data, ..
+                } => {
+                    self.component_message(Some(*target), msg);
+                    self.perception_message(Some(*target), msg, data);
                 }
-                HostAction::SendToAll { msg, .. } => self.component_message(None, msg),
+                HostAction::SendToAll { msg, data, .. } => {
+                    self.component_message(None, msg);
+                    self.perception_message(None, msg, data);
+                }
+                HostAction::ActorDied { actor } => self.perception_actor_died(*actor),
                 _ => {}
             }
         }
@@ -1909,6 +2223,9 @@ impl Host for WorldHost {
             if let Some(a) = self.actors.get_mut(&caller) {
                 a.ai.has_body = true;
             }
+        }
+        if name.starts_with("Aip") {
+            self.ensure_perception(caller);
         }
         let out = match name {
             "GameTime" => {
@@ -3539,43 +3856,49 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 Vec::new()
             }
+            // Perception natives (Wilbur.exe, R1 K4b): setters write the `AiPerception` fields
+            // (radii are stored squared there); getters read the state kept by
+            // `perception_update`.
             "AipSetAlert" => {
+                // `0x536cf0`: alert = (x != 0).
                 self.record_call(name, ImplKind::Real);
                 let alert = args.first().map(Value::as_i32).unwrap_or(0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.alert = alert;
+                    a.ai.alert = i32::from(alert != 0);
                 }
                 Vec::new()
             }
             "AipSetVisualRadius" => {
+                // `0x536ba0`: (idle, alert).
                 self.record_call(name, ImplKind::Real);
-                let idle = args.first().map(Value::as_f32).unwrap_or(15.0).max(0.0);
-                let alert = args.get(1).map(Value::as_f32).unwrap_or(idle).max(idle);
+                let idle = args.first().map(Value::as_f32).unwrap_or(0.0);
+                let alert = args.get(1).map(Value::as_f32).unwrap_or(idle);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.visual_radius_idle = idle;
-                    a.ai.visual_radius_alert = alert;
+                    a.ai.visual_radius_idle = idle.abs();
+                    a.ai.visual_radius_alert = alert.abs();
                 }
                 Vec::new()
             }
             "AipSetHearingRadius" => {
                 self.record_call(name, ImplKind::Real);
-                let r = args.first().map(Value::as_f32).unwrap_or(10.0).max(0.0);
+                let r = args.first().map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.hearing_radius = r;
+                    a.ai.hearing_radius = r.abs();
                 }
                 Vec::new()
             }
             "AipSetMinAggroRadius" => {
                 self.record_call(name, ImplKind::Real);
-                let r = args.first().map(Value::as_f32).unwrap_or(0.0).max(0.0);
+                let r = args.first().map(Value::as_f32).unwrap_or(0.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.min_aggro_radius = r;
+                    a.ai.min_aggro_radius = r.abs();
                 }
                 Vec::new()
             }
             "AipSetFov" => {
+                // `0x536cb0` → `0x54a370`: (idle, alert) dot thresholds, stored as given.
                 self.record_call(name, ImplKind::Real);
-                let idle = args.first().map(Value::as_f32).unwrap_or(-0.1);
+                let idle = args.first().map(Value::as_f32).unwrap_or(-1.0);
                 let alert = args.get(1).map(Value::as_f32).unwrap_or(-1.0);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.ai.fov_cos_idle = idle;
@@ -3584,45 +3907,45 @@ impl Host for WorldHost {
                 Vec::new()
             }
             "AipSetDeactive" => {
+                // `0x536d20`: the flag only; the update and target point honour it.
                 self.record_call(name, ImplKind::Real);
                 let deactive = args.first().is_some_and(Value::as_bool);
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.ai.perception_deactive = deactive;
-                    if deactive {
-                        a.ai.in_sight = false;
-                    }
                 }
                 Vec::new()
             }
             "AipReset" => {
                 self.record_call(name, ImplKind::Real);
-                if let Some(a) = self.actors.get_mut(&caller) {
-                    a.ai.alert = 0;
-                    a.ai.target_handle = 0;
-                    a.ai.last_known_pos = None;
-                    a.ai.last_seen_time = -1000.0;
-                    a.ai.in_sight = false;
-                }
+                self.perception_reset(caller);
                 Vec::new()
             }
             "AipInsight" => {
+                // `0x536b20`: the sight flag, 0 while deactivated. It computes nothing.
                 self.record_call(name, ImplKind::Real);
-                let seen = self.evaluate_insight(caller);
+                let seen = self
+                    .actors
+                    .get(&caller)
+                    .is_some_and(|a| a.ai.in_sight && !a.ai.perception_deactive);
                 vec![Value::Int(i32::from(seen))]
             }
             "AipDistanceSqrd" => {
+                // `0x536c70` → `0x54ad30`: 3D distance² to the target point, else 10000.
                 self.record_call(name, ImplKind::Real);
-                let d2 = self.ai_target_distance_sq(caller);
+                let d2 = match (self.perceived_point(caller), self.actors.get(&caller)) {
+                    (Some(p), Some(a)) => dist_sq(p, a.position),
+                    _ => 10000.0,
+                };
                 vec![Value::Float(d2)]
             }
             "AipGetTargetPosition" => {
+                // `0x53c470`: the target point, or (0, 0, 0) when there is none.
                 self.record_call(name, ImplKind::Real);
-                // Wilbur.exe `0x53c470`: the perception target point, or (0, 0, 0) when there
-                // is none (R1 K4b).
                 let p = self.perceived_point(caller).unwrap_or([0.0; 3]);
                 vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
             }
             "AipTargetHandle" => {
+                // `0x53a280`: the spotted actor (`+0x128`).
                 self.record_call(name, ImplKind::Real);
                 let h = self
                     .actors
@@ -3637,22 +3960,26 @@ impl Host for WorldHost {
                 vec![Value::Float(dot)]
             }
             "AipGetRecentContact" => {
+                // `0x536d50` → `0x54ab10`: the newer stimulus is at most `t` seconds old.
                 self.record_call(name, ImplKind::Real);
                 let max_age = args.first().map(Value::as_f32).unwrap_or(0.0);
-                let recent = self.actors.get(&caller).is_some_and(|a| {
-                    a.ai.last_seen_time >= 0.0 && (self.time - a.ai.last_seen_time) <= max_age
-                });
+                let recent = self
+                    .latest_stimulus_time(caller)
+                    .is_some_and(|t| self.time - t <= max_age);
                 vec![Value::Int(i32::from(recent))]
             }
             "AipGetHeadingTo" => {
+                // `0x536df0` → `0x54afd0`: atan2(dx, dz) to the target point, else 0.
                 self.record_call(name, ImplKind::Real);
-                let yaw = self.ai_heading_to(caller);
+                let yaw = match (self.perceived_point(caller), self.actors.get(&caller)) {
+                    (Some(p), Some(a)) => (p[0] - a.position[0]).atan2(p[2] - a.position[2]),
+                    _ => 0.0,
+                };
                 vec![Value::Float(yaw)]
             }
             "AipGetAtLeastOneStimulis" => {
+                // `0x54a300`: there is a target point.
                 self.record_call(name, ImplKind::Real);
-                // Wilbur.exe `0x54a300` (R1 K4b): something was perceived since `AipReset`
-                // (one of the two stimulus times is set) and perception is not deactivated.
                 let stim = self.perceived_point(caller).is_some();
                 vec![Value::Int(i32::from(stim))]
             }
@@ -6263,11 +6590,25 @@ mod tests {
         )
         .unwrap();
 
-        // Clear LOS, inside radius & FOV -> AipInsight = 1.
-        let r = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+        // Wilbur.exe: AipInsight reads the flag the per-frame scan (every 0.1 s) keeps.
+        let insight = |host: &mut WorldHost| {
+            host.call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+                .unwrap()[0]
+                .as_i32()
+        };
+        let set_alert = |host: &mut WorldHost, v: i32| {
+            host.call_native(
+                2,
+                "AipSetAlert",
+                &[Value::Int(v)],
+                &signature("AipSetAlert", -1),
+            )
             .unwrap();
-        assert_eq!(r[0].as_i32(), 1);
+        };
+        // Clear LOS, inside radius & FOV -> seen after the next scan; a sighting sets alert.
+        host.advance(0.05);
+        assert_eq!(insight(&mut host), 1);
+        assert_eq!(host.actors[&2].ai.alert, 1);
         assert_eq!(
             host.call_native(2, "AipTargetHandle", &[], &signature("AipTargetHandle", 1))
                 .unwrap()[0]
@@ -6275,13 +6616,10 @@ mod tests {
             1
         );
 
-        // Wall at z = 5.0 blocks LOS -> AipInsight = 0.
+        // Wall at z = 5.0 blocks LOS -> lost at the next scan.
         host.set_los_checker(|from, to| !(from[2] < 5.0 && to[2] > 5.0));
-        let blocked = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
-            .unwrap();
-        assert_eq!(blocked[0].as_i32(), 0);
-        // Recent contact still true within 20s!
+        host.advance(0.15);
+        assert_eq!(insight(&mut host), 0);
         let recent = host
             .call_native(
                 2,
@@ -6291,21 +6629,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recent[0].as_i32(), 1);
+        let d2 = host
+            .call_native(2, "AipDistanceSqrd", &[], &signature("AipDistanceSqrd", 1))
+            .unwrap();
+        assert_eq!(d2[0].as_f32(), 100.0, "distance to the last sighting");
 
-        // Clear LOS, but move Wilbur behind ant (z = -5.0) -> outside FOV 0.5 -> 0.
+        // Idle again, clear LOS, Wilbur behind the ant (z = -5.0) -> outside FOV 0.5 -> 0.
+        set_alert(&mut host, 0);
         host.set_los_checker(|_, _| true);
         host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, -5.0];
-        let behind = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
-            .unwrap();
-        assert_eq!(behind[0].as_i32(), 0);
+        host.advance(0.15);
+        assert_eq!(insight(&mut host), 0);
 
-        // Move Wilbur out of visual radius (z = 25.0) -> 0.
+        // Out of the idle radius (z = 25.0) -> 0.
         host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, 25.0];
-        let far = host
-            .call_native(2, "AipInsight", &[], &signature("AipInsight", 1))
+        host.advance(0.15);
+        assert_eq!(insight(&mut host), 0);
+
+        // Wilbur fires within the hearing radius (default 20) -> stimulus B at him.
+        host.actors.get_mut(&1).unwrap().position = [0.0, 0.0, -12.0];
+        host.perception_munition_fired(1);
+        let p = host
+            .call_native(
+                2,
+                "AipGetTargetPosition",
+                &[],
+                &signature("AipGetTargetPosition", 3),
+            )
             .unwrap();
-        assert_eq!(far[0].as_i32(), 0);
+        assert_eq!(p[2].as_f32(), -12.0);
+
+        // AipReset clears everything.
+        host.call_native(2, "AipReset", &[], &signature("AipReset", 0))
+            .unwrap();
+        let stim = host
+            .call_native(
+                2,
+                "AipGetAtLeastOneStimulis",
+                &[],
+                &signature("AipGetAtLeastOneStimulis", 1),
+            )
+            .unwrap();
+        assert_eq!(stim[0].as_i32(), 0);
     }
 
     #[test]
@@ -6415,10 +6780,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pos, vec![Value::Float(0.0); 3], "no stimulus: (0, 0, 0)");
+        // Perception starts with the first Aip call; the next frame's scan sees Wilbur.
         let seen = host
             .call_native(2, "AipInsight", &[], &signature("AipInsight", 0))
             .unwrap();
-        assert_eq!(seen, vec![Value::Int(1)]);
+        assert_eq!(seen, vec![Value::Int(0)], "no scan yet");
         let args = [Value::Handle(2), Value::Float(5.0)];
         host.call_native(
             2,

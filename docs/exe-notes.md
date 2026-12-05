@@ -341,21 +341,90 @@ Update (slot 13, `0x5496d0`) runs only while active and calls `0x549640(dt)`:
 So an active body faces its target only while it stands still; a moving actor faces where it
 moves because `MoveToPoint` itself turns it (step 5 above).
 
-### AiPerception 🔍
+### AiPerception ✅ (except the parts behind SecuROM, marked)
 
-Component `"AiPerception"` (`GetName` `0x54ac20`; reset `0x54b440` clears `+0x12c`, `+0x130`
-and `+0x204`). It keeps two stimuli, each a game time and a point:
+Component `"AiPerception"` (`GetName` `0x54ac20`, vtable `0x6c5c18`). Init `0x54a640`
+subscribes to 11 messages and ends with a reset.
 
-| Stimulus | Time | Point | Written by |
+**Fields and defaults** (radii are stored squared by the setters):
+
+| Field | Meaning | Default | Set by |
 |---|---|---|---|
-| A | `+0x12c` | `+0x144` | `0x532f50`, SecuROM-obfuscated; not read. Sight is a guess. Flag `+0x11c` forces A. |
-| B | `+0x130` | `+0x150` | With game time `[0x6ffcc0]`: `0x54b280` (the avatar's position), `0x54aa20(actor)`, `0x54a340(point, time)`. Which events call them is not traced. |
+| `+0x118` | alert | 0 | `AipSetAlert(x)` (`x != 0`); a sighting sets 1 |
+| `+0x11c` | target in sight | 0 | the sighting routine; scans clear it |
+| `+0x128` | spotted actor id | 0 | the sighting routine; `AipTargetHandle` |
+| `+0x12c`/`+0x144` | stimulus A: time, point | – | the sighting routine (sight) |
+| `+0x130`/`+0x150` | stimulus B: time, point | – | heard shots, teammate alerts, `GiveAvatarPosition`, `born_knowing` |
+| `+0x134`/`+0x138` | visual radius² idle / alert | 800 / 1600 (28.3 m / 40 m) | `AipSetVisualRadius(idle, alert)` |
+| `+0x13c` | hearing radius² | 400 (20 m) | `AipSetHearingRadius` |
+| `+0x140` | min-aggro radius² | 0.1 (0.32 m) | `AipSetMinAggroRadius` |
+| `+0x15c`/`+0x160` | FOV dot threshold idle / alert | −1 / −1 | `AipSetFov(idle, alert)`, stored as given |
+| `+0x168`/`+0x16c` | eye-point count (6) / index | | |
+| `+0x170`, `+0x1b8` | six eye offsets for self / target | self ±0.1, target ±0.3 x, +0.4/−0.4 y | constants |
+| `+0x204` | deactivated | 0 | `AipSetDeactive`, `SuspendPerception`/`ResumePerception` |
+| `+0x208` | scan timer | | |
+| `+0x20c` | view-direction override | | `AipSetViewDirOverride` |
+| `+0x218` | `AttackForce` target | 0 | `AttackForce`, `AttackCease` |
 
-`+0x204` is the `AipSetDeactive` flag (`0x536d20`: `arg != 0`).
-- Target point `0x54aa70`: none if both times are 0 or perception is deactivated; else the
-  point of the more recent stimulus.
-- `AipGetTargetPosition()` (`0x53c470`): that point, or (0, 0, 0) when there is none.
-- `AipGetAtLeastOneStimulis()`: whether there is one.
+**Per frame** (`0x54be00`, skipped while deactivated): the timer runs down; when it goes
+below 0 a sight scan runs and the timer is set to 0.1 s. Between scans, a target in sight is
+re-spotted at its live position.
+
+**Sight scan** (`0x54bb90`):
+1. Candidate: chosen through SecuROM (`0x54acc0`); presumably Wilbur, or the `AttackForce`
+   target.
+2. A dead candidate is not seen.
+3. Not seen if its 3D distance² is more than the idle or alert radius².
+4. Inside the min-aggro radius it is seen with no other test.
+5. Else `dot(normalised d, view dir) ≥` the idle or alert FOV threshold. The view direction
+   is the override, else a head component's, else the actor's forward axis.
+6. Then a line-of-sight ray between two eye points. Each is a base (`actor+0xac`) plus one of
+   the six offsets; the index steps on every scan while nothing is in sight, so a partly
+   hidden target is tried from several points.
+
+**Sighting** (`0x54ade0` jumps through SecuROM; its body at `0x532f60` is readable):
+- stimulus A = the target's position, now;
+- target id stored;
+- on a new sighting, unless an `AttackForce` target is set, it broadcasts
+  `TeammateAlerted(target, sender = self)`. It skips that if there was recent contact within
+  a time the exe fills in at run time (the static value is 0);
+- in sight = 1, alert = 1.
+
+**Messages** (handler records at `0x6c5b64`, in the same order as the subscriptions):
+
+| Message | Handler | Effect |
+|---|---|---|
+| `MunitionFired` | `0x54b020` | Not in sight, shooter is Wilbur or the forced target, distance² ≤ hearing² → stimulus B at the shooter |
+| `MunitionImpactActor`, `MunitionImpactBlocked` | `0x54b110` | Shooter is Wilbur or the forced target → a sighting of the shooter |
+| `TeammateAlerted` | `0x54b1c0` | Not in sight; sender isn't Wilbur, the forced target or self; sender within hearing radius → stimulus B at the alerted-about actor |
+| `ActorDied`, `ManDown` | `0x54abc0` | Sender is the spotted actor → reset |
+| `GiveAvatarPosition` | `0x54b280` | Not in sight → stimulus B at Wilbur, then a sighting of Wilbur |
+| `SuspendPerception` / `ResumePerception` | `0x54a3b0` / `0x54a3d0` | In sight = 0 and deactivated = 1 / deactivated = 0 |
+| `AttackForce(name)` | `0x54b3a0` | Actor named by the data (with a class check) becomes the forced target; in sight = 0; a sighting of it |
+| `AttackCease` | `0x54abe0` | Forced target = 0, in sight = 0 |
+
+The `.AP` files send `GiveAvatarPosition` (3 levels), `AttackForce` (2) and
+`SuspendPerception` (1); `ManDown` is common.
+
+**Reset** (`0x54b440`; also `AipReset`): clears everything above, including alert,
+deactivation and the forced target. If the actor's parameter `born_knowing` is 1, Wilbur's
+position then becomes stimulus B.
+
+**Natives:**
+
+| Native | Handler | What it does |
+|---|---|---|
+| `AipInsight` | `0x536b20` | The in-sight flag, 0 while deactivated. It computes nothing. |
+| `AipTargetHandle` | `0x53a280` | The spotted actor id. |
+| `AipGetTargetPosition` | `0x53c470` | The target point (`0x54aa70`), or (0, 0, 0) when there is none. |
+| `AipDistanceSqrd` | `0x54ad30` | 3D distance² to the target point; 10000 when there is none. |
+| `AipGetHeadingTo` | `0x54afd0` | atan2(dx, dz) to the target point; 0 when there is none. |
+| `AipGetRecentContact(t)` | `0x54ab10` | The newer stimulus is at most `t` s old (and not deactivated). |
+| `AipGetAtLeastOneStimulis` | `0x54a300` | There is a target point. |
+| `AipIsActorVisible`, `AipGetLastKnownDot` | – | Through SecuROM. |
+
+Target point (`0x54aa70`): none while deactivated or with no stimulus; stimulus A while in
+sight; else the newer of A and B (B on a tie).
 
 ### Applied to our VM (branch `ai/R2-vm-from-exe`)
 - `MoveToPoint`: horizontal direction, clamp to max forward speed (default 5), 4·d² slowdown
@@ -379,7 +448,7 @@ and `+0x204`). It keeps two stimuli, each a game time and a point:
   - `AipGetTargetPosition` gives (0, 0, 0) and `AipGetAtLeastOneStimulis` 0 until something
     is perceived after `AipReset`, or while perception is deactivated. Before, they fell back
     to the avatar's or the actor's own position, and a sighting counted for 2 s.
-  - Our only stimulus is still a sighting by `AipInsight`. Stimulus B is not modelled.
+  - Our only stimulus was still a sighting by `AipInsight` (replaced in the third round).
   - Checks:
     - 194 tests; clippy and every scan unchanged; `mtr vm` 0 faults.
     - Player traces on 5 levels match main.
@@ -389,7 +458,38 @@ and `+0x204`). It keeps two stimuli, each a game time and a point:
     - Without the `MoveToPoint` turn, the hoplight's melee swings missed: our old always-on
       body turn had been standing in for it.
 
+- Third round (perception):
+  - Perception now runs every frame for actors whose script uses an `Aip*` native: a scan
+    every 0.1 s, live re-spotting while in sight, alert set by a sighting, the exe's defaults.
+    Min-aggro sightings skip the FOV and line-of-sight tests. The FOV test is 3D. The eye
+    points cycle through the six offsets.
+  - `AipInsight`, `AipDistanceSqrd`, `AipGetHeadingTo`, `AipGetRecentContact`,
+    `AipTargetHandle`, `AipReset` and `born_knowing` now follow the exe. Before, `AipInsight`
+    computed sight on call, and the distance and heading fell back to Wilbur's live position.
+  - Hearing Wilbur's shots, being hit by him, teammate alerts, `GiveAvatarPosition`,
+    `Suspend`/`ResumePerception`, `AttackForce`/`AttackCease`, and resetting when the
+    spotted actor dies.
+  - Still guessed:
+    - the scan candidate (Wilbur);
+    - the eye base (feet + 0.8 m);
+    - teammate alerts are always broadcast (the "recent contact" window is filled in at run
+      time);
+    - `ActorDied` being sent when Wilbur dies;
+    - `AttackForce`'s class check is skipped.
+  - Checks:
+    - 194 tests; clippy and every scan unchanged; `mtr vm` counts identical per level.
+    - Player traces on 5 levels match main.
+    - Ant fight and ant spin: same hits and actions.
+    - An oldtown sniper ant now notices Wilbur and loops on the unimplemented
+      `SniperAntIsAtHoverPoint`.
+    - Hoplight runs: same hits on Wilbur and same respawn. They end in "Combat Idle" when
+      Wilbur is out of view (fallen off the ledge, or respawned 200 m away). Before, the old
+      code always knew his live position.
+  - Viewer quirk: after a respawn the host still has Wilbur's old position for one frame,
+    so a nearby AI can re-spot him there.
+
 ### Still to do in K4b
-- Stimulus A (behind SecuROM) and the callers of stimulus B (hits? noise?).
+- The scan candidate and the sighting entry (`0x54acc0`, `0x54ade0`), both behind SecuROM.
+- What `actor+0xac` is (the eye-point base).
 - The look channel (`0x549240`, head turning) and the `AibTurnToPoint` part in SecuROM.
 - Camera/cutscene code and the open format questions.

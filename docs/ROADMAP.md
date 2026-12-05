@@ -441,11 +441,12 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
       and turning (turn units are rad/s).
     - `AiBodyControl` read: auto-facing while standing, `AibTurnToPoint`/`AtSpeed`/
       `StopTurning`.
-    - `AiPerception` stimulus fields, target point and `AipGetAtLeastOneStimulis` read.
+    - `AiPerception` read in full except two SecuROM entry points: the sight scan, the
+      sighting routine, all 11 message handlers, reset, defaults and the `Aip*` natives.
     - `AnimFrame` read.
     - All of the above applied to the VM.
 - **Next (K4b):**
-  - Perception stimulus A (behind SecuROM) and who sets stimulus B.
+  - The eye-point base `actor+0xac`.
   - The head-look channel.
   - Camera/cutscene code.
 

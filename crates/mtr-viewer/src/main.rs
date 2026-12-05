@@ -1220,6 +1220,9 @@ fn screenshot(
                     .as_ref()
                     .is_some_and(|s| s.host.game_state.cball_upgraded);
                 combat.fire_aimed(fire, owner, upgraded, &targets, &p.world, p.player.target_locked);
+                if let Some(s) = scripts.as_mut() {
+                    s.host.perception_munition_fired(owner);
+                }
             }
             if let Some(s) = scripts.as_mut() {
                 s.drain_ai_attacks(&mut combat);
@@ -2015,6 +2018,9 @@ impl ApplicationHandler for App {
                                 &p.world,
                                 p.player.target_locked,
                             );
+                            if let Some(sc) = self.scripts.as_mut() {
+                                sc.host.perception_munition_fired(owner);
+                            }
                         }
                         if let Some(sc) = self.scripts.as_mut() {
                             sc.drain_ai_attacks(&mut self.combat);

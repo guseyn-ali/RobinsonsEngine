@@ -150,8 +150,9 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
     it lasts 0.5 s (guess). Wilbur is excluded.
   - `MoveToPoint(x, y, z, speed)`: the 4th argument is a speed (scripts pass variables named
     `speed`, `Roam__speed`, `navSpeed`). Unit read as m/s (guess).
-  - Body turning is now from Wilbur.exe (R1 K4b; see the movement bullet below). What is
-    still guessed: our only perception stimulus is a sighting by `AipInsight`.
+  - Body turning and perception are now from Wilbur.exe (R1 K4b; see the movement bullet
+    below). Still guessed: the sight candidate (Wilbur), the eye height (0.8 m), and that
+    teammate alerts are always sent.
   - `ActorGetUpVector` returns `(0, 1, 0)`; `AiwCreateAoe` uses the `weapons.lib` radius and
     damage (fallback 2.0 / 20, guesses).
   - Viewer guesses: enemy-player contact is edge-triggered within 0.85 m; enemy body radius
@@ -185,7 +186,14 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
       isn't moving and has no turn command.
     - `AibTurnToPoint` faces a point at the same speed.
     - `AibTurnAtSpeed(v)` spins until `AibStopTurning`, which also zeroes the movement.
-  - Perception: `AipGetTargetPosition` is (0, 0, 0) and `AipGetAtLeastOneStimulis` 0 until
-    something is perceived after `AipReset`, or while perception is deactivated.
+  - Perception runs every frame (`WorldHost::perception_update`), the way Wilbur.exe's
+    `AiPerception` does:
+    - a sight scan every 0.1 s, against the radius, FOV and line of sight;
+    - a sighting sets alert;
+    - hearing Wilbur's shots, his hits, teammate alerts and the `.AP` perception messages
+      give stimuli.
+    - `AipInsight` only reads the result.
+    - With nothing perceived, `AipGetTargetPosition` is (0, 0, 0) and `AipDistanceSqrd` is
+      10000.
   - Details in docs/exe-notes.md K4b.
 - **Native stack effect (R2):** after a native call the VM pushes exactly `sig.ret` values (missing ones padded with zeros of the declared type, extras dropped). Before, it pushed whatever the host returned. `AieSfxStopAll` is 0/0 (it was 1/1 and made `antsmall.sx` underflow after `SideSpinFinish`).
