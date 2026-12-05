@@ -530,6 +530,98 @@ sight; else the newer of A and B (B on a tie).
 
 ### Still to do in K4b
 - The scan candidate and the sighting entry (`0x54acc0`, `0x54ade0`), both behind SecuROM.
-- What `actor+0xac` is (the eye-point base).
-- The look channel (`0x549240`, head turning) and the `AibTurnToPoint` part in SecuROM.
-- Camera/cutscene code and the open format questions.
+- Camera collision push-in and binary `.sc` UI screen parser (mostly behind SecuROM / widget layer).
+
+## R3: Player controller, camera, high-volume natives, K4b leftovers, animation, loaders
+
+### 1. Wilbur's player controller ✅ (jump curves/velocities live in `wilbur.mdb` / `wilbur.sx`)
+
+Wilbur's ground movement is split across four components plus `data/avatars/wilbur.sx`:
+- **`ViewRelativeDriver`** (`0x52dcf0`, update `0x52dd05`): reads `ControlMapper` axes 0 and 1, writes `DesiredDriverSpeedSquared` (`0x52ddca`), projects stick input onto the view basis (`0x168..0x170`) when `|axis| > 0.001` (`0x6a6de4`), and drives `SimpleGroundController` via `MoveIF` (`0x729890`).
+- **`SimpleGroundController`** (`0x5d0dc0`, update `0x5d1050` / `0x5d1270`):
+  - Sets actor property `"gravity"` (`0x6ae788`) to **`-22.0` m/s²** (`0xc1b00000` at `0x5d0e82`), overriding our `-20.0`.
+  - Terminal vertical velocity `+0x9c` = **`-20.0` m/s** (`0xc1a00000` at `0x5d0f47`, clamped at `0x5d19f5`).
+  - Integrates `actor+0x58 += actor+0x94 * dt` at `0x5d1a12`. On ground (`onGround`), zeroes `vel.y` unless `!lock_y_on_ground && vel.y > 0` (`0x5d1945`, set by `MoveIF_LockToGround` `0x55f910`).
+  - Default maxima: side `5.0`, forward `5.0`, max `5.0` (`0x40a00000` at `0x5d0e8e`), turn `1200.0` rad/s (`0x44960000` at `0x5d0ec7`). `TetherCamHelper` switches them to `(6.0, 3.0, 6.0)` in normal mode (`0x5469e0`) and `(3.0, 3.0, 3.0)` in strafe mode (`0x5469b0`).
+- **`Controller` settings** (`0x5452c0`, overridden by `data/var/controller.var`):
+
+  | Setting | Default (`0x5452c0`) | Range |
+  |---|---|---|
+  | `minControllerSpeed` | `1.0` | `0.0..20.0` |
+  | `maxControllerSpeed` | `5.0` | `0.0..20.0` |
+  | `minControllerAccelerationTime` | `0.0` | `0.0..10.0` |
+  | `maxControllerAccelerationTime` | `0.6` | `0.0..10.0` |
+
+  (`data/var/biped.var` defines `airAcceleration`, `fallVelocityMin`, `sprintFactor`, `maxMove`, etc., but none of those strings exist in `Wilbur.exe` — `biped.var` is unused.)
+- **`GroundFollower`** (`0x5e9040`, collision step `0x5e9560`):
+  - `groundEscapeVelocity` (`+0x10`) = **`5.5`** (`0x40b00000` at `0x5e92aa`); writable via `GroundFollower_SetGroundEscapeVelocity` (`0x5db420`).
+  - `maxSlopeAngle` (`+0x14`) = **`65.0°`** (`0x42820000` at `0x5e92b1`). Sets `onSteepGround` when `groundNormal.y < cos(65°)` (`0x5ea076`).
+- **`JumpScanner`** (`0x442f80`, update `0x445030`, ground scan `0x443420`, air scan `0x443990`):
+  - Skips ground scan if `onSteepGround` (`0x443441`) or `TargetDodge` (`0x44348f`).
+  - Forward ray from `pos + (0, 0.5, 0)` (`0x4434b4`), requires `dot(hitNormal, fwd) < -cos(45°)` (`0x443561`), then probes `0.1 m` (`0x443592`) past hit from `y + 0.3` down `0.5 m`.
+  - Triggers `JumpSmall`/`JumpBig`/`JumpOn`/`JumpOver`/`JumpLedge` in `wilbur.sx`, which start baked-motion clips (`SG_StartMotion`) and lock turning (`MoveAllowTurnActorComponent(..., 0)`). There is no double jump; `JumpAir` locks both forward and turn.
+- **`GetFallToDeathDistance`** (`0x5356e0`): reads global `0x745274` (set per level).
+
+### 2. Camera ✅ (tethercam update body partly behind SecuROM 🔍)
+
+- **`tethercam` settings** (`0x403920`, overridden by `data/var/tethercam.var`) and **`View` settings** (`0x545160`, overridden by `data/var/view.var`):
+
+  | Setting | Exe default (`0x403920` / `0x545160`) | `tethercam.var` / `view.var` | Ours (`gamecam.rs`) |
+  |---|---|---|---|
+  | `Distance` | `0.0` (range `0.1..5.0`) | `2.7` m (`sidleDistance = 4.0`, `extraFacingCameraDistance = 1.5`) | `3.5` m |
+  | `DefaultPitch` | `0.0` rad | `0.087` rad (5°) | `0.3` rad (17.2°) |
+  | `MinPitch` / `MaxPitch` | `0.0` / `0.0` (range `-1.57..1.57`) | `-0.65` / `1.2` rad | – |
+  | `FocalYAdjust` | `0.0` | `1.6` m (reduced by `0.3` within `1.0` m) | – |
+  | `DistanceFilterTimeConstant` | `0.0` | `0.25` s | – |
+  | `AutoCenterTime` | `0.0` | `0.2` s | – |
+  | `CenterBehindYawRate` / `PitchRate` | `46°/s` (`0.8` rad/s) / `50°/s` (`0.87` rad/s) | `0.8` / `0.87` rad/s | – |
+  | `maxCameraTurnRate` / `PitchRate` | `5.0` / `2.5` (range `0..20`) | `5.0` / `3.5` | – |
+  | `minCameraPitch` / `maxCameraPitch` | `-60°` / `60°` | `-60°` / `60°` | – |
+  | `cameraAccelerationTime` | `0.3` s | `0.3` s | – |
+  | `peekDistance` | `0.55` m | `0.55` m | – |
+
+- **`PathFollowerCam`** (`0x5d2070`, update `0x5d25a0`): drives the camera spline follower (`+0x48` → `+0x2bc` spline, `+0x2c0` distance, `+0x2d0` speed). Mode `2` sets look-at offset `(0, 1.5, 0)` (`0x5d2627`, `0x5d27a9`). When `+0x66` is set and remaining time `< 0.5 s` (`0x5d264d`) or remaining distance `< 1.0` (`0x5d2730`), triggers fade `0x4d2700(3, 1, -1)`.
+- **`CameraBot*` natives:**
+  - `CameraBot_LookAt(actor, target, deg_s)` (`0x41eda0`): `3/0`, stores `target` at `+0x5c` and `|deg_s * π/180|` at `+0x64`.
+  - `CameraBot_Bob(actor, enable)` (`0x41df80`): `2/0`, calls `CamBotController::0x438ef0`.
+  - `CameraBot_LookAtSafeSpawn(actor)` (`0x41df50`): `1/0`, calls `CamBotController::0x438fe0`.
+  - `CameraBot_GetSafeSpawnPoint(actor)` (`0x41edf0`): `1/3` (`vec3` out), calls `CamBotController::0x439000` or falls back to `actor+0x58`.
+  - `CameraBotUpdateSpotlight(a, b, c, d, scale, spotlight_actor)` (`0x4206e0`): `6/1` (pushes `0` int if spotlight actor missing; full raycast path has indirect/SecuROM calls). Positions spotlight at `self`'s `"beam2"` bone (`0x5b0440`, `0x5b2600`, `0x5b2550`) and scales `spotlight+0xb8` by `5.0 / (bbox.max.z - bbox.min.z) * scale` (`0x420861`).
+
+### 3. Top remaining unknown natives ✅
+
+| Native | Handler | Stack | Behaviour |
+|---|---|---|---|
+| `AicbtRemoveTarget` | `0x41d8a0` | `1/1` (`actor → bool`) | Finds `"AiCbTargets"` on `self`, calls `0x45a930(target)`, returns `1` if removed else `0`. |
+| `CameraBotUpdateSpotlight` | `0x4206e0` | `6/1` (early exit) | See Camera section above. |
+| `NavMeshTestPoint` | `0x41ead0` | `3/4` (`vec3 → int, vec3`) | Calls `0x6114e0` + `0x612230` to test/snap point onto navmesh; pushes `valid` bool and snapped `vec3`. |
+| `GetGroundHeightBelowPointExclude` | `0x53fc10` | `4/1` (`str, vec3 → float`) | Casts ray from `(x, y, z)` to `(x, y - 1000, z)` (`0x53fc7e`) excluding surface `str` (`0x5af710`); pushes hit `y` or `point.y`. |
+| `StreamUpdatePosition` | `0x57e2f0` | `2/0` (`actor, int → ()`) | Updates stream handle with `actor+0xac` (`0x591f10`) and velocity `actor+0x94` (`0x591f40`); uses `self` if `actor == 0`. |
+| `GetBonePosition` | `0x53a520` | `2/3` (`str, actor → vec3`) | Looks up bone `str` (`0x5b0440`) on `actor`, pushes world position (`0x5b2600`). |
+| `SniperAntIsAtHoverPoint` | `0x41d280` | `0/1` (`() → bool`) | Finds `"SniperAntController"`, calls `0x451220`: returns `1` if `count == 0` or XZ distance² to `hover_pts[idx]` `≤ r²[idx]`. |
+
+### 4. K4b leftovers ✅
+
+- **`actor+0xac`:** **not** `feet + 0.8 m` — it is the actor's **previous/cached world position**, synced with `actor+0x58` in `Place` (`0x5b2113`), `SetPosAndRot` (`0x5b21bd`), and `SetBodyToWorld` (`0x5b3937`). `StreamUpdatePosition` (`0x57e321`) and `AiPerception` both read `actor+0xac`.
+- **Head-look channel (`0x549240`):** compares target `(x, z)` against `actor+0x58, +0x60`; if different, calls `0x55da50(&target, &(0, 1, 0))` and `vtable[0x1c]` on `AiBodyControl+0x14`.
+- **What integrates `actor+0x94`:** both `SimpleGroundController::0x5d1270` (`0x5d1a12`) and `VelocityController::Update` (`0x5edb50`, `0x5edbc0`) integrate **`actor+0x58 += actor+0x94 * dt`** in **world space**. `SimpleGroundController` overwrites `actor+0x94` from its own inputs each frame, so `ActorSetVelocity` moves actors that use `VelocityController` (or when `SimpleGroundController` is inactive).
+
+### 5. Action / animation layer ✅
+
+- **`StartAction` (`0x55ef40`) / `EndAction` (`0x55efa0`):** call `ActionHandler` (`0x5ee150`, vtable `0x6d1780`: `0x5eebe0` / `0x5eeca0`). `ActionHandler` only manages action-group priority, overrides (`GroupOverrides`), and blocking—it does **not** select or blend animation clips.
+- **Clip selection & blending:** done by `StartMotion(name, layer, interp_frames)` (`0x6762a0`, `3/0` → `0x5b2b20`) and `StartMotionByIndex(idx, layer, interp_frames)` (`0x676d30`, `3/0` → `0x5b0a10`), where `interp_frames` is blend duration in 30 fps frames.
+- **`MotionEnded(layer)` (`0x676e70` → `0x4d3010`):**
+  - Returns `1` if `layer+0x18` (active clip) is null.
+  - Returns `0` if `layer.flags & 0x02` (paused, with `layer+0x04 > 0`) or `layer.flags & 0x0800` (looping).
+  - Otherwise computes `duration = frame_count / 30.0` (plus `1/30` if `layer.flags & 0x2000`), and returns `1` when `time >= duration` (forward, `rate >= 0`) or `time <= 0.0` (reverse, `rate < 0`).
+
+### 6. File loaders ✅/🔍
+
+- **`playerdb.txt`:** not referenced anywhere in `Wilbur.exe` (unused leftover, like `trackdb.txt`).
+- **`DICT` (`0x5a08b0`, lookup `0x5a0870`):** supports `"DICT"` and byte-swapped `"TCID"`, version `0x2000`. All header and entry offsets (`+0x0c`, `+0x18`, `+0x04`, `+0x08`) are **self-relative** (`field_addr + 1 + value`, e.g. `+0x0c = 19` → `0x0c + 1 + 19 = 0x20`).
+- **`.fnt` (`0x606880`):** `"fnt2"` v1; loads `"fonts\\%s.dbl"` (fallback `"%s.dbl"`), chunk `0x82`/`0x86` id `"1000"`. Kerning `i32` is scaled by `1/65536` (`0x6d2f54`). Character lookup (`0x606ad9`) splits UTF-16 code into `code >> 8` (256-row page table) and `code & 0xff`, mapping to `0x2c`-byte (`idx > 0`) or `0x38`-byte (`idx < 0`) glyph records.
+- **Particle `0x65` (`0x4ce295`, `0x4d7d90`..`0x4d8100`):**
+  - `+0x08` is a **32-bit flags bitfield** (not just shape): `0x80` randomizes initial frame in `[+0x0c, +0x0e]` (`0x4d7bd7`), `0x04` applies spawn transform (`0x4d80b2`), `0x04000000` (`0x4d7dac`) enables separate RGB curves vs monochrome (`curve[2]` only).
+  - `curve[2..5]` (`+0x140`, `+0x164`, `+0x188`, `+0x1ac`) are **R, G, B, A**.
+  - `Curve4` `head == 3` (`0x4d7dbd`) means evaluate at spawn (`t = 0`) only and skip per-frame curve evaluation.
+- **`.sc` binary UI screens:** registration list (`screens/*.sc`) is in `.securom` (`0x1205xxx`); screen widget lookup is `0x604c10` (`GetWidgetById`), parser remains ❓.

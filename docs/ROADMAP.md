@@ -472,3 +472,32 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   ant/hoplight combat logs byte-identical to main, baseline screenshot md5 unchanged.
 - **Left:** `Matrix3x3RotateAxisAngle` (stub), actor orientation matrices (yaw-only guess),
   the 141 natives that run through SecuROM, guarded-block cleanup, typed variables.
+
+### R3: Study `Wilbur.exe` for behaviour & remaining systems (notes only)
+- **Status:** done (R3 branch `ai/R3-exe-behaviour`, Part A skipped by owner) · **Size:** L · **Depends:** R1, R2
+- **Touches:** `docs/exe-notes.md`, `docs/ROADMAP.md`
+- **Read in `Wilbur.exe`:**
+  - **Wilbur's player controller:** `ViewRelativeDriver` (`0x52dcf0`), `SimpleGroundController`
+    (`0x5d0dc0` — `gravity = -22.0`, terminal velocity `-20.0`, `6.0`/`3.0` m/s normal vs strafe
+    speeds via `TetherCamHelper`), `Controller` settings (`0x5452c0`), `GroundFollower` (`0x5e9040` —
+    `groundEscapeVelocity = 5.5`, `maxSlopeAngle = 65°`), `JumpScanner` (`0x442f80` — `45°` wall
+    facing, `0.5 m` ray height, `0.1 m` probe; jump velocities come from `wilbur.mdb` clips via
+    `SG_StartMotion`, no double jump), `GetFallToDeathDistance` (`0x5356e0`).
+  - **Camera:** `tethercam` (`0x403920`) and `View` (`0x545160`) defaults + `tethercam.var`/`view.var`
+    (`distance = 2.7 m`, `defaultPitch = 0.087 rad`, `focalYAdjust = 1.6 m`), `PathFollowerCam`
+    (`0x5d25a0`), and `CameraBot*` natives (`0x41df50`..`0x4206e0`).
+  - **Top 7 unknown natives:** `AicbtRemoveTarget` (`0x41d8a0`, `1/1`), `CameraBotUpdateSpotlight`
+    (`0x4206e0`, `6/1` early exit), `NavMeshTestPoint` (`0x41ead0`, `3/4`),
+    `GetGroundHeightBelowPointExclude` (`0x53fc10`, `4/1`), `StreamUpdatePosition` (`0x57e2f0`, `2/0`),
+    `GetBonePosition` (`0x53a520`, `2/3`), `SniperAntIsAtHoverPoint` (`0x41d280`, `0/1`).
+  - **K4b leftovers:** `actor+0xac` is previous/cached world position (`0x5b2113`, `0x5b21bd`,
+    `0x5b3937`), head-look channel `0x549240`, `actor+0x94` integrated in world space by
+    `SimpleGroundController` (`0x5d1a12`) and `VelocityController` (`0x5edb50`).
+  - **Action/animation layer:** `StartAction`/`EndAction` → `ActionHandler` (`0x5ee150`, priority/override
+    only); clips/blending via `StartMotion`/`StartMotionByIndex` (`0x6762a0`/`0x676d30`); `MotionEnded`
+    (`0x676e70` → `0x4d3010`).
+  - **File loaders:** `playerdb.txt` unused; `DICT` (`0x5a08b0`) self-relative offsets; `.fnt`
+    (`0x606880`) page table + kerning; particle `0x65` (`0x4d7d90`..`0x4d8100`) flags & `curve[2..5]` RGBA.
+- **Still open:** `tethercam` update body / collision push-in (behind SecuROM), `.sc` binary UI screen
+  parser (`screens/*.sc` table in `.securom`), `0x203`/`0x210` camera path chunk loader, and `0x281`/save
+  format loaders.
