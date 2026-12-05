@@ -612,8 +612,8 @@ Wilbur's ground movement is split across four components plus `data/avatars/wilb
 - **Clip selection & blending:** done by `StartMotion(name, layer, interp_frames)` (`0x6762a0`, `3/0` → `0x5b2b20`) and `StartMotionByIndex(idx, layer, interp_frames)` (`0x676d30`, `3/0` → `0x5b0a10`), where `interp_frames` is blend duration in 30 fps frames. The third argument also carries flag bits: bit 6 (`0x40`) loops the clip and bit 2 (`0x4`) plays it once and then blends out over 1/6 s.
 - **`MotionEnded(layer)` (`0x676e70` → `0x4d3010`):**
   - Returns `1` if `layer+0x18` (active clip) is null.
-  - Returns `0` if `layer.flags & 0x02` (paused, with `layer+0x04 > 0`) or `layer.flags & 0x0800` (looping).
-  - Otherwise computes `duration = frame_count / 30.0` (plus `1/30` if `layer.flags & 0x2000`), and returns `1` when `time >= duration` (forward, `rate >= 0`) or `time <= 0.0` (reverse, `rate < 0`).
+  - Returns `0` if `layer.flags & 0x02` (delayed switch, with `layer+0x04 > 0`) or `layer.flags & 0x0800` (time set from outside; not looping, which is bit 6 `0x40`).
+  - Otherwise computes `duration = frame_count / 30.0` (plus `1/30` if `layer.flags & 0x2000`), and returns `1` when `time > duration` (strict; forward, `rate >= 0`) or `time <= 0.0` (reverse, `rate < 0`). Checked in emulation. A looping (bit 6) clip wraps in the same update, so scripts never see it end.
 
 ### 6. File loaders ✅/🔍
 

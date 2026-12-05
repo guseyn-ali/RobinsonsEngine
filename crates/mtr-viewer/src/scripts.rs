@@ -139,7 +139,9 @@ pub struct ScriptRuntime {
     pub pending_cast: Vec<(String, String)>,
     pub pending_ai_attacks: Vec<PendingAiAttack>,
     pub pending_spawned_actors: Vec<(u32, String, String, String, [f32; 3], f32)>,
-    pending_motions: HashMap<String, (String, f32)>,
+    /// Motions for actors whose model isn't loaded yet: (motion, start time, `StartMotion`
+    /// flag word, or `None` for `StartAction`).
+    pending_motions: HashMap<String, (String, f32, Option<u32>)>,
     /// `data/` of the game install, for loading animation scripts.
     data_dir: PathBuf,
     /// Per animation script (`.AP` `anim1`, lower-case): action -> the motion its function
@@ -831,14 +833,18 @@ impl ScriptRuntime {
                     }
                     if !applied {
                         self.pending_motions
-                            .insert(who.to_ascii_lowercase(), (motion, self.host.time));
+                            .insert(who.to_ascii_lowercase(), (motion, self.host.time, None));
                     }
                     self.log_once(
                         format!("action:{who}:{action}"),
                         format!("scripts: StartAction({who}, {action:?})"),
                     );
                 }
-                HostAction::StartMotion { actor, motion } => {
+                HostAction::StartMotion {
+                    actor,
+                    motion,
+                    flags,
+                } => {
                     let who = self
                         .host
                         .actors
@@ -848,19 +854,17 @@ impl ScriptRuntime {
                     let mut applied = false;
                     if let Some(m) = find_cast_mut(cast, actor, &who) {
                         if let Some(secs) = m.clip_seconds(&motion) {
-                            self.host.set_motion_length(actor, secs);
+                            self.host.set_motion_length(actor, flags, secs);
                         }
-                        if m.set_motion(&motion) {
-                            m.start_time = Some(self.host.time);
-                            let ml = motion.to_ascii_lowercase();
-                            m.looping =
-                                ml.contains("stance") || ml.contains("idle") || ml.contains("loop");
-                        }
+                        // Loops on flag bit 6, blends out on bit 2 (Wilbur.exe 0xf9a640).
+                        m.start_motion(&motion, flags, self.host.time);
                         applied = true;
                     }
                     if !applied {
-                        self.pending_motions
-                            .insert(who.to_ascii_lowercase(), (motion.clone(), self.host.time));
+                        self.pending_motions.insert(
+                            who.to_ascii_lowercase(),
+                            (motion.clone(), self.host.time, Some(flags)),
+                        );
                     }
                     let ml = motion.to_ascii_lowercase();
                     if ml.contains("open") || ml.contains("close") || ml.contains("slam") {
@@ -890,7 +894,7 @@ impl ScriptRuntime {
                     }
                     self.log_once(
                         format!("motion:{who}:{motion}"),
-                        format!("scripts: StartMotion({who}, {motion:?})"),
+                        format!("scripts: StartMotion({who}, {motion:?}, flags {flags:#x})"),
                     );
                 }
                 HostAction::LoadMotion { actor, mdb_path } => {
@@ -1444,12 +1448,23 @@ impl ScriptRuntime {
             if let Some(mut member) =
                 cast::load_prop_member(root, &ph.node, model_path, &mdb_path, ph.pos, facing)
             {
-                if let Some((motion, t0)) = self.pending_motions.remove(&who.to_ascii_lowercase()) {
-                    if member.set_motion(&motion) {
-                        member.start_time = Some(t0);
-                        let ml = motion.to_ascii_lowercase();
-                        member.looping =
-                            ml.contains("stance") || ml.contains("idle") || ml.contains("loop");
+                if let Some((motion, t0, flags)) =
+                    self.pending_motions.remove(&who.to_ascii_lowercase())
+                {
+                    match flags {
+                        Some(flags) => {
+                            member.start_motion(&motion, flags, t0);
+                        }
+                        // `StartAction`: no flag word; loop idle-like clips by name.
+                        None => {
+                            if member.set_motion(&motion) {
+                                member.start_time = Some(t0);
+                                let ml = motion.to_ascii_lowercase();
+                                member.looping = ml.contains("stance")
+                                    || ml.contains("idle")
+                                    || ml.contains("loop");
+                            }
+                        }
                     }
                 }
                 if let Some(&ni) = self.node_index_by_name.get(&who.to_ascii_lowercase()) {
