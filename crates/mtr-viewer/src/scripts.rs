@@ -124,6 +124,7 @@ pub struct ScriptRuntime {
     pub pending_cam: Vec<crate::gamecam::CameraEvent>,
     pub pending_cast: Vec<(String, String)>,
     pub pending_ai_attacks: Vec<PendingAiAttack>,
+    pub pending_spawned_actors: Vec<(u32, String, String, String, [f32; 3], f32)>,
     pending_motions: HashMap<String, (String, f32)>,
     /// What each `pathfollowercam.sx` camera's Init set up (target actor or point, time),
     /// used when it is activated.
@@ -420,6 +421,9 @@ impl ScriptRuntime {
                 host.weapon_lib = Some(vl);
             }
         }
+        for (k, p) in &node_pos {
+            host.named_points.insert(k.clone(), *p);
+        }
         if let Ok(bytes) = std::fs::read(file) {
             if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
                 for ch in &dbl.chunks {
@@ -472,6 +476,7 @@ impl ScriptRuntime {
             pending_cam: Vec::new(),
             pending_cast: Vec::new(),
             pending_ai_attacks: Vec::new(),
+            pending_spawned_actors: Vec::new(),
             pending_motions: HashMap::new(),
             path_cam_setup: HashMap::new(),
             last_general_cam: None,
@@ -1024,6 +1029,17 @@ impl ScriptRuntime {
                         sound,
                     });
                 }
+                HostAction::SpawnScriptActor {
+                    handle,
+                    name,
+                    ai_script,
+                    mdb_path,
+                    pos,
+                    yaw,
+                } => {
+                    self.pending_spawned_actors
+                        .push((handle, name, ai_script, mdb_path, pos, yaw));
+                }
                 _ => {}
             }
         }
@@ -1162,10 +1178,43 @@ impl ScriptRuntime {
         scene: &scene::Scene,
         cast: &mut Vec<cast::CastMember>,
     ) -> bool {
-        if self.pending_cast.is_empty() {
-            return false;
-        }
         let mut added = false;
+        if !self.pending_spawned_actors.is_empty() {
+            let scripts_dir = root.join("data/scripts");
+            let spawned = std::mem::take(&mut self.pending_spawned_actors);
+            for (handle, name, ai_script, mdb_path, pos, yaw) in spawned {
+                let ai_file = Path::new(&ai_script.replace('\\', "/"))
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ai_script.clone());
+                if let Some(p) = find_script_case_insensitive(&scripts_dir, &ai_file) {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if let Ok(sx) = SxScript::parse(&bytes) {
+                            self.world.spawn_with_handle(handle, &name, &sx);
+                            if let Some(inst) = self.world.instances.last_mut() {
+                                let _ = inst.step(0.0, 4096, &mut self.host);
+                            }
+                        }
+                    }
+                }
+                if !mdb_path.is_empty() && !cast.iter().any(|m| m.node.eq_ignore_ascii_case(&name)) {
+                    let norm_mdb = mdb_path.replace('\\', "/");
+                    let model_path = Path::new(&norm_mdb)
+                        .with_extension("dbl")
+                        .to_string_lossy()
+                        .to_string();
+                    if let Some(member) =
+                        cast::load_prop_member(root, &name, &model_path, &norm_mdb, pos, yaw)
+                    {
+                        cast.push(member);
+                        added = true;
+                    }
+                }
+            }
+        }
+        if self.pending_cast.is_empty() {
+            return added;
+        }
         for (who, mdb_path) in self.pending_cast.drain(..) {
             if cast.iter().any(|m| m.node.eq_ignore_ascii_case(&who)) {
                 continue;
@@ -1676,7 +1725,12 @@ impl ScriptRuntime {
             }
         }
         for (&handle, actor) in &self.host.actors {
-            if handle == 0 || handle == self.host.avatar_handle || actor.dead || !actor.active {
+            if handle == 0
+                || handle == self.host.avatar_handle
+                || actor.dead
+                || !actor.active
+                || actor.health <= 0.0
+            {
                 continue;
             }
             // `.AP` gives propTargetable as "True"/"TRUE"/"False"; scripts turn it off with
@@ -1842,13 +1896,38 @@ impl ScriptRuntime {
                         .get(target)
                         .map(|a| a.name.as_str())
                         .unwrap_or("?");
-                    println!("combat: {msg} -> {name} (#{target})");
-                    self.world.send_to_actor(
-                        *target,
-                        avatar,
-                        (*msg).to_string(),
-                        Value::Handle(avatar),
-                    );
+                    let handles_disa = self
+                        .world
+                        .instances
+                        .iter()
+                        .any(|i| i.self_handle == *target && i.handles_message(msg));
+                    if handles_disa {
+                        println!("combat: {msg} -> {name} (#{target})");
+                        self.world.send_to_actor(
+                            *target,
+                            avatar,
+                            (*msg).to_string(),
+                            Value::Handle(avatar),
+                        );
+                    } else {
+                        println!("combat: MunitionImpactActor(disa) -> {name} (#{target}) dmg=10");
+                        let id = self.host.record_munition_impact(
+                            mtr_vm::world_host::MunitionImpact {
+                                four_cc: "disa".into(),
+                                point: point.to_array(),
+                                from_dir: [0.0, 0.0, 1.0],
+                                damage: 10.0,
+                                hit_reaction: 0,
+                                sender: avatar,
+                            },
+                        );
+                        self.world.send_to_actor(
+                            *target,
+                            avatar,
+                            "MunitionImpactActor".into(),
+                            Value::Int(id),
+                        );
+                    }
                     if !particle.is_empty() {
                         self.pending_particles.push(PendingParticle::SpawnEffect {
                             name: (*particle).to_string(),

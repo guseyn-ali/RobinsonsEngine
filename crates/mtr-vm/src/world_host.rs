@@ -360,6 +360,14 @@ pub enum HostAction {
         frequency: f32,
         axes: [f32; 3],
     },
+    SpawnScriptActor {
+        handle: u32,
+        name: String,
+        ai_script: String,
+        mdb_path: String,
+        pos: [f32; 3],
+        yaw: f32,
+    },
 }
 
 struct LosChecker(Box<dyn Fn([f32; 3], [f32; 3]) -> bool + Send + Sync>);
@@ -421,6 +429,11 @@ pub struct WorldHost {
     los_checker: Option<LosChecker>,
     pub nav_world: crate::nav::NavWorld,
     pub weapon_lib: Option<mtr_formats::varlib::VarLib>,
+    pub named_points: BTreeMap<String, [f32; 3]>,
+    vector_lists: BTreeMap<i32, Vec<[f32; 3]>>,
+    next_vector_list: i32,
+    actor_lists: BTreeMap<u32, Vec<u32>>,
+    next_spawn_handle: u32,
 }
 
 pub fn four_cc_int(s: &str) -> i32 {
@@ -485,6 +498,11 @@ impl WorldHost {
             los_checker: None,
             nav_world: crate::nav::NavWorld::default(),
             weapon_lib: None,
+            named_points: BTreeMap::new(),
+            vector_lists: BTreeMap::new(),
+            next_vector_list: 1,
+            actor_lists: BTreeMap::new(),
+            next_spawn_handle: 200_000,
         }
     }
 
@@ -497,6 +515,59 @@ impl WorldHost {
 
     pub fn check_los(&self, from: [f32; 3], to: [f32; 3]) -> bool {
         self.los_checker.as_ref().is_none_or(|f| (f.0)(from, to))
+    }
+
+    fn spawn_from_prefix(
+        &mut self,
+        spawner_h: u32,
+        prefix: &str,
+        pos: [f32; 3],
+        yaw: f32,
+        inst_name: &str,
+    ) -> u32 {
+        let Some(spawner_params) = self.actors.get(&spawner_h).map(|a| a.params.clone()) else {
+            return 0;
+        };
+        let mut child_params = BTreeMap::new();
+        for (k, v) in &spawner_params {
+            if let Some(rest) = k.strip_prefix(prefix) {
+                child_params.insert(rest.to_string(), v.clone());
+            }
+        }
+        let ai_script = child_params
+            .get("ai")
+            .map(Value::as_str)
+            .unwrap_or_default();
+        if ai_script.is_empty() {
+            return 0;
+        }
+        let mdb_path = child_params
+            .get("mdb1")
+            .or_else(|| child_params.get("model_name"))
+            .map(Value::as_str)
+            .unwrap_or_default();
+        let h = self.next_spawn_handle;
+        self.next_spawn_handle += 1;
+        let name = if inst_name.is_empty() {
+            format!("spawn_{h}")
+        } else {
+            inst_name.to_owned()
+        };
+        self.register_actor(h, &name, pos);
+        if let Some(a) = self.actors.get_mut(&h) {
+            a.params = child_params;
+            a.base_yaw = yaw;
+            a.facing = [yaw.sin(), 0.0, yaw.cos()];
+        }
+        self.pending_actions.push(HostAction::SpawnScriptActor {
+            handle: h,
+            name: name.clone(),
+            ai_script: ai_script.clone(),
+            mdb_path: mdb_path.clone(),
+            pos,
+            yaw,
+        });
+        h
     }
 
     fn evaluate_insight(&mut self, caller: u32) -> bool {
@@ -3436,6 +3507,199 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
+            "VectorList_Create" => {
+                self.record_call(name, ImplKind::Real);
+                let id = self.next_vector_list;
+                self.next_vector_list += 1;
+                self.vector_lists.insert(id, Vec::new());
+                vec![Value::Int(id)]
+            }
+            "VectorList_Free" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                self.vector_lists.remove(&id);
+                Vec::new()
+            }
+            "VectorList_Add" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let pt = read_vec3(args, 1);
+                if let Some(list) = self.vector_lists.get_mut(&id) {
+                    list.push(pt);
+                }
+                Vec::new()
+            }
+            "VectorList_Count" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let n = self.vector_lists.get(&id).map_or(0, Vec::len) as i32;
+                vec![Value::Int(n)]
+            }
+            "VectorList_Get" => {
+                self.record_call(name, ImplKind::Real);
+                let id = args.first().map(Value::as_i32).unwrap_or(0);
+                let idx = args.get(1).map(Value::as_i32).unwrap_or(0).max(0) as usize;
+                let p = self
+                    .vector_lists
+                    .get(&id)
+                    .and_then(|v| v.get(idx))
+                    .copied()
+                    .unwrap_or([0.0; 3]);
+                vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
+            }
+            "ActorList_Add" => {
+                self.record_call(name, ImplKind::Real);
+                let list_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let act = args.get(1).map(Value::as_handle).unwrap_or(0);
+                if act != 0 {
+                    let list = self.actor_lists.entry(list_h).or_default();
+                    if !list.contains(&act) {
+                        list.push(act);
+                    }
+                }
+                vec![Value::Handle(list_h)]
+            }
+            "ActorList_Count" => {
+                self.record_call(name, ImplKind::Real);
+                let list_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let n = self.actor_lists.get(&list_h).map_or(0, Vec::len) as i32;
+                vec![Value::Int(n)]
+            }
+            "ActorList_Get" => {
+                self.record_call(name, ImplKind::Real);
+                let list_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let idx = args.get(1).map(Value::as_i32).unwrap_or(0).max(0) as usize;
+                let h = self
+                    .actor_lists
+                    .get(&list_h)
+                    .and_then(|v| v.get(idx))
+                    .copied()
+                    .unwrap_or(0);
+                vec![Value::Handle(h)]
+            }
+            "ActorList_Remove" => {
+                self.record_call(name, ImplKind::Real);
+                let list_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let act = args.get(1).map(Value::as_handle).unwrap_or(0);
+                let mut removed = false;
+                if let Some(list) = self.actor_lists.get_mut(&list_h) {
+                    if let Some(pos) = list.iter().position(|&x| x == act) {
+                        list.remove(pos);
+                        removed = true;
+                    }
+                }
+                vec![Value::Int(i32::from(removed))]
+            }
+            "ActorList_Contains" => {
+                self.record_call(name, ImplKind::Real);
+                let list_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let act = args.get(1).map(Value::as_handle).unwrap_or(0);
+                let has = self
+                    .actor_lists
+                    .get(&list_h)
+                    .is_some_and(|v| v.contains(&act));
+                vec![Value::Int(i32::from(has))]
+            }
+            "DoesNamedPointExistByName" => {
+                self.record_call(name, ImplKind::Real);
+                let key = args.first().map(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                let exists = self.named_points.contains_key(&key) || self.name_to_handle.contains_key(&key);
+                vec![Value::Int(i32::from(exists))]
+            }
+            "SetActorIntData" | "SetPropertyInt" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let k = args.get(1).map(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                let v = args.get(2).map(Value::as_i32).unwrap_or(0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.params.insert(k, Value::Int(v));
+                }
+                Vec::new()
+            }
+            "GetActorIntData" | "GetPropertyInt" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let k = args.get(1).map(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                let v = self
+                    .actors
+                    .get(&h)
+                    .and_then(|a| a.params.get(&k))
+                    .map(Value::as_i32)
+                    .unwrap_or(0);
+                vec![Value::Int(v)]
+            }
+            "SpawnerGetModelName" => {
+                self.record_call(name, ImplKind::Real);
+                let spawner_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let prefix = args
+                    .get(2)
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let key = if prefix.is_empty() {
+                    "mdb1".to_string()
+                } else {
+                    format!("{}/mdb1", prefix.trim_end_matches('/'))
+                };
+                let model = self
+                    .actors
+                    .get(&spawner_h)
+                    .and_then(|a| a.params.get(&key))
+                    .map(Value::as_str)
+                    .unwrap_or_default();
+                vec![Value::Str(model)]
+            }
+            "IsActorEligibleForStreaming" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(-1)]
+            }
+            "IsStreamedActorDataReady" => {
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(1)]
+            }
+            "StartStreamedActorCreation"
+            | "EndStreamedActorCreation"
+            | "SpawnerGetHeadingFromLookAtPoint"
+            | "ParamaterSet_Free" => {
+                self.record_call(name, ImplKind::Stub);
+                Vec::new()
+            }
+            "RegisterSpawnedActor"
+            | "SpawnerGetRandomSpawnLocation"
+            | "ActorGetParamaterSetCopy" => {
+                self.record_call(name, ImplKind::Stub);
+                vec![Value::Int(0)]
+            }
+            "ActorMarkForDeath" | "ActorMarkForDeathForced" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.dead = true;
+                }
+                self.pending_actions.push(HostAction::ActorDied { actor: h });
+                Vec::new()
+            }
+            "ActorCreateFromParametersWithPrefixWithScale" => {
+                self.record_call(name, ImplKind::Real);
+                let spawner_h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let prefix = args
+                    .get(1)
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let pos = read_vec3(args, 2);
+                let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
+                let inst_name = args
+                    .get(9)
+                    .map(Value::as_str)
+                    .unwrap_or_default();
+                let h = self.spawn_from_prefix(spawner_h, &prefix, pos, yaw, &inst_name);
+                vec![Value::Handle(h)]
+            }
+            "ActorCreateFromParameterSetWithScale" | "ActorCreateFromParameterSet" => {
+                self.record_call(name, ImplKind::Stub);
+                vec![Value::Handle(0)]
+            }
             "ActorIsHidden" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -3771,12 +4035,21 @@ impl Host for WorldHost {
             }
             "GetNamedPoint" => {
                 self.record_call(name, ImplKind::Real);
-                let pt_name = args.first().map(Value::as_str).unwrap_or_default();
+                let pt_name = args
+                    .first()
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 let pos = self
-                    .name_to_handle
-                    .get(&pt_name.to_ascii_lowercase())
-                    .and_then(|h| self.actors.get(h))
-                    .map(|a| a.position)
+                    .named_points
+                    .get(&pt_name)
+                    .copied()
+                    .or_else(|| {
+                        self.name_to_handle
+                            .get(&pt_name)
+                            .and_then(|h| self.actors.get(h))
+                            .map(|a| a.position)
+                    })
                     .unwrap_or([0.0; 3]);
                 vec![
                     Value::Float(pos[0]),

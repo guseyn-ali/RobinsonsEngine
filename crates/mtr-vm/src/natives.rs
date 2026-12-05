@@ -280,6 +280,8 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "UseNavMesh_Deactivate"
         | "AibStopTurning"
         | "AieParticleKill"
+        | "IsStreamedActorDataReady"
+        | "StartStreamedActorCreation"
         | "AinmReset"
         | "DisassemblerFXReset"
         | "DisassemblerCenterBoundingSphere" => Some((
@@ -345,7 +347,8 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
         | "AiwAddSecondaryWeapon"
         | "AiwUseWeaponAtWill"
         | "AieSfxSetVolume"
-        | "AieLoopedSoundPlay" => Some((
+        | "AieLoopedSoundPlay"
+        | "EndStreamedActorCreation" => Some((
             Some(2),
             0,
             RET_NONE,
@@ -415,12 +418,107 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             Confidence::Proven,
             "pops lookahead (1), pushes (status, x, z) (delta +2)",
         )),
-        "AinmGetNavMode" => Some((
+        "AinmGetNavMode"
+        | "VectorList_Create" => Some((
             Some(0),
             1,
             RET_INT,
             Confidence::Proven,
-            "0-arg, pushes nav_mode (delta +1)",
+            "0-arg, pushes int/id (delta +1)",
+        )),
+        "VectorList_Free" | "ParamaterSet_Free" | "ActorMarkForDeathForced" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops handle/id (1), returns none (delta -1)",
+        )),
+        "VectorList_Add" => Some((
+            Some(4),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (id, x, y, z) (4), returns none (delta -4)",
+        )),
+        "VectorList_Get" => Some((
+            Some(2),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops (id, idx) (2), pushes vec3 (3) (delta +1)",
+        )),
+        "VectorList_Count"
+        | "ActorList_Count"
+        | "DoesNamedPointExistByName"
+        | "IsActorEligibleForStreaming"
+        | "SpawnerGetRandomSpawnLocation"
+        | "ActorGetParamaterSetCopy" => Some((
+            Some(1),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops 1 arg, pushes int/id (delta 0)",
+        )),
+        "GetNamedPoint" => Some((
+            Some(1),
+            3,
+            RET_VEC3,
+            Confidence::Proven,
+            "pops name (1), pushes vec3 (3) (delta +2)",
+        )),
+        "ActorList_Add"
+        | "ActorList_Remove"
+        | "ActorList_Get"
+        | "ActorList_Contains"
+        | "GetActorIntData"
+        | "GetPropertyInt" => Some((
+            Some(2),
+            1,
+            RET_INT,
+            Confidence::Proven,
+            "pops 2 args, pushes int/handle (delta -1)",
+        )),
+        "SetActorIntData" | "SetPropertyInt" => Some((
+            Some(3),
+            0,
+            RET_NONE,
+            Confidence::Proven,
+            "pops (actor, key, val) (3), returns none (delta -3)",
+        )),
+        "SpawnerGetModelName" => Some((
+            Some(3),
+            1,
+            RET_STR,
+            Confidence::Proven,
+            "pops (spawner, param_set, prefix) (3), pushes model_name (delta -2)",
+        )),
+        "RegisterSpawnedActor" | "SpawnerGetHeadingFromLookAtPoint" => Some((
+            Some(5),
+            if name == "RegisterSpawnedActor" { 1 } else { 0 },
+            if name == "RegisterSpawnedActor" { RET_INT } else { RET_NONE },
+            Confidence::Proven,
+            "pops 5 args",
+        )),
+        "ActorCreateFromParameterSet" => Some((
+            Some(7),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops 7 args, pushes spawned handle (delta -6)",
+        )),
+        "ActorCreateFromParameterSetWithScale" => Some((
+            Some(10),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops 10 args, pushes spawned handle (delta -9)",
+        )),
+        "ActorCreateFromParametersWithPrefixWithScale" => Some((
+            Some(11),
+            1,
+            RET_HANDLE,
+            Confidence::Proven,
+            "pops 11 args, pushes spawned handle (delta -10)",
         )),
         "SetPropertyBool" => Some((
             Some(3),

@@ -712,10 +712,14 @@ pub struct ScriptWorld {
 impl ScriptWorld {
     pub fn spawn(&mut self, name: impl Into<String>, script: &SxScript) -> u32 {
         let handle = (self.instances.len() + 1) as u32;
+        self.spawn_with_handle(handle, name, script);
+        handle
+    }
+
+    pub fn spawn_with_handle(&mut self, handle: u32, name: impl Into<String>, script: &SxScript) {
         let mut inst = ScriptInstance::new(name, script, handle);
         inst.start();
         self.instances.push(inst);
-        handle
     }
 
     pub fn send_to_actor(&mut self, target: u32, sender: u32, msg: String, data: Value) {

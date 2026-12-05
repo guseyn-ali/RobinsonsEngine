@@ -1247,6 +1247,11 @@ fn screenshot(
             }
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
+                if let Some(root) = music::game_root(&cli.file) {
+                    if s.take_new_cast(&root, scene, cast) {
+                        upload_movers(&mut r, cast, &pickups);
+                    }
+                }
                 if cut_player.is_none() {
                     if let Some(spec) = s.pending_cutscene.take() {
                         cut_player = start_script_cutscene(
