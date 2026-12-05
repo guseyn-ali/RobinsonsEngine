@@ -93,11 +93,9 @@ for every name and delta `mtr sx natives` reports.
 | 67 | ❌ **differ** |
 | 3 | not in the exe |
 
-Of the 67 that differ:
-- 66 have the same net stack change as ours (`pushes − pops`).
-- **`GetHitReactParameters` is wrong in net change too:** ours is `0/6`, the exe is `1/7`.
-
-So in all 67 our VM keeps the stack balanced but splits it wrongly between arguments and
+All 67 that differ have the same net stack change as ours (`pushes − pops`; checked by
+script). For example `GetHitReactParameters` is `0/6` in ours and `1/7` in the exe, +6
+both ways. So in all 67 our VM keeps the stack balanced but splits it wrongly between arguments and
 results. The host then sees the wrong arguments, and the script gets a leftover argument
 instead of the result.
 
