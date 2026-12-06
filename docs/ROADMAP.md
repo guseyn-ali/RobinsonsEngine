@@ -472,7 +472,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   floor has 1 m holes at x 70.5 and 76.5 under `Egypt_Room2_BrokenFloor7`, whose `Fall14` keys
   drop at 1.0–1.5 s, before Wilbur can get there; `R1_WalkinTrigger12` (x 69.7) sends
   `Tutorial jump`. Checked headless: holding Space from x 65 jumps exactly at both gaps and
-  reaches x 99; Room 1's 0.75/0.85 m ledges are climbed (`ClimbLow`).
+  reaches x 99; Room 1's 0.75/0.85 m ledges are climbed (`ClimbLow`). A jump press counts for
+  0.5 s (guessed buffer): the owner fell into the second gap (x 77) because the jump only fired
+  in the last 1.5 m, 0.3 s at running speed; now one tap ~2–3 m early clears each of Room 3's
+  three gaps (x 70.5, 77, 95).
 - **Open:** the jump scanner's ranges are guesses; the `Tutorial` messages show no hint yet.
   `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
   `Sand_Ladder` tips over (`event1` on `R3_Camera2_go`, which also drops layer 31) but nothing in

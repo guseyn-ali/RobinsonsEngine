@@ -29,6 +29,9 @@ const JUMP_SCAN_MAX: f32 = 4.0; // guessed (the script's untargeted jump goes 3 
 const JUMP_GAP_START_MAX: f32 = 1.5; // guessed: how near the edge he must be
 const JUMP_UP_MAX: f32 = 1.0; // guessed
 const JUMP_DROP_MAX: f32 = 1.0; // guessed: a drop deeper than this is a gap
+/// A jump press is remembered this long, so pressing a little before the edge still jumps
+/// (guessed; without it the owner had a 0.3 s window at a1_egypt Room 3's second gap).
+const JUMP_BUFFER: f32 = 0.5;
 /// How fast he turns to face where he walks (radians per second).
 const TURN_RATE: f32 = 12.0;
 /// Heights above the feet of the two wall-collision spheres (body and chest).
@@ -435,6 +438,8 @@ pub struct Player {
     spawn: Vec3,
     /// Horizontal velocity of a `JumpTo` jump, kept until he lands.
     jump_vel: Option<Vec3>,
+    /// Seconds left of the last jump press (`JUMP_BUFFER`).
+    jump_buffer: f32,
 }
 
 impl Player {
@@ -482,6 +487,7 @@ impl Player {
             landing_kind: LandingKind::Small,
             spawn,
             jump_vel: None,
+            jump_buffer: 0.0,
         }
     }
 
@@ -587,6 +593,11 @@ impl Player {
             self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
         }
         self.update_gadgets(dt, intent);
+        self.jump_buffer = if intent.jump {
+            JUMP_BUFFER
+        } else {
+            (self.jump_buffer - dt).max(0.0)
+        };
         if self.on_ground || !matches!(self.state, PlayerState::Ground | PlayerState::Air) {
             self.jump_vel = None;
         }
@@ -731,7 +742,7 @@ impl Player {
         }
 
         // Vertical: jump, climb obstacle, fall, land.
-        if self.on_ground && intent.jump {
+        if self.on_ground && self.jump_buffer > 0.0 {
             if dir.length() > 0.1 {
                 if let Some((_, wall_n, top_pt)) = probe_ledge_range(
                     self.pos,
@@ -743,6 +754,7 @@ impl Player {
                     &[0.5, 1.0, 1.6],
                 ) {
                     if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y) {
+                        self.jump_buffer = 0.0;
                         self.state = PlayerState::Climb(band);
                         self.state_timer = band.duration();
                         self.pullup_start = self.pos;
@@ -774,11 +786,13 @@ impl Player {
                 &[1.0, 1.6, 2.2],
             );
             if ledge.is_some() {
+                self.jump_buffer = 0.0;
                 self.vel_y = JUMP_SPEED;
                 self.on_ground = false;
                 self.fall_start_y = self.pos.y;
             } else if let Some(target) = scan_jump_target(self.pos, fwd, world) {
                 let (vel, vy) = jump_to_velocity(self.pos, target);
+                self.jump_buffer = 0.0;
                 self.jump_vel = Some(vel);
                 self.vel_y = vy;
                 self.on_ground = false;
@@ -1760,6 +1774,53 @@ mod tests {
             p.update(DT, jump, &w);
             assert!(p.on_ground && p.pos.y == 0.0, "left the floor at {}", p.pos);
         }
+    }
+
+    #[test]
+    fn a_jump_pressed_just_before_the_edge_still_jumps() {
+        let mut tris: Vec<Tri> = Vec::new();
+        for (z0, z1) in [(-5.0f32, 2.0f32), (3.2, 9.0)] {
+            let (a, b, c, d) = (
+                Vec3::new(-5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z1),
+                Vec3::new(-5.0, 0.0, z1),
+            );
+            tris.push(Tri {
+                a,
+                b: d,
+                c: b,
+                n: Vec3::Y,
+                surface_type: 0,
+            });
+            tris.push(Tri {
+                a: b,
+                b: d,
+                c,
+                n: Vec3::Y,
+                surface_type: 0,
+            });
+        }
+        tris.extend(floor(-10.0));
+        let w = CollisionWorld::from_tris(tris);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, -1.5), 0.0);
+        p.settle(&w);
+        let run = |jump| Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump,
+            ..Default::default()
+        };
+        // One frame of Space 2.0 m before the edge (too far to jump yet), then just running.
+        run_for(&mut p, &w, 0.3, run(false));
+        p.update(DT, run(true), &w);
+        assert!(p.on_ground, "jumped too early at z {}", p.pos.z);
+        run_for(&mut p, &w, 1.0, run(false));
+        assert!(
+            p.pos.y == 0.0 && p.pos.z > 3.2,
+            "fell in: ended at {}",
+            p.pos
+        );
     }
 
     #[test]
