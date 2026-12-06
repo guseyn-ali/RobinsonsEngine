@@ -704,8 +704,27 @@ impl Player {
             dir = v.normalize_or_zero();
         }
         let steps = (total.length() / MAX_STEP_MOVE).ceil().max(1.0) as usize;
+        let walking = self.on_ground && self.jump_vel.is_none();
         for _ in 0..steps {
-            self.pos += total / steps as f32;
+            let step = total / steps as f32;
+            if walking {
+                // Edge guard (owner: in a1_egypt Room 3 invisible walls stop you at the
+                // gaps and you must jump): he won't walk over a drop that would kill him.
+                // Try the step, then each axis alone to slide along the edge.
+                let ok = [
+                    step,
+                    Vec3::new(step.x, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, step.z),
+                ]
+                .into_iter()
+                .find(|&s| !deadly_drop(self.pos + s, s, world));
+                match ok {
+                    Some(s) => self.pos += s,
+                    None => continue,
+                }
+            } else {
+                self.pos += step;
+            }
             self.resolve_walls(world);
             if self.on_ground {
                 self.follow_ground(world);
@@ -1439,6 +1458,17 @@ fn feet_floor(world: &CollisionWorld, pos: Vec3) -> Option<(f32, Vec3)> {
         .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// True when there is no floor under `pos` within `FALL_DEATH_DISTANCE` (and none a step
+/// up), nor 0.6 m further along `step`: walking there would mean a fatal or bottomless fall.
+/// Guessed rule for the engine's edge guard; shorter drops (Room 1's ledges, stairs) and
+/// cracks under 0.6 m stay walkable. Room 3's gaps are 1-2 m wide.
+fn deadly_drop(pos: Vec3, step: Vec3, world: &CollisionWorld) -> bool {
+    let ahead = pos + step.normalize_or_zero() * 0.6;
+    [pos, ahead]
+        .iter()
+        .all(|&p| world.floor(p, STEP, FALL_DEATH_DISTANCE).is_none())
+}
+
 /// Stand-in for the engine's jump scanner: the landing point ahead along `fwd`, past a gap
 /// (no floor within `JUMP_DROP_MAX` below the feet) that starts within `JUMP_GAP_START_MAX`,
 /// or on a raised floor (more than a step, up to `JUMP_UP_MAX`) that close. The landing must
@@ -1819,6 +1849,49 @@ mod tests {
         assert!(
             p.pos.y == 0.0 && p.pos.z > 3.2,
             "fell in: ended at {}",
+            p.pos
+        );
+    }
+
+    #[test]
+    fn stops_at_a_bottomless_edge_and_slides_along_it() {
+        // Floor only for z < 2: beyond it nothing at all.
+        let (a, b, c, d) = (
+            Vec3::new(-5.0, 0.0, -5.0),
+            Vec3::new(5.0, 0.0, -5.0),
+            Vec3::new(5.0, 0.0, 2.0),
+            Vec3::new(-5.0, 0.0, 2.0),
+        );
+        let w = CollisionWorld::from_tris(vec![
+            Tri {
+                a,
+                b: d,
+                c: b,
+                n: Vec3::Y,
+                surface_type: 0,
+            },
+            Tri {
+                a: b,
+                b: d,
+                c,
+                n: Vec3::Y,
+                surface_type: 0,
+            },
+        ]);
+        let mut p = Player::new(Vec3::ZERO, 0.0);
+        p.settle(&w);
+        run_for(&mut p, &w, 2.0, walk(Vec3::Z));
+        assert!(
+            p.on_ground && p.pos.y == 0.0 && p.pos.z <= 2.0,
+            "walked off: {}",
+            p.pos
+        );
+        // Pushing diagonally into the edge still moves him along it.
+        let x0 = p.pos.x;
+        run_for(&mut p, &w, 0.5, walk(Vec3::new(1.0, 0.0, 1.0).normalize()));
+        assert!(
+            p.on_ground && p.pos.x > x0 + 0.5,
+            "stuck at the edge: {}",
             p.pos
         );
     }

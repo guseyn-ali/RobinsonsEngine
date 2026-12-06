@@ -476,6 +476,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   0.5 s (guessed buffer): the owner fell into the second gap (x 77) because the jump only fired
   in the last 1.5 m, 0.3 s at running speed; now one tap ~2–3 m early clears each of Room 3's
   three gaps (x 70.5, 77, 95).
+  Edge guard (owner: invisible walls stop you at Room 3's gaps; nothing in `0x280`, `0x281` is
+  a spatial tree, no script or `biped.var` setting, so it is engine code): Wilbur won't walk
+  where there is no floor within the death-fall distance (12 m, guessed) and none 0.6 m on; he
+  slides along the edge. Checked: without Space he stops at x 69.97 by the first gap.
 - **Open:** the jump scanner's ranges are guesses; the `Tutorial` messages show no hint yet.
   `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
   `Sand_Ladder` tips over (`event1` on `R3_Camera2_go`, which also drops layer 31) but nothing in
