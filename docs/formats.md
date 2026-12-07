@@ -694,8 +694,11 @@ a2_oldtown2, a3_industries) have only `LightBloom.var`. The syntax is
   - Linear fog runs from `fogNear` to `fogFar` (metres) towards `fogColorR/G/B`. `fogDensity`
     is always 1 in the files, which suggests linear rather than exponential fog.
   - `baseFOV` is the field of view (65 in every level). The viewer uses it as the vertical angle.
-  - `clipNear`/`clipFar`, `fadeSpan`, `defaultShutdownDistance`, `deathPlaneY` and
-    `fallToDeathDistance` are not used yet. `clipFar` (75) is shorter than `fogFar`, so the game
+  - `fallToDeathDistance` (8 in most levels, 12 in `a2_magma_interior`, 200 in
+    `a1_robinson_storage`) is the drop the viewer's edge guard won't let Wilbur walk off
+    (the exe's `GetFallToDeathDistance` reads a per-level global).
+  - `clipNear`/`clipFar`, `fadeSpan`, `defaultShutdownDistance` and `deathPlaneY` are not
+    used yet. `clipFar` (75) is shorter than `fogFar`, so the game
     presumably streams or fades distant geometry.
 - **Scene node flag `0x200`** marks the sky dome and far backdrops (`skydome_*`,
   `city_facade*`). The viewer leaves them out of the fog.

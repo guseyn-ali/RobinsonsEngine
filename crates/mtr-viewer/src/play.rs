@@ -164,6 +164,13 @@ impl Play {
         }
 
         let mut player = Player::new(spawn_pos, spawn_facing);
+        if let Some(d) = level_file
+            .parent()
+            .and_then(|dir| crate::look::read(dir, "scene.var"))
+            .and_then(|v| v.number("scene", "fallToDeathDistance"))
+        {
+            player.fall_death = d;
+        }
         player.settle(&world);
         Ok(Some(Play {
             player,

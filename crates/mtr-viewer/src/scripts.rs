@@ -145,6 +145,9 @@ pub struct ScriptRuntime {
     pub host: WorldHost,
     pub trigger_boxes: Vec<TriggerVolume>,
     pub stand_surfaces: Vec<StandSurface>,
+    /// Bottom centres of the pushed props, so a statue pushed onto a pressure plate holds it
+    /// down (a1_egypt `PUSHPULL_STATUE` on `R4_PressurePlate_1` opens `R4_Door1`).
+    pub pushable_feet: Vec<[f32; 3]>,
     pub hidden_actors: HashSet<String>,
     pub node_index_by_name: HashMap<String, usize>,
     pub node_hidden: Vec<bool>,
@@ -571,6 +574,7 @@ impl ScriptRuntime {
             host,
             trigger_boxes,
             stand_surfaces,
+            pushable_feet: Vec::new(),
             hidden_actors: HashSet::new(),
             node_index_by_name,
             node_hidden: vec![false; scene.node_positions.len()],
@@ -715,7 +719,8 @@ impl ScriptRuntime {
                     .map_or([0.0; 3], |(base, cur, _)| {
                         [cur[0] - base[0], cur[1] - base[1], cur[2] - base[2]]
                     });
-                let on = s.holds(pos, offset);
+                let on =
+                    s.holds(pos, offset) || self.pushable_feet.iter().any(|&f| s.holds(f, offset));
                 if on != s.on {
                     s.on = on;
                     let msg = if on { "ActorOn" } else { "ActorOff" };
@@ -1754,6 +1759,12 @@ impl ScriptRuntime {
             }
         }
         if let Some(p) = play {
+            self.pushable_feet = p
+                .world
+                .pushables
+                .iter()
+                .map(|b| (b.center - glam::Vec3::Y * b.half_extents.y).to_array())
+                .collect();
             if let Some(respawn) = self.pending_respawn.take() {
                 p.player.pos = glam::Vec3::from(respawn);
                 if let Some(yaw) = self.pending_respawn_yaw.take() {

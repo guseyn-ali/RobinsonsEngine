@@ -25,7 +25,7 @@ const JUMP_TO_SPEED: f32 = 5.0;
 const JUMP_TO_SHORT: f32 = 1.75;
 /// The jump scanner (in the packed exe) is guessed: it looks this far ahead for a landing
 /// spot past a gap, or a raised floor up to `JUMP_UP_MAX` above the feet.
-const JUMP_SCAN_MAX: f32 = 4.0; // guessed (the script's untargeted jump goes 3 m)
+const JUMP_SCAN_MAX: f32 = 7.0; // guessed: the sand-room bridge gap (`bigjump` hint) is 6 m
 const JUMP_GAP_START_MAX: f32 = 1.5; // guessed: how near the edge he must be
 const JUMP_UP_MAX: f32 = 1.0; // guessed
 const JUMP_DROP_MAX: f32 = 1.0; // guessed: a drop deeper than this is a gap
@@ -77,7 +77,9 @@ const PUSHPULL_REACH: f32 = RADIUS + 0.55; // guessed
 // --- Landing & fall damage constants ---
 const FALL_LAND_MIN: f32 = 1.2; // guessed
 const FALL_RECOVER_DISTANCE: f32 = 4.5; // guessed
-const FALL_DEATH_DISTANCE: f32 = 12.0; // guessed (GetFallToDeathDistance is native in wilbur.sx)
+/// Default for `Player::fall_death`: each level's `scene.var` sets `fallToDeathDistance`
+/// (8 in most; read by the native `GetFallToDeathDistance`).
+const FALL_DEATH_DISTANCE: f32 = 8.0;
 const LAND_SMALL_TIME: f32 = 160.0 / 300.0; // data: wilbur.mdb clip 18 otion_landsmall end=160 @ 300 ticks/s
 const LAND_RUN_TIME: f32 = 130.0 / 300.0; // data: wilbur.mdb clip 19 _motion_landrun end=130 @ 300 ticks/s
 const LAND_RECOVER_TIME: f32 = 250.0 / 300.0; // data: wilbur.mdb clip 17 _motion_landbig end=250 @ 300 ticks/s
@@ -440,6 +442,9 @@ pub struct Player {
     jump_vel: Option<Vec3>,
     /// Seconds left of the last jump press (`JUMP_BUFFER`).
     jump_buffer: f32,
+    /// A fall this long kills him, and he won't walk over a drop this deep (the level's
+    /// `scene.var` `fallToDeathDistance`).
+    pub fall_death: f32,
 }
 
 impl Player {
@@ -488,6 +493,7 @@ impl Player {
             spawn,
             jump_vel: None,
             jump_buffer: 0.0,
+            fall_death: FALL_DEATH_DISTANCE,
         }
     }
 
@@ -671,7 +677,8 @@ impl Player {
                 ) {
                     Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero()
                 } else {
-                    Vec3::ZERO
+                    // a1_egypt's sidle boxes sit at the ends of the ledge, beside the wall.
+                    nearest_wall(self.pos, world).unwrap_or(Vec3::ZERO)
                 };
                 if wn.length_squared() > 0.5 {
                     self.state = PlayerState::Sidle;
@@ -717,7 +724,7 @@ impl Player {
                     Vec3::new(0.0, 0.0, step.z),
                 ]
                 .into_iter()
-                .find(|&s| !deadly_drop(self.pos + s, s, world));
+                .find(|&s| !deadly_drop(self.pos + s, s, self.fall_death, world));
                 match ok {
                     Some(s) => self.pos += s,
                     None => continue,
@@ -833,7 +840,7 @@ impl Player {
                     self.on_ground = true;
                     let fall_dist = self.fall_start_y - y;
                     self.fall_start_y = y;
-                    if fall_dist >= FALL_DEATH_DISTANCE {
+                    if fall_dist >= self.fall_death {
                         self.respawn();
                         self.settle(world);
                         return;
@@ -858,7 +865,9 @@ impl Player {
             }
             // Fell out of the level: start again at the spawn point.
             if self.pos.y < world.min.y - 20.0 {
+                let fall_death = self.fall_death;
                 *self = Player::new(self.spawn, self.facing);
+                self.fall_death = fall_death;
             }
         } else {
             self.fall_start_y = self.pos.y;
@@ -1085,8 +1094,26 @@ impl Player {
         let side = dir.dot(right);
         if side.abs() > 0.2 {
             let sign = side.signum();
-            let cand = self.pos + right * (sign * SIDLE_SPEED * dt);
-            if world.sidle_zones.iter().any(|z| z.contains(cand)) {
+            let step = self.pos + right * (sign * SIDLE_SPEED * dt);
+            // Between a1_egypt's sidle boxes (one at each end of the ledge) he keeps sidling
+            // while the floor is a narrow ledge, turning with the wall round its bends. The
+            // ledges are ~0.5 m wide and curve, so the step hugs inward to stay on them.
+            let cand = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+                .into_iter()
+                .map(|k| step + into_wall * k)
+                .find(|&c| world.floor(c, STEP, STEP).is_some())
+                .unwrap_or(step);
+            let on_ledge = world.floor(cand, STEP, STEP).is_some()
+                && world
+                    .floor(cand + wall_n * (RADIUS + 0.6), STEP, STEP)
+                    .is_none();
+            if world.sidle_zones.iter().any(|z| z.contains(cand)) || on_ledge {
+                if let Some(n) = nearest_wall(cand, world) {
+                    if n.dot(wall_n) > 0.5 {
+                        self.ledge_normal = n;
+                        self.facing = (-n.x).atan2(-n.z);
+                    }
+                }
                 self.pos = cand;
                 self.resolve_walls(world);
                 if self.on_ground {
@@ -1184,7 +1211,9 @@ impl Player {
 
     /// Back to the spawn point, standing still.
     pub fn respawn(&mut self) {
+        let fall_death = self.fall_death;
         *self = Player::new(self.spawn, self.facing);
+        self.fall_death = fall_death;
         self.vel_y = 0.0;
     }
 
@@ -1458,15 +1487,32 @@ fn feet_floor(world: &CollisionWorld, pos: Vec3) -> Option<(f32, Vec3)> {
         .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
-/// True when there is no floor under `pos` within `FALL_DEATH_DISTANCE` (and none a step
+/// True when there is no floor under `pos` within `fall_death` (and none a step
 /// up), nor 0.6 m further along `step`: walking there would mean a fatal or bottomless fall.
 /// Guessed rule for the engine's edge guard; shorter drops (Room 1's ledges, stairs) and
 /// cracks under 0.6 m stay walkable. Room 3's gaps are 1-2 m wide.
-fn deadly_drop(pos: Vec3, step: Vec3, world: &CollisionWorld) -> bool {
+fn deadly_drop(pos: Vec3, step: Vec3, fall_death: f32, world: &CollisionWorld) -> bool {
     let ahead = pos + step.normalize_or_zero() * 0.6;
     [pos, ahead]
         .iter()
-        .all(|&p| world.floor(p, STEP, FALL_DEATH_DISTANCE).is_none())
+        .all(|&p| world.floor(p, STEP, fall_death).is_none())
+}
+
+/// Outward normal of the nearest wall within `SIDLE_WALL_REACH` around `pos` (rays at
+/// chest height in 16 directions).
+fn nearest_wall(pos: Vec3, world: &CollisionWorld) -> Option<Vec3> {
+    let from = pos + Vec3::Y * 0.8;
+    (0..16)
+        .filter_map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 16.0;
+            let d = Vec3::new(a.sin(), 0.0, a.cos());
+            let (t, tri) = world.ray_hit(from, from + d * SIDLE_WALL_REACH)?;
+            let n = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
+            let n = if n.dot(d) > 0.0 { -n } else { n };
+            (tri.n.y.abs() < 0.3 && n.length_squared() > 0.5).then_some((t, n))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, n)| n)
 }
 
 /// Stand-in for the engine's jump scanner: the landing point ahead along `fwd`, past a gap
@@ -1496,7 +1542,9 @@ fn scan_jump_target(pos: Vec3, fwd: Vec3, world: &CollisionWorld) -> Option<Vec3
             }
             Some(y) => {
                 let raised = y > pos.y + STEP;
-                if raised && s > JUMP_GAP_START_MAX {
+                // Jumping up onto something must start close to it; past a gap the far
+                // side may be up to `JUMP_UP_MAX` higher (a1_egypt sand room ledges).
+                if raised && !gap && s > JUMP_GAP_START_MAX {
                     return None;
                 }
                 if gap || raised {

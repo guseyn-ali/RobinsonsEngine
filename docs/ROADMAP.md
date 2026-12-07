@@ -478,16 +478,36 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   three gaps (x 70.5, 77, 95).
   Edge guard (owner: invisible walls stop you at Room 3's gaps; nothing in `0x280`, `0x281` is
   a spatial tree, no script or `biped.var` setting, so it is engine code): Wilbur won't walk
-  where there is no floor within the death-fall distance (12 m, guessed) and none 0.6 m on; he
-  slides along the edge. Checked: without Space he stops at x 69.97 by the first gap.
-- **Open:** the jump scanner's ranges are guesses; the `Tutorial` messages show no hint yet.
+  where there is no floor within the level's `scene.var` `fallToDeathDistance` (8 m in most
+  levels) and none 0.6 m on; he slides along the edge. Checked: without Space he stops at
+  x 69.97 by the first gap.
+  Rest of the route, checked headless in two runs (`--at CP2_Start`, then
+  `--at R3_WalkinTrigger5`, with `--goto` waypoints):
+  - Sand room: three jumps up the ledges, both sidle ledges (`SidleSteps1`/`2`), the crumbling
+    path (`Set68`–`78`), then the rope bridge. Sidle boxes sit only at each end of a ledge; between
+    them he keeps sidling while the floor is a narrow ledge, and the step hugs the wall (the
+    ledges are ~0.5 m wide and curve). The bridge's middle has no planks or collision: a 6 m
+    gap that `R3_WalkinTrigger3` marks `Tutorial bigjump`, so the jump scanner now reaches 7 m
+    (guessed). Behind him `COLL_trig_sandBridge` drops layer 30, the bridge end.
+  - Room 4: `R1_PressurePlate_3` opens `Door5`; pushing `PUSHPULL_STATUE` 4.6 m west puts it on
+    `R4_PressurePlate_1`, which now counts pushed props as well as Wilbur, so `R4_Door1` stays
+    open.
+  - Room 5: `R5_WalkinTrigger2` runs `placeActorAtTarget R5_port1` (new: no level gives it a
+    target, every destination is a player port, so it places the player). `R5_WalkinTrigger3`
+    sends `R5_DeathTrigger1` after him (+65 m in 12 s); running he stays ahead and reaches
+    `R5_LevelSwitch`, `SwitchLevel("A1_Robinson")`.
+  Headless runs no longer pile up GPU writes: moving pieces rewrote their vertex buffers every
+  frame with nothing submitted until the shot (~30 MB per simulated second; long runs ran the
+  owner's laptop out of memory). The loop now flushes once a second: peak 0.9–1.0 GB.
+- **Open:** the jump scanner's ranges are guesses (7 m for the bridge); the `Tutorial`
+  messages show no hint yet. Holding Space on `R1_PressurePlate_1` makes a small jump (it did
+  before the 7 m change too). Walk-in triggers marked `pushpull_included` still test only
+  Wilbur. Not yet played start to finish in one go, or in the window.
   `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
   `Sand_Ladder` tips over (`event1` on `R3_Camera2_go`, which also drops layer 31) but nothing in
   the `.AP` sends that message, and its ladder path stays climbable.
-- **Next:** walk the rest of the route (R3 from `CP2_Start`, where the floor falls behind you
-  (`Trigger_Set50BFall` turns layer 3, the ladder-top floor, off) → `Final_spawn`,
-  exit `R5_LevelSwitch` → `a1_robinson`) and fix what breaks; owner check in
-  the window. Then the next story levels: `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.
+- **Next:** owner play-test of the whole level in the window. Then the next story levels:
+  `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.
 
 ## Research (original executable)
 

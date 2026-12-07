@@ -1601,6 +1601,30 @@ impl WorldHost {
                 true
             }
             "none" => true,
+            // a1_egypt `R5_WalkinTrigger2`: puts the player at `R5_port1`, past the death
+            // trigger the chase then sends after him. No level gives it a `commandTarget` and
+            // every destination is a player port (`MR_PlayerPort1`, `LO_Avatarport3`), so it
+            // places the player (inferred).
+            "placeactorattarget" => {
+                let dest = cmd
+                    .str("nameofinstance")
+                    .and_then(|n| self.name_to_handle.get(&n.to_ascii_lowercase()))
+                    .and_then(|h| self.actors.get(h))
+                    .map(|a| (a.position, a.base_yaw + a.rot[1]));
+                if let Some((pos, yaw)) = dest {
+                    let t = self.avatar_handle;
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.position = pos;
+                    }
+                    self.pending_actions.push(HostAction::ActorMoved {
+                        actor: t,
+                        position: pos,
+                    });
+                    self.pending_actions
+                        .push(HostAction::TeleportAvatar { pos, yaw });
+                }
+                dest.is_some()
+            }
             "sendmsg" => {
                 let msg = cmd.message.clone().unwrap_or_default();
                 let data = cmd.data.clone().map(Value::Str).unwrap_or(Value::Int(0));
@@ -6887,6 +6911,29 @@ mod tests {
         assert!(host.pending_actions.iter().any(|a| matches!(
             a,
             HostAction::TeleportAvatar { pos, .. } if *pos == [12.0, 3.0, -4.0]
+        )));
+    }
+
+    #[test]
+    fn place_actor_at_target_moves_the_triggering_player() {
+        let mut host = WorldHost::new("a1_egypt");
+        host.register_actor(1, "avatar", [0.0, 0.0, 0.0]);
+        host.register_actor(2, "trigger", [0.0, 0.0, 0.0]);
+        host.register_actor(3, "port", [5.0, 2.0, 9.0]);
+        host.avatar_handle = 1;
+        let p: Vec<(String, String)> = [
+            ("entrycmd/commandType", "placeActorAtTarget"),
+            ("entrycmd/nameOfInstance", "port"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(2, &p);
+        assert!(host.run_command_block(2, "entrycmd", 1));
+        assert_eq!(host.actors[&1].position, [5.0, 2.0, 9.0]);
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::TeleportAvatar { pos, .. } if *pos == [5.0, 2.0, 9.0]
         )));
     }
 
