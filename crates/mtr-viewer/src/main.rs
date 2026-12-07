@@ -1392,6 +1392,13 @@ fn screenshot(
                     s.host.set_camera_pose(v.eye, v.target);
                 }
             }
+            // Nothing is drawn until the end, so the moving pieces' buffer writes would pile
+            // up in wgpu's staging memory (~30 MB per simulated second; long runs ran the
+            // owner's laptop out of memory). Flush them once a second.
+            if step_idx % 60 == 59 {
+                r.queue.submit([]);
+                let _ = r.device.poll(wgpu::PollType::Wait);
+            }
         }
         if let (Some(tr), Some(path)) = (trace, &cli.trace_player) {
             tr.write(path)?;
