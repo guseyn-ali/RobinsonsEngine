@@ -496,6 +496,18 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
     target, every destination is a player port, so it places the player). `R5_WalkinTrigger3`
     sends `R5_DeathTrigger1` after him (+65 m in 12 s); running he stays ahead and reaches
     `R5_LevelSwitch`, `SwitchLevel("A1_Robinson")`.
+  Camera cutscenes (owner: Room 5 is a chase from a rolling stone head): `pathfollowercam.sx`
+  cameras with `ai/isCutscene=True` now hold Wilbur still, and when the shot ends the camera is
+  sent `EndPathFollowerCam`, so its `ai/stopMsg` goes out. That chains the sand-room intro
+  (`R3_Camera1` -> `R3_Camera2_go`: the second shot, `Sand_Ladder` tips, layer 31 off) and
+  Room 5 (`R5_Camera1` -> `Go_Controller_Set43`: the `Head` rolls, `Fall43` over 23 s, and
+  `R5_WalkinTrigger3` turns on). That trigger fires for Wilbur already inside it only through
+  `walkintrigger.sx` `HandleD_Activate`, which needed the `ActorValid` native (exe handler
+  0x5be110, 1 arg, returns int; 49 calls in 21 scripts, was unknown and returned 0). Checked
+  headless: the chase runs, `R5_DeathTrigger1` follows, Wilbur outruns it; a shot looking back
+  shows the stone ball rolling behind him. `R3_Cam1target1`/`R3_Cam2target1` don't exist in the
+  level, so those shots look at Wilbur (guessed). vm scan: 0 faults; with `ActorValid`
+  a1_sciencefair runs 5 more messages.
   Checkpoints: the level's `checkpointStart` `.AP` commands now set the respawn point (before,
   every death went back to the level start). `CP2_Start` gives an exact spot by the ladder top;
   the others use where Wilbur is, or a named point.
@@ -505,7 +517,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Open:** the jump scanner's ranges are guesses (7 m for the bridge); the `Tutorial`
   messages show no hint yet. Holding Space on `R1_PressurePlate_1` makes a small jump (it did
   before the 7 m change too). Walk-in triggers marked `pushpull_included` still test only
-  Wilbur. Not yet played start to finish in one go, or in the window.
+  Wilbur. Camera cutscenes can't be skipped yet (`ai/abortable`). Is the sand-room
+  ledge edge a stop (like Room 3) or a fall into the sand? (asked the owner).
   `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
   `Sand_Ladder` tips over (`event1` on `R3_Camera2_go`, which also drops layer 31) but nothing in
   the `.AP` sends that message, and its ladder path stays climbable.

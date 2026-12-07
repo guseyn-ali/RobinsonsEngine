@@ -1243,7 +1243,8 @@ fn screenshot(
             if let Some(s) = scripts.as_mut() {
                 s.sync_player_gadgets(&mut p.player);
             }
-            let mut intent = if cut_player.is_some() {
+            let cam_cutscene = gc.as_ref().is_some_and(|g| g.in_cutscene());
+            let mut intent = if cut_player.is_some() || cam_cutscene {
                 player::Intent::default()
             } else {
                 intent_from_keys(&keys, &cam)
@@ -1261,7 +1262,7 @@ fn screenshot(
                         at.z
                     );
                 }
-                if cut_player.is_none() {
+                if cut_player.is_none() && !cam_cutscene {
                     intent.direction = dir.map(Vec3::from).unwrap_or(Vec3::ZERO);
                     intent.run |= cli.run;
                     intent.jump |= w.stuck(p.player.pos.to_array(), t);
@@ -1390,6 +1391,9 @@ fn screenshot(
                 if let Some(s) = scripts.as_mut() {
                     let v = g.view();
                     s.host.set_camera_pose(v.eye, v.target);
+                    for h in g.take_ended_path_cams() {
+                        s.end_path_cam(h);
+                    }
                 }
             }
             // Nothing is drawn until the end, so the moving pieces' buffer writes would pile
@@ -2062,7 +2066,7 @@ impl ApplicationHandler for App {
                         if let Some(sc) = self.scripts.as_mut() {
                             sc.sync_player_gadgets(&mut p.player);
                         }
-                        let intent = if self.cutscene.is_some() {
+                        let intent = if self.cutscene.is_some() || self.gamecam.in_cutscene() {
                             player::Intent::default()
                         } else {
                             intent_from_keys(&s.keys, &s.camera)
@@ -2153,6 +2157,9 @@ impl ApplicationHandler for App {
                         if let Some(sc) = &mut self.scripts {
                             let v = self.gamecam.view();
                             sc.host.set_camera_pose(v.eye, v.target);
+                            for h in self.gamecam.take_ended_path_cams() {
+                                sc.end_path_cam(h);
+                            }
                         }
                     }
                     _ => s.camera.fly(&s.keys, dt),

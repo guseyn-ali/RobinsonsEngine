@@ -173,6 +173,7 @@ fn exe_signature(name: &str) -> Option<NativeSig> {
         "ActorScale" => (4, &[], "Wilbur.exe handler 0x5be200"),
         "ActorGetScale" => (1, &[F, F, F], "Wilbur.exe handler 0x5bf500"),
         "ActorIsValid" => (1, &[I], "Wilbur.exe handler 0x5bff80"),
+        "ActorValid" => (1, &[I], "Wilbur.exe handler 0x5be110"),
         "ActorGetInstanceName" => (1, &[RetType::Str], "Wilbur.exe handler 0x5bf200"),
         "FindActorByInstanceNameNoAssert" => (1, &[H], "Wilbur.exe handler 0x5be9a0"),
         "sin" | "asin" | "cos" | "acos" | "sqrt" | "exp" | "floor" | "ceil" | "round" | "frac"

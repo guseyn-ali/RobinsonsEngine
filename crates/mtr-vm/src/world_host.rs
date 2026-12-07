@@ -5204,7 +5204,10 @@ impl Host for WorldHost {
                 let b = args.get(1).map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(stricmp(&a, &b))]
             }
-            "ActorIsValid" => {
+            // `ActorValid` (exe handler 0x5be110) and `ActorIsValid` (0x5bff80) both take a
+            // handle and return an int (exe arity table); `walkintrigger.sx` `HandleD_Activate`
+            // needs it to fire for an actor already inside when the trigger turns on.
+            "ActorIsValid" | "ActorValid" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(0);
                 vec![Value::Int(i32::from(self.actors.contains_key(&h)))]

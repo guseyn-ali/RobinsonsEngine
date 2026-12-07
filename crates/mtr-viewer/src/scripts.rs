@@ -1327,6 +1327,21 @@ impl ScriptRuntime {
         let text = |k: &str| a.params.get(k).map(|v| v.as_str()).unwrap_or_default();
         let num = |k: &str| text(k).trim().parse::<f32>().ok();
         let setup = self.path_cam_setup.get(&actor).cloned().unwrap_or_default();
+        // a1_egypt's `R3_Camera1`/`2` name targets (`R3_Cam1target1`, `R3_Cam2target1`) that
+        // the level doesn't have; the script then aims at the origin. Look at Wilbur instead
+        // (guessed: what the game does with a missing target is unknown).
+        let target_name = text("path_target_actor").trim().to_ascii_lowercase();
+        let target_missing =
+            !target_name.is_empty() && !self.host.name_to_handle.contains_key(&target_name);
+        let setup = if target_missing {
+            PathCamSetup {
+                target_point: None,
+                target_actor: None,
+                ..setup
+            }
+        } else {
+            setup
+        };
         let target_point = setup.target_point.or_else(|| {
             setup
                 .target_actor
@@ -1363,12 +1378,24 @@ impl ScriptRuntime {
             );
             crate::gamecam::CamRig::Fixed(a.position)
         };
+        let cutscene = text("ai/iscutscene").trim().eq_ignore_ascii_case("true");
         self.pending_cam
             .push(crate::gamecam::CameraEvent::PathCamStart {
                 rig,
                 target_point,
                 time_active: setup.time_active,
+                owner: Some(actor),
+                cutscene,
             });
+    }
+
+    /// A path camera's shot is over: `pathfollowercam.sx` `Handle_EndPathFollowerCam` then
+    /// sends its `ai/stopMsg` (a1_egypt `R5_Camera1` -> `Go_Controller_Set43`, the head roll).
+    pub fn end_path_cam(&mut self, actor: u32) {
+        let name = self.host.actors.get(&actor).map(|a| a.name.clone());
+        println!("pathcam: {} ended", name.as_deref().unwrap_or("?"));
+        self.world
+            .send_to_actor(actor, actor, "EndPathFollowerCam".into(), Value::Int(0));
     }
 
     fn step_ai_terrain_collision(
