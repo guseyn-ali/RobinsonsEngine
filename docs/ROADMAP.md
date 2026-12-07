@@ -496,6 +496,9 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
     target, every destination is a player port, so it places the player). `R5_WalkinTrigger3`
     sends `R5_DeathTrigger1` after him (+65 m in 12 s); running he stays ahead and reaches
     `R5_LevelSwitch`, `SwitchLevel("A1_Robinson")`.
+  Checkpoints: the level's `checkpointStart` `.AP` commands now set the respawn point (before,
+  every death went back to the level start). `CP2_Start` gives an exact spot by the ladder top;
+  the others use where Wilbur is, or a named point.
   Headless runs no longer pile up GPU writes: moving pieces rewrote their vertex buffers every
   frame with nothing submitted until the shot (~30 MB per simulated second; long runs ran the
   owner's laptop out of memory). The loop now flushes once a second: peak 0.9–1.0 GB.

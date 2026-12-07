@@ -1601,6 +1601,45 @@ impl WorldHost {
                 true
             }
             "none" => true,
+            // `.AP` checkpoints (a1_egypt `CP1`, `CP2_Start`, ...). Where the player comes back:
+            // `ai/nCurrentLoc` where he is now, `ai/nWorldLoc` `worldPosX/Y/Z`, `ai/nNamedPtLoc`
+            // the point `strNamedPtRespawn` (12 / 3 / 21 uses across the levels).
+            "checkpointstart" => {
+                let here = self.actors.get(&self.avatar_handle).map(|a| a.position);
+                let pos = match cmd
+                    .str("ai/nrespawnlocation")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "ai/nworldloc" => match (
+                        cmd.f32("worldposx"),
+                        cmd.f32("worldposy"),
+                        cmd.f32("worldposz"),
+                    ) {
+                        (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                        _ => here,
+                    },
+                    "ai/nnamedptloc" => cmd
+                        .str("strnamedptrespawn")
+                        .map(str::to_ascii_lowercase)
+                        .and_then(|n| {
+                            self.named_points.get(&n).copied().or_else(|| {
+                                self.name_to_handle
+                                    .get(&n)
+                                    .and_then(|h| self.actors.get(h))
+                                    .map(|a| a.position)
+                            })
+                        })
+                        .or(here),
+                    _ => here,
+                };
+                if let Some(pos) = pos {
+                    self.pending_actions.push(HostAction::SetCheckpoint { pos });
+                }
+                true
+            }
+            "checkpointfinish" => true,
             // a1_egypt `R5_WalkinTrigger2`: puts the player at `R5_port1`, past the death
             // trigger the chase then sends after him. No level gives it a `commandTarget` and
             // every destination is a player port (`MR_PlayerPort1`, `LO_Avatarport3`), so it
@@ -6912,6 +6951,48 @@ mod tests {
             a,
             HostAction::TeleportAvatar { pos, .. } if *pos == [12.0, 3.0, -4.0]
         )));
+    }
+
+    #[test]
+    fn checkpoint_start_sets_the_respawn_point() {
+        let mut host = WorldHost::new("a1_egypt");
+        host.register_actor(1, "avatar", [1.0, 2.0, 3.0]);
+        host.register_actor(2, "cp_world", [0.0, 0.0, 0.0]);
+        host.register_actor(3, "cp_here", [0.0, 0.0, 0.0]);
+        host.avatar_handle = 1;
+        let sec = |kv: &[(&str, &str)]| -> Vec<(String, String)> {
+            kv.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        host.load_ap_section(
+            2,
+            &sec(&[
+                ("entrycmd/commandType", "checkpointStart"),
+                ("entrycmd/ai/nRespawnLocation", "ai/nWorldLoc"),
+                ("entrycmd/worldPosX", "159.5"),
+                ("entrycmd/worldPosY", "7.25"),
+                ("entrycmd/worldPosZ", "-129.5"),
+            ]),
+        );
+        host.load_ap_section(
+            3,
+            &sec(&[
+                ("exitcmd/commandType", "checkpointStart"),
+                ("exitcmd/ai/nRespawnLocation", "ai/nCurrentLoc"),
+            ]),
+        );
+        assert!(host.run_command_block(2, "entrycmd", 1));
+        assert!(host.run_command_block(3, "exitcmd", 1));
+        let set: Vec<[f32; 3]> = host
+            .pending_actions
+            .iter()
+            .filter_map(|a| match a {
+                HostAction::SetCheckpoint { pos } => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(set, vec![[159.5, 7.25, -129.5], [1.0, 2.0, 3.0]]);
     }
 
     #[test]
