@@ -537,6 +537,13 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - Scanner (`weapon:scannerSweep`) now scans `propScannable` actors (`s:<propScannableName>` + `ScanToggler` `"scanned"` message) and locks onto the aim-assist-selected target so `garage_panel` (priority 1) isn't blocked by `door_lobby` (priority 0).
   - `cutscene::resolve_cut_path` resolves extensionless and mixed-case mission cutscene names (`fy_001` -> `fy_001.cut`, `lz_001.cut`, `fy_004.cut`, `gb_001.cut`).
   - Verified headless in `a1_robinson`: Mission 0 (`mainzero`) end-to-end — talk to Franny (`fy_001.cut` + `pd:repairdoorstart`), talk to Uncle Lazlo (`lz_001.cut` + `bprint:scanner`), gather 10/10/10 (`pd:gathered10`), craft `weapon:scannerSweep` at `Transmogrifier` (`pd:builtScanner` -> `pd:scandoor`), scan `garage_panel` (`s:SO_keypad` -> `pd:scandoor_finished` -> `pd:fetchscannercomplete` + `fy_004.cut`, screenshot checked by eye); talk to Grandpa Bud (`gb_001.cut` + `pd:grandpastart`); `Switch_Level_Trigger3` after `garagedoor_go` -> `SwitchLevel("A1_subbasement")`.
+- **Review (Claude, K1):** E9b's open item "aim assist ignores propTargetablePriority" was
+  real: `.AP` values are strings and `Value::as_i32` read them all as 0, so `garage_panel`
+  (priority 1) lost to `door_lobby` from most angles. Fixed. Mission 0 re-run headless in
+  segments (Franny → Lazlo → craft at the Transmogrifier, walked to from Lazlo's lab →
+  scan from the side → `fy_004`; Grandpa Bud after). Lazlo and Grandpa Bud correctly refuse
+  before their gates. Egypt routes give the same results as S1. Mission natives,
+  `GetMissionState`'s 0/1/2 and the auto-craft stand-in are now marked ❓ (stubs in scans).
 - **Open:**
   - Mission 1 (`mainone`) full walkthrough across hub sub-levels: Grandpa's teeth (`mission:grandpasteeth` in Music Room), Uncle Art (`a1_robinsonhouse_ext` + 5 Zumzats), Aunt Billie (`a1_robinson_trainroom`), Uncle Lazlo (`bprint:housekey` + `skeleton_alloy`), Uncle Gaston's Cannon Room challenge (`pd:ccComplete` -> `YoureDoneDell` -> `garagedoor_go`).
   - Transmogrifier UI screen (`WilburInventoryPg2`) currently auto-crafts the highest-priority affordable owned blueprint until `F12`/`E10` UI screens land.

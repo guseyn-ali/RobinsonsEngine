@@ -41,7 +41,10 @@ pub fn resolve_cut_path(level_file: &Path, spec: &str) -> Option<PathBuf> {
         return Some(found);
     }
     // Case-insensitive fallback in data/cutscene for mixed-case mission cutscene names.
-    let base = Path::new(&rel).file_name()?.to_string_lossy().to_ascii_lowercase();
+    let base = Path::new(&rel)
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
     let want = if base.ends_with(".cut") {
         base
     } else {

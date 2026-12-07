@@ -2995,13 +2995,18 @@ impl Host for WorldHost {
                 let item = args.get(1).map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(self.game_state.get_inventory(&item))]
             }
+            // ❓ All three take no arguments. Scripts call `MissionTaskComplete()` right after
+            // `SetPersistentGlobalData("pd:<task>", 1)`, so it reads as "re-check task
+            // conditions"; the port does exactly that. What the exe really does is unread.
             "StartMission" | "MissionTaskComplete" | "RestoreMissionStates" => {
-                self.record_call(name, ImplKind::Real);
+                self.record_call(name, ImplKind::Stub);
                 self.sync_missions();
                 Vec::new()
             }
+            // ❓ Return values 1 = has an open task, 2 = all done, 0 = none are the port's
+            // choice; the exe's encoding is unread.
             "GetMissionState" => {
-                self.record_call(name, ImplKind::Real);
+                self.record_call(name, ImplKind::Stub);
                 let state = match args.first() {
                     Some(Value::Handle(h)) => {
                         let m = self.actor_mission_name(*h).unwrap_or_default();
@@ -5670,6 +5675,8 @@ impl Host for WorldHost {
             "FrontEnd_StartScreen" => {
                 self.record_call(name, ImplKind::Stub);
                 let screen = args.first().map(Value::as_str).unwrap_or_default();
+                // ❓ Stand-in: `WilburInventoryPg2` is the screen transmogrofier.sx opens. Until
+                // the inventory UI exists (F12/E10) it crafts the first affordable blueprint.
                 if screen.eq_ignore_ascii_case("WilburInventoryPg2") {
                     match self.game_state.craft_next_blueprint() {
                         Ok((bp_id, item)) => {

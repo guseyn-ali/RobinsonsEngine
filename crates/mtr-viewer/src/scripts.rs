@@ -2308,10 +2308,15 @@ impl ScriptRuntime {
                         .find(|tb| tb.handle == handle)
                         .map(|tb| (glam::Vec3::from(tb.min), glam::Vec3::from(tb.max)))
                 });
+            // `.AP` values are strings ("1"); `Value::as_i32` reads every string as 0, which
+            // made all unscripted props priority 0 (garage_panel lost to door_lobby).
             let priority = actor
                 .params
                 .get("proptargetablepriority")
-                .map(mtr_vm::Value::as_i32)
+                .map(|v| match v {
+                    mtr_vm::Value::Str(s) => s.trim().parse().unwrap_or(0),
+                    other => other.as_i32(),
+                })
                 .unwrap_or(0);
             out.push(crate::combat::HitTarget {
                 handle,

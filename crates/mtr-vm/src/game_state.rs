@@ -264,10 +264,14 @@ impl GameState {
                 if !self.is_task_unlocked(&wkey, idx, task) {
                     continue;
                 }
-                let all_met = task.required_items_to_complete.iter().enumerate().all(|(i, req)| {
-                    let cnt = task.required_item_counts.get(i).copied().unwrap_or(1);
-                    self.has_requirement(req, cnt)
-                });
+                let all_met = task
+                    .required_items_to_complete
+                    .iter()
+                    .enumerate()
+                    .all(|(i, req)| {
+                        let cnt = task.required_item_counts.get(i).copied().unwrap_or(1);
+                        self.has_requirement(req, cnt)
+                    });
                 if all_met {
                     let key = Self::task_key(&wkey, idx, task);
                     self.completed_tasks.insert(key);

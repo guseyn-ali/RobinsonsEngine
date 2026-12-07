@@ -1084,6 +1084,19 @@ Decoded in `crates/mtr-formats/src/tables.rs` and verified across the whole inst
 | `data/playerdb.txt`, `data/trackdb.txt` | Text configs | — | Not used by the port; `trackdb.txt` is a leftover track list. Whether the game reads `playerdb.txt` is ❓ |
 
 * **Cross-reference (`mtr tables scan`):** `.AP` `inventoryName` resolves **0/11** against `inventoryInfo.sca` because `.AP` scripts use free-form progression tokens (`TP_wroom`, `TP_diningroom`, `TP_yard`, `*doorkey`, `skeleton_alloy`, etc.) rather than UI inventory definitions; `.sx` string tables match `inv=42`, `mission=13` table entries.
+* **`*.MISSION` task keys (S2):** the 77 task sections across 6 files use `owner`, `reportto`,
+  `requireditem` and `sayext` (77 each), `levelname` (64), `requireditemtocomplete` (61) with
+  `requireditemcount` (56), flags `inventoryupdate` (60) and `talkto` (22), `cutscene` (47),
+  `endcutscene` (34) and `earneditemaftertalk` (17). Item lists are comma-separated, and a count
+  lines up with the item at the same position. What the port does with them (🔍, from key names
+  plus the a1_robinson Mission 0 run, not from the exe): a task unlocks when its `requireditem`
+  is held, completes when every `requireditemtocomplete` is held (`inventoryupdate`) or when you
+  talk to its `owner`/`reportto` NPC (`talkto`), and then grants `earneditem`. `levelname`,
+  `sayext`, `missionx/y/z` and `encourage`/`greeting` are parsed or kept but not used yet.
+* **`transmogrifierInfo.sca` costs:** all 44 blueprints have `metal`, `synth`, `org`, `rare`; 2
+  also have `item1`, 1 has `item2`. Reading `metal`/`synth`/`org` as costs in the
+  `metallic`/`synthetic`/`organic` pickups is 🔍 (it matches the Mission 0 "gather 10/10/10"
+  task). How `rare` is spent is ❓.
 * **`.sx` switch tables (`table_60`):** `0x002A` (`switch`) indexes into `table_60` (`align_up(s60, 4)`), stored as `(count, default_word)` followed by `count` `(case_val, target_word)` pairs. Checked (K7) on all **365** `0x2A` sites in **85** scripts: 2,372 cases, every target word inside the switch's own function, every record used exactly once, 0 bad. `default_word = 0xFFFF_FFFF` means no default (fall through to the next instruction, which the compiler makes a `jmp` past the case bodies). Case bodies come *before* the switch; the pattern is `cases…; load value; switch #n; jmp end`.
 
 ## ✅ Localisation — `data/lang/*.dct` (`DICT`) and `*.chars`
