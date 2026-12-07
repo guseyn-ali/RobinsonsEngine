@@ -251,6 +251,35 @@ impl ScriptRuntime {
         let scripts_dir = root.join("data/scripts");
         let mut world = ScriptWorld::default();
         let mut host = WorldHost::new(&stem);
+        // Load game data tables for missions, inventory, and Transmogrifier blueprints.
+        if let Ok(f) = std::fs::File::open(root.join("data/mission.hog")) {
+            if let Ok(mut hog) = mtr_formats::hog::Hog::open(f) {
+                let mut mfiles = Vec::new();
+                let entries = hog.entries.clone();
+                for entry in &entries {
+                    if let Ok(slice) = hog.read(entry) {
+                        let text = String::from_utf8_lossy(&slice);
+                        if let Ok(mf) = mtr_formats::tables::parse_mission_file(&text) {
+                            mfiles.push(mf);
+                        }
+                    }
+                }
+                host.game_state.load_mission_defs(mfiles);
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(root.join("data/inventoryInfo/inventoryInfo.sca"))
+        {
+            if let Ok(entries) = mtr_formats::tables::parse_inventory_info(&text) {
+                host.game_state.load_item_defs(entries);
+            }
+        }
+        if let Ok(text) =
+            std::fs::read_to_string(root.join("data/transmogrifierInfo/transmogrifierInfo.sca"))
+        {
+            if let Ok(bps) = mtr_formats::tables::parse_transmogrifier_info(&text) {
+                host.game_state.load_blueprints(bps);
+            }
+        }
         let mut driven = None;
         if let Ok(dbl_bytes) = std::fs::read(file) {
             if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&dbl_bytes) {
@@ -2087,9 +2116,14 @@ impl ScriptRuntime {
         }
     }
 
-    /// Debug/interact key `I`: uses the nearest enabled interactable within 4 m of `pos`.
+    /// Debug/interact key `I`: uses the nearest enabled interactable or active mission NPC within 4 m of `pos`.
     pub fn interact_nearest(&mut self, pos: [f32; 3]) -> bool {
-        let mut best: Option<(u32, f32)> = None;
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Interactable,
+            MissionNpc,
+        }
+        let mut best: Option<(u32, f32, Kind)> = None;
         for (&h, i) in &self.host.interactables {
             if !i.usable() {
                 continue;
@@ -2100,20 +2134,75 @@ impl ScriptRuntime {
             let d2 = (0..3)
                 .map(|k| (a.position[k] - pos[k]).powi(2))
                 .sum::<f32>();
-            if d2 <= 16.0 && best.is_none_or(|(_, bd)| d2 < bd) {
-                best = Some((h, d2));
+            if d2 <= 16.0 && best.is_none_or(|(_, bd, _)| d2 < bd) {
+                best = Some((h, d2, Kind::Interactable));
             }
         }
-        let Some((h, d2)) = best else {
-            println!("scripts: no enabled interactable within 4 m");
+        for (&h, a) in &self.host.actors {
+            if h == 0 || h == self.host.avatar_handle || a.dead || !a.active || a.hidden {
+                continue;
+            }
+            let Some(mname) = self.host.actor_mission_name(h) else {
+                continue;
+            };
+            if !self
+                .host
+                .game_state
+                .npc_has_active_talk(&self.host.world_name, &mname)
+            {
+                continue;
+            }
+            let d2 = (0..3)
+                .map(|k| (a.position[k] - pos[k]).powi(2))
+                .sum::<f32>();
+            if d2 <= 16.0 && best.is_none_or(|(_, bd, _)| d2 < bd) {
+                best = Some((h, d2, Kind::MissionNpc));
+            }
+        }
+        let Some((h, d2, kind)) = best else {
+            println!("scripts: no enabled interactable or mission NPC within 4 m");
             return false;
         };
-        println!(
-            "scripts: interact {} ({:.1} m)",
-            self.actor_name(h),
-            d2.sqrt()
-        );
-        self.host.interact(h)
+        match kind {
+            Kind::Interactable => {
+                println!(
+                    "scripts: interact {} ({:.1} m)",
+                    self.actor_name(h),
+                    d2.sqrt()
+                );
+                let ok = self.host.interact(h);
+                let avatar = self.host.avatar_handle;
+                let _ = self.world.call_actor_function(
+                    h,
+                    "OnInteraction",
+                    &[Value::Handle(avatar)],
+                    4096,
+                    &mut self.host,
+                );
+                ok
+            }
+            Kind::MissionNpc => {
+                println!(
+                    "scripts: talk to {} ({:.1} m)",
+                    self.actor_name(h),
+                    d2.sqrt()
+                );
+                self.host.talk_to_npc(h)
+            }
+        }
+    }
+
+    /// Records a collected world/dropped pickup into `GameState` inventory and re-evaluates missions.
+    pub fn on_pickup_collected(&mut self, kind: &str, _node: &str) {
+        let item = match kind.to_ascii_lowercase().as_str() {
+            "chargeglove" => "weapon:chargeGlove1",
+            "disassembler" => "weapon:disassembler1",
+            "havocglove" => "weapon:havoc2",
+            "scanner" => "weapon:scannerSweep",
+            _ => kind,
+        };
+        self.host.game_state.add_inventory(item, 1);
+        self.host.sync_missions();
     }
 
     /// Prints persistent game state and nearby triggers (debug key `G`).
@@ -2190,6 +2279,7 @@ impl ScriptRuntime {
             // ParmSetInt(self, "propTargetable", 0) (camerabot2.sx on death), and
             // DisassemblerTarget.sx sets IsDisassembling while taken apart. Keys are lowercase.
             let targetable = actor.params.get("proptargetable").and_then(param_flag);
+            let scannable = actor.params.get("propscannable").and_then(param_flag);
             let disassembled = actor
                 .params
                 .get("isdisassembling")
@@ -2198,7 +2288,7 @@ impl ScriptRuntime {
             if targetable == Some(false) || disassembled {
                 continue;
             }
-            if !reactive.contains(&handle) && targetable != Some(true) {
+            if !reactive.contains(&handle) && targetable != Some(true) && scannable != Some(true) {
                 continue;
             }
             let pos = glam::Vec3::from(actor.position);
@@ -2253,8 +2343,8 @@ impl ScriptRuntime {
                         .host
                         .actors
                         .get(target)
-                        .map(|a| a.name.as_str())
-                        .unwrap_or("?");
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "?".to_owned());
                     println!(
                         "combat: MunitionImpactActor({four_cc}) -> {name} (#{target}) dmg={damage}"
                     );
@@ -2274,6 +2364,39 @@ impl ScriptRuntime {
                         "MunitionImpactActor".into(),
                         Value::Int(id),
                     );
+                    if *four_cc == "scan" {
+                        if let Some(a) = self.host.actors.get(target) {
+                            let is_scannable = a
+                                .params
+                                .get("propscannable")
+                                .and_then(param_flag)
+                                .unwrap_or(false);
+                            let scan_name = a
+                                .params
+                                .get("propscannablename")
+                                .map(Value::as_str)
+                                .unwrap_or_default();
+                            let scan_toggler = a
+                                .params
+                                .get("addcomponent_scantoggler")
+                                .and_then(param_flag)
+                                .unwrap_or(false);
+                            if is_scannable && !scan_name.is_empty() {
+                                let item = format!("s:{scan_name}");
+                                println!("scan: scanned {name} (#{target}) -> {item}");
+                                self.host.game_state.add_inventory(&item, 1);
+                                if scan_toggler {
+                                    self.world.send_to_actor(
+                                        *target,
+                                        avatar,
+                                        "scanned".into(),
+                                        Value::Handle(avatar),
+                                    );
+                                }
+                                self.host.sync_missions();
+                            }
+                        }
+                    }
                     self.host.perception_impact(*target, avatar);
                     if *damage > 0.0 {
                         let mut died = false;
@@ -2351,8 +2474,8 @@ impl ScriptRuntime {
                         .host
                         .actors
                         .get(target)
-                        .map(|a| a.name.as_str())
-                        .unwrap_or("?");
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "?".to_owned());
                     let handles_disa = self
                         .world
                         .instances

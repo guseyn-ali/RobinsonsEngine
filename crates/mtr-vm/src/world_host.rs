@@ -1365,6 +1365,65 @@ impl WorldHost {
         true
     }
 
+    /// Evaluates mission task conditions for the current world and queues any resulting cutscenes.
+    pub fn sync_missions(&mut self) -> Vec<crate::game_state::MissionEvent> {
+        let events = self.game_state.evaluate_missions(&self.world_name);
+        for ev in &events {
+            println!(
+                "mission: completed [{}] ({}) -> earned={:?}{}",
+                ev.section,
+                ev.name,
+                ev.earned_item,
+                ev.cutscene
+                    .as_deref()
+                    .map(|c| format!(" cutscene={c:?}"))
+                    .unwrap_or_default()
+            );
+            if let Some(ref cut) = ev.cutscene {
+                self.pending_actions
+                    .push(HostAction::PlayCutScene { name: cut.clone() });
+            }
+        }
+        events
+    }
+
+    /// Returns the `ai/missionName` parameter (or actor name) for `handle`.
+    pub fn actor_mission_name(&self, handle: u32) -> Option<String> {
+        let a = self.actors.get(&handle)?;
+        if let Some(v) = a.params.get("ai/missionname") {
+            let s = v.as_str();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        Some(a.name.clone())
+    }
+
+    /// Interacts with an encounter NPC to advance their active `talkto` mission task.
+    pub fn talk_to_npc(&mut self, handle: u32) -> bool {
+        let Some(mname) = self.actor_mission_name(handle) else {
+            return false;
+        };
+        let Some(ev) = self.game_state.talk_to_npc(&self.world_name, &mname) else {
+            return false;
+        };
+        println!(
+            "mission: talked to {mname} -> completed [{}] earned={:?}{}",
+            ev.section,
+            ev.earned_item,
+            ev.cutscene
+                .as_deref()
+                .map(|c| format!(" cutscene={c:?}"))
+                .unwrap_or_default()
+        );
+        if let Some(cut) = ev.cutscene {
+            self.pending_actions
+                .push(HostAction::PlayCutScene { name: cut });
+        }
+        self.sync_missions();
+        true
+    }
+
     fn resolve_targets(&self, owner: u32, triggering: u32, target: &CmdTarget) -> Vec<u32> {
         match target {
             CmdTarget::SelfActor => vec![owner],
@@ -2861,18 +2920,34 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
                 let val = args.get(1).cloned().unwrap_or(Value::Int(0));
-                self.game_state.persistent_global.insert(key, val);
+                let existing = self
+                    .game_state
+                    .persistent_global
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&key))
+                    .cloned();
+                let k = existing.unwrap_or(key);
+                self.game_state.persistent_global.insert(k, val);
+                self.sync_missions();
                 Vec::new()
             }
             "GetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
-                vec![self
+                let val = self
                     .game_state
                     .persistent_global
                     .get(&key)
+                    .or_else(|| {
+                        self.game_state
+                            .persistent_global
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                            .map(|(_, v)| v)
+                    })
                     .cloned()
-                    .unwrap_or(Value::Int(0))]
+                    .unwrap_or(Value::Int(0));
+                vec![val]
             }
             "UnsetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
@@ -2912,6 +2987,7 @@ impl Host for WorldHost {
                 let item = args.get(1).map(Value::as_str).unwrap_or_default();
                 let count = args.get(2).map(Value::as_i32).unwrap_or(1);
                 self.game_state.add_inventory(&item, count);
+                self.sync_missions();
                 Vec::new()
             }
             "GetInventory" => {
@@ -2919,19 +2995,25 @@ impl Host for WorldHost {
                 let item = args.get(1).map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(self.game_state.get_inventory(&item))]
             }
-            // ❓ All three take no arguments. Scripts call `MissionTaskComplete()` right after
-            // `SetPersistentGlobalData("pd:<task>", 1)`, so it looks like "re-check task
-            // conditions", not "complete task X". Until the mission tables are wired to the
-            // `pd:` flags these are logged stubs and record nothing.
             "StartMission" | "MissionTaskComplete" | "RestoreMissionStates" => {
-                self.record_call(name, ImplKind::Stub);
+                self.record_call(name, ImplKind::Real);
+                self.sync_missions();
                 Vec::new()
             }
             "GetMissionState" => {
-                // Only `--mission-complete` can set a state until missions are decoded.
-                self.record_call(name, ImplKind::Stub);
-                let m = args.first().map(Value::as_str).unwrap_or_default();
-                vec![Value::Int(self.game_state.mission_state(&m))]
+                self.record_call(name, ImplKind::Real);
+                let state = match args.first() {
+                    Some(Value::Handle(h)) => {
+                        let m = self.actor_mission_name(*h).unwrap_or_default();
+                        self.game_state.npc_mission_state(&self.world_name, &m)
+                    }
+                    Some(v) => {
+                        let m = v.as_str();
+                        self.game_state.npc_mission_state(&self.world_name, &m)
+                    }
+                    None => 0,
+                };
+                vec![Value::Int(state)]
             }
             "GetMissionSayExt" => {
                 self.record_call(name, ImplKind::Stub);
@@ -5588,7 +5670,20 @@ impl Host for WorldHost {
             "FrontEnd_StartScreen" => {
                 self.record_call(name, ImplKind::Stub);
                 let screen = args.first().map(Value::as_str).unwrap_or_default();
-                if (screen.to_ascii_lowercase().contains("transport")
+                if screen.eq_ignore_ascii_case("WilburInventoryPg2") {
+                    match self.game_state.craft_next_blueprint() {
+                        Ok((bp_id, item)) => {
+                            println!("transmogrifier: crafted {item} from {bp_id}");
+                            self.sync_missions();
+                        }
+                        Err(Some(shortage)) => {
+                            println!("transmogrifier: cannot craft yet ({shortage})");
+                        }
+                        Err(None) => {
+                            println!("transmogrifier: no uncrafted blueprints owned");
+                        }
+                    }
+                } else if (screen.to_ascii_lowercase().contains("transport")
                     || screen.to_ascii_lowercase().contains("teleport"))
                     && !self.teleporter_items.is_empty()
                 {

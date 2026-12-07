@@ -1310,6 +1310,9 @@ fn screenshot(
             let collected = pickups::collect(&mut pickups, p.player.pos);
             for (kind, node) in &collected {
                 println!("collected pickup: {kind} ({node})");
+                if let Some(sc) = scripts.as_mut() {
+                    sc.on_pickup_collected(kind, node);
+                }
             }
             got += collected.len();
             if cut_player.is_some() {
@@ -2114,6 +2117,9 @@ impl ApplicationHandler for App {
                         }
                         for (kind, node) in pickups::collect(&mut self.pickups, p.player.pos) {
                             println!("collected pickup: {kind} ({node})");
+                            if let Some(sc) = self.scripts.as_mut() {
+                                sc.on_pickup_collected(&kind, &node);
+                            }
                             let n = self.collected.entry(kind.clone()).or_default();
                             *n += 1;
                             let left = self

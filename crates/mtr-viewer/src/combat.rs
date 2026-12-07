@@ -97,12 +97,14 @@ impl CombatSystem {
         world: &CollisionWorld,
         target_locked: bool,
     ) {
+        let mut scan_lock = None;
         if fire.kind != GadgetKind::HavocGlove {
             let fwd_xz = Vec3::new(fire.dir.x, 0.0, fire.dir.z).normalize_or_zero();
             let min_dot = if target_locked { 0.5 } else { 0.85 };
             let mut best_prio = i32::MIN;
             let mut best_score = 0.0f32;
             let mut best_center = None;
+            let mut best_handle = None;
             for tgt in targets {
                 if tgt.handle == owner {
                     continue;
@@ -132,13 +134,22 @@ impl CombatSystem {
                     best_prio = tgt.priority;
                     best_score = score;
                     best_center = Some(center);
+                    best_handle = Some(tgt.handle);
                 }
             }
             if let Some(center) = best_center {
                 fire.dir = (center - fire.origin).normalize_or_zero();
+                if fire.kind == GadgetKind::Scanner {
+                    scan_lock = best_handle;
+                }
             }
         }
         self.fire(fire, owner, upgraded);
+        if let Some(h) = scan_lock {
+            if let Some(p) = self.projectiles.last_mut() {
+                p.target_filter = Some(h);
+            }
+        }
     }
 
     pub fn fire(&mut self, fire: GadgetFire, owner: u32, upgraded: bool) {

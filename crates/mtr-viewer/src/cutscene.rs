@@ -26,13 +26,32 @@ pub fn resolve_cut_path(level_file: &Path, spec: &str) -> Option<PathBuf> {
     }
     let rel = spec.replace('\\', "/");
     let root = music::game_root(level_file)?;
-    [
+    let mut candidates = vec![
         root.join("data").join(&rel),
         root.join("data/cutscene").join(&rel),
         root.join(&rel),
-    ]
-    .into_iter()
-    .find(|c| c.is_file())
+    ];
+    if !rel.to_ascii_lowercase().ends_with(".cut") {
+        let with_ext = format!("{rel}.cut");
+        candidates.push(root.join("data").join(&with_ext));
+        candidates.push(root.join("data/cutscene").join(&with_ext));
+        candidates.push(root.join(&with_ext));
+    }
+    if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+        return Some(found);
+    }
+    // Case-insensitive fallback in data/cutscene for mixed-case mission cutscene names.
+    let base = Path::new(&rel).file_name()?.to_string_lossy().to_ascii_lowercase();
+    let want = if base.ends_with(".cut") {
+        base
+    } else {
+        format!("{base}.cut")
+    };
+    let dir = root.join("data/cutscene");
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        (name == want && e.path().is_file()).then(|| e.path())
+    })
 }
 
 #[derive(Debug, Clone)]

@@ -187,6 +187,11 @@ pub struct BlueprintEntry {
     pub blueprint_dbl: String,
     pub item_dbl: String,
     pub description: String,
+    pub metal: i32,
+    pub synth: i32,
+    pub org: i32,
+    pub rare: i32,
+    pub extra_items: Vec<String>,
 }
 
 pub fn parse_transmogrifier_info(text: &str) -> Result<Vec<BlueprintEntry>, TableError> {
@@ -194,12 +199,31 @@ pub fn parse_transmogrifier_info(text: &str) -> Result<Vec<BlueprintEntry>, Tabl
     Ok(ini
         .sections
         .into_iter()
-        .map(|s| BlueprintEntry {
-            inventory_item: s.get("inventoryitem").unwrap_or("").to_string(),
-            blueprint_dbl: s.get("blueprintdbl").unwrap_or("").to_string(),
-            item_dbl: s.get("itemdbl").unwrap_or("").to_string(),
-            description: s.get("description").unwrap_or("").to_string(),
-            id: s.name,
+        .map(|s| {
+            let extra_items = s
+                .pairs
+                .iter()
+                .filter(|(k, v)| {
+                    let kl = k.to_ascii_lowercase();
+                    kl.starts_with("item")
+                        && kl[4..].chars().all(|c| c.is_ascii_digit())
+                        && !kl[4..].is_empty()
+                        && !v.trim().is_empty()
+                })
+                .map(|(_, v)| v.trim().to_string())
+                .collect();
+            BlueprintEntry {
+                inventory_item: s.get("inventoryitem").unwrap_or("").to_string(),
+                blueprint_dbl: s.get("blueprintdbl").unwrap_or("").to_string(),
+                item_dbl: s.get("itemdbl").unwrap_or("").to_string(),
+                description: s.get("description").unwrap_or("").to_string(),
+                metal: s.get("metal").and_then(|v| v.parse().ok()).unwrap_or(0),
+                synth: s.get("synth").and_then(|v| v.parse().ok()).unwrap_or(0),
+                org: s.get("org").and_then(|v| v.parse().ok()).unwrap_or(0),
+                rare: s.get("rare").and_then(|v| v.parse().ok()).unwrap_or(0),
+                extra_items,
+                id: s.name,
+            }
         })
         .collect())
 }
@@ -241,8 +265,17 @@ pub struct MissionTask {
     pub report_to: String,
     pub is_main: bool,
     pub is_sub: bool,
+    pub is_talk_to: bool,
+    pub is_inventory_update: bool,
+    pub level_name: String,
+    pub say_ext: String,
+    pub required_item: String,
+    pub required_items_to_complete: Vec<String>,
+    pub required_item_counts: Vec<i32>,
     pub earned_item: String,
     pub earned_item_after_talk: String,
+    pub cutscene: String,
+    pub end_cutscene: String,
 }
 
 /// Parsed `*.MISSION` file.
@@ -260,16 +293,43 @@ pub fn parse_mission_file(text: &str) -> Result<MissionFile, TableError> {
     let tasks = ini
         .sections
         .into_iter()
-        .map(|s| MissionTask {
-            id: s.get("id").and_then(|v| v.parse().ok()).unwrap_or(-1),
-            name: s.get("name").unwrap_or("").to_string(),
-            owner: s.get("owner").unwrap_or("").to_string(),
-            report_to: s.get("reportto").unwrap_or("").to_string(),
-            is_main: s.has_flag("main"),
-            is_sub: s.has_flag("sub"),
-            earned_item: s.get("earneditem").unwrap_or("").to_string(),
-            earned_item_after_talk: s.get("earneditemaftertalk").unwrap_or("").to_string(),
-            section: s.name,
+        .map(|s| {
+            let required_items_to_complete: Vec<String> = s
+                .get("requireditemtocomplete")
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect();
+            let required_item_counts: Vec<i32> = s
+                .get("requireditemcount")
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.parse().unwrap_or(1))
+                .collect();
+            MissionTask {
+                id: s.get("id").and_then(|v| v.parse().ok()).unwrap_or(-1),
+                name: s.get("name").unwrap_or("").to_string(),
+                owner: s.get("owner").unwrap_or("").to_string(),
+                report_to: s.get("reportto").unwrap_or("").to_string(),
+                is_main: s.has_flag("main"),
+                is_sub: s.has_flag("sub"),
+                is_talk_to: s.has_flag("talkto"),
+                is_inventory_update: s.has_flag("inventoryupdate"),
+                level_name: s.get("levelname").unwrap_or("").to_string(),
+                say_ext: s.get("sayext").unwrap_or("").to_string(),
+                required_item: s.get("requireditem").unwrap_or("").to_string(),
+                required_items_to_complete,
+                required_item_counts,
+                earned_item: s.get("earneditem").unwrap_or("").to_string(),
+                earned_item_after_talk: s.get("earneditemaftertalk").unwrap_or("").to_string(),
+                cutscene: s.get("cutscene").unwrap_or("").to_string(),
+                end_cutscene: s.get("endcutscene").unwrap_or("").to_string(),
+                section: s.name,
+            }
         })
         .collect();
     Ok(MissionFile {

@@ -3,9 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mtr_formats::tables::{InventoryEntry, MissionFile};
+use mtr_formats::tables::{BlueprintEntry, InventoryEntry, MissionFile, MissionTask};
 
 use crate::Value;
+
+/// Event produced when a mission task completes (via `talkto` or `inventoryupdate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionEvent {
+    pub section: String,
+    pub name: String,
+    pub earned_item: String,
+    pub cutscene: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissionStatus {
@@ -35,6 +44,8 @@ pub struct GameState {
     pub item_defs: BTreeMap<String, InventoryEntry>,
     /// Mission definitions loaded from `mission.hog` (lowercase world name).
     pub mission_defs: BTreeMap<String, MissionFile>,
+    /// Blueprint recipes loaded from `transmogrifierInfo.sca`.
+    pub blueprints: Vec<BlueprintEntry>,
     /// Currently selected gadget `typeCC` ("cg", "hg", "disa", "scan") or inventory id.
     pub selected_gadget: Option<String>,
     /// True once `CBallUpgrade` has been unlocked (`cb1` -> `cb2`).
@@ -61,6 +72,10 @@ impl GameState {
                     .insert(mf.world_name.to_ascii_lowercase(), mf);
             }
         }
+    }
+
+    pub fn load_blueprints(&mut self, blueprints: Vec<BlueprintEntry>) {
+        self.blueprints = blueprints;
     }
 
     // ---- Inventory ----
@@ -131,6 +146,320 @@ impl GameState {
             Some(MissionStatus::Active) => 1,
             _ => i32::from(self.completed_tasks.contains(&key)),
         }
+    }
+
+    /// Maps a level name to the `mission.hog` world key that owns its mission file.
+    pub fn mission_world_key(&self, world: &str) -> Option<String> {
+        let w = world.trim().to_ascii_lowercase();
+        if self.mission_defs.contains_key(&w) {
+            return Some(w);
+        }
+        if w.starts_with("a1_robinson") && self.mission_defs.contains_key("a1_robinson") {
+            return Some("a1_robinson".into());
+        }
+        if w.starts_with("a1_subbasement") && self.mission_defs.contains_key("a1_subbasement") {
+            return Some("a1_subbasement".into());
+        }
+        if w.starts_with("a2_") && self.mission_defs.contains_key("a2_robinson") {
+            return Some("a2_robinson".into());
+        }
+        if w.starts_with("a3_") && self.mission_defs.contains_key("a3_robinson") {
+            return Some("a3_robinson".into());
+        }
+        None
+    }
+
+    /// Checks whether a mission requirement (`pd:...` persistent global or inventory item) is met.
+    pub fn has_requirement(&self, req: &str, count: i32) -> bool {
+        let req = req.trim();
+        if req.is_empty() {
+            return true;
+        }
+        let lower = req.to_ascii_lowercase();
+        if lower.starts_with("pd:") {
+            let val = self
+                .persistent_global
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&lower))
+                .map(|(_, v)| v.as_i32())
+                .unwrap_or(0);
+            if count <= 1 {
+                val != 0
+            } else {
+                val >= count
+            }
+        } else {
+            let need = count.max(1);
+            if self.get_inventory(req) >= need {
+                return true;
+            }
+            // Also check bare name when a prefix like `weapon:` / `inventory:` / `mission:` is used.
+            if let Some((_, bare)) = req.split_once(':') {
+                if self.get_inventory(bare) >= need {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Grants a mission reward (`pd:...` persistent global or inventory item).
+    pub fn grant_reward(&mut self, item: &str) {
+        let item = item.trim();
+        if item.is_empty() {
+            return;
+        }
+        if item.to_ascii_lowercase().starts_with("pd:") {
+            // Preserve exact casing if already present, otherwise insert as given.
+            let existing = self
+                .persistent_global
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(item))
+                .cloned();
+            let key = existing.unwrap_or_else(|| item.to_string());
+            self.persistent_global.insert(key, Value::Int(1));
+        } else {
+            self.add_inventory(item, 1);
+        }
+    }
+
+    fn task_key(world_key: &str, idx: usize, task: &MissionTask) -> String {
+        format!("{world_key}:{idx}:{}", task.section.to_ascii_lowercase())
+    }
+
+    fn is_task_completed(&self, world_key: &str, idx: usize, task: &MissionTask) -> bool {
+        let key = Self::task_key(world_key, idx, task);
+        if self.completed_tasks.contains(&key) {
+            return true;
+        }
+        if !task.earned_item.is_empty() && self.has_requirement(&task.earned_item, 1) {
+            return true;
+        }
+        false
+    }
+
+    fn is_task_unlocked(&self, world_key: &str, idx: usize, task: &MissionTask) -> bool {
+        if self.is_task_completed(world_key, idx, task) {
+            return false;
+        }
+        task.required_item.is_empty() || self.has_requirement(&task.required_item, 1)
+    }
+
+    /// Evaluates all `inventoryupdate` / item-condition tasks for `world` to a fixed point.
+    pub fn evaluate_missions(&mut self, world: &str) -> Vec<MissionEvent> {
+        let Some(wkey) = self.mission_world_key(world) else {
+            return Vec::new();
+        };
+        let tasks = match self.mission_defs.get(&wkey) {
+            Some(mf) => mf.tasks.clone(),
+            None => return Vec::new(),
+        };
+        let mut events = Vec::new();
+        loop {
+            let mut progressed = false;
+            for (idx, task) in tasks.iter().enumerate() {
+                if task.is_talk_to || task.required_items_to_complete.is_empty() {
+                    continue;
+                }
+                if !self.is_task_unlocked(&wkey, idx, task) {
+                    continue;
+                }
+                let all_met = task.required_items_to_complete.iter().enumerate().all(|(i, req)| {
+                    let cnt = task.required_item_counts.get(i).copied().unwrap_or(1);
+                    self.has_requirement(req, cnt)
+                });
+                if all_met {
+                    let key = Self::task_key(&wkey, idx, task);
+                    self.completed_tasks.insert(key);
+                    self.missions
+                        .insert(task.section.to_ascii_lowercase(), MissionStatus::Completed);
+                    self.grant_reward(&task.earned_item);
+                    let cut = if !task.end_cutscene.is_empty() {
+                        Some(task.end_cutscene.clone())
+                    } else if !task.cutscene.is_empty() {
+                        Some(task.cutscene.clone())
+                    } else {
+                        None
+                    };
+                    events.push(MissionEvent {
+                        section: task.section.clone(),
+                        name: task.name.clone(),
+                        earned_item: task.earned_item.clone(),
+                        cutscene: cut,
+                    });
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        events
+    }
+
+    /// Completes the first active `talkto` task owned by `mission_name` in `world`, if any.
+    pub fn talk_to_npc(&mut self, world: &str, mission_name: &str) -> Option<MissionEvent> {
+        let wkey = self.mission_world_key(world)?;
+        let tasks = self.mission_defs.get(&wkey)?.tasks.clone();
+        for (idx, task) in tasks.iter().enumerate() {
+            if !task.is_talk_to {
+                continue;
+            }
+            let matches_npc = task.owner.eq_ignore_ascii_case(mission_name)
+                || task.report_to.eq_ignore_ascii_case(mission_name);
+            if !matches_npc || !self.is_task_unlocked(&wkey, idx, task) {
+                continue;
+            }
+            let key = Self::task_key(&wkey, idx, task);
+            self.completed_tasks.insert(key);
+            self.missions
+                .insert(task.section.to_ascii_lowercase(), MissionStatus::Completed);
+            self.grant_reward(&task.earned_item);
+            if !task.earned_item_after_talk.is_empty()
+                && !task
+                    .earned_item_after_talk
+                    .eq_ignore_ascii_case(&task.earned_item)
+            {
+                self.grant_reward(&task.earned_item_after_talk);
+            }
+            let cut = if !task.cutscene.is_empty() {
+                Some(task.cutscene.clone())
+            } else if !task.end_cutscene.is_empty() {
+                Some(task.end_cutscene.clone())
+            } else {
+                None
+            };
+            return Some(MissionEvent {
+                section: task.section.clone(),
+                name: task.name.clone(),
+                earned_item: task.earned_item.clone(),
+                cutscene: cut,
+            });
+        }
+        None
+    }
+
+    /// Returns whether `mission_name` currently has an active `talkto` mission task.
+    pub fn npc_has_active_talk(&self, world: &str, mission_name: &str) -> bool {
+        let Some(wkey) = self.mission_world_key(world) else {
+            return false;
+        };
+        let Some(mf) = self.mission_defs.get(&wkey) else {
+            return false;
+        };
+        mf.tasks.iter().enumerate().any(|(idx, task)| {
+            task.is_talk_to
+                && (task.owner.eq_ignore_ascii_case(mission_name)
+                    || task.report_to.eq_ignore_ascii_case(mission_name))
+                && self.is_task_unlocked(&wkey, idx, task)
+        })
+    }
+
+    /// Queries an NPC's mission state for `GetMissionState`: 1 = active task, 2 = completed, 0 = none.
+    pub fn npc_mission_state(&self, world: &str, mission_name: &str) -> i32 {
+        let explicit = self.mission_state(mission_name);
+        if explicit != 0 {
+            return explicit;
+        }
+        let Some(wkey) = self.mission_world_key(world) else {
+            return 0;
+        };
+        let Some(mf) = self.mission_defs.get(&wkey) else {
+            return 0;
+        };
+        let mut any_completed = false;
+        for (idx, task) in mf.tasks.iter().enumerate() {
+            let matches_npc = task.owner.eq_ignore_ascii_case(mission_name)
+                || task.report_to.eq_ignore_ascii_case(mission_name);
+            if !matches_npc {
+                continue;
+            }
+            if self.is_task_unlocked(&wkey, idx, task) {
+                return 1;
+            }
+            if self.is_task_completed(&wkey, idx, task) {
+                any_completed = true;
+            }
+        }
+        if any_completed {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// Crafts the next owned, uncrafted Transmogrifier blueprint (story `bprint:` recipes first).
+    /// Returns `Ok((blueprint_id, crafted_item))` on success, `Err(Some(missing))` if owned but
+    /// short on materials, or `Err(None)` if no uncrafted blueprints are owned.
+    pub fn craft_next_blueprint(&mut self) -> Result<(String, String), Option<String>> {
+        let mut candidates: Vec<&BlueprintEntry> = self
+            .blueprints
+            .iter()
+            .filter(|bp| {
+                !bp.inventory_item.is_empty()
+                    && self.has_inventory(&bp.id)
+                    && !self.has_inventory(&bp.inventory_item)
+            })
+            .collect();
+        // Prioritize story blueprints (`bprint:...`, `b:remote`) before upgrades/cheats.
+        candidates.sort_by_key(|bp| {
+            let lower = bp.id.to_ascii_lowercase();
+            if lower.starts_with("bprint:") || lower == "b:remote" {
+                0
+            } else {
+                1
+            }
+        });
+        let mut first_shortage: Option<String> = None;
+        for bp in candidates {
+            let have_metal = self.get_inventory("metallic");
+            let have_synth = self.get_inventory("synthetic");
+            let have_org = self.get_inventory("organic");
+            let missing_extra: Vec<&str> = bp
+                .extra_items
+                .iter()
+                .filter(|item| !self.has_requirement(item, 1))
+                .map(String::as_str)
+                .collect();
+            if have_metal >= bp.metal
+                && have_synth >= bp.synth
+                && have_org >= bp.org
+                && missing_extra.is_empty()
+            {
+                let id = bp.id.clone();
+                let out = bp.inventory_item.clone();
+                let (m, s, o) = (bp.metal, bp.synth, bp.org);
+                let extras = bp.extra_items.clone();
+                if m > 0 {
+                    self.remove_inventory("metallic", m);
+                }
+                if s > 0 {
+                    self.remove_inventory("synthetic", s);
+                }
+                if o > 0 {
+                    self.remove_inventory("organic", o);
+                }
+                for ex in extras {
+                    self.remove_inventory(&ex, 1);
+                }
+                self.add_inventory(&out, 1);
+                return Ok((id, out));
+            } else if first_shortage.is_none() {
+                first_shortage = Some(format!(
+                    "{} needs metallic {have_metal}/{}, synthetic {have_synth}/{}, organic {have_org}/{}{}",
+                    bp.id,
+                    bp.metal,
+                    bp.synth,
+                    bp.org,
+                    if missing_extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", missing {:?}", missing_extra)
+                    }
+                ));
+            }
+        }
+        Err(first_shortage)
     }
 
     // ---- Persistent World / World-Specific ----
@@ -317,5 +646,59 @@ mod tests {
         gs.reward_collectible("a1_robinson", "AF_ArmyAnt");
         assert!(gs.is_collectible_collected("af_armyant"));
         assert_eq!(gs.total_collectibles(), 1);
+    }
+
+    #[test]
+    fn mission_chain_talk_craft_and_scan_progress_end_to_end() {
+        let mut gs = GameState::new();
+        let mf = mtr_formats::tables::parse_mission_file(
+            "name=a1_robinson\n\
+             [main0]\nmain\nowner=franny\nrequireditemtocomplete=pd:scanned\nearneditem=pd:done\nendcutscene=fy_004\ninventoryupdate\n\
+             [sub0]\nsub\nowner=franny\ntalkto\ncutscene=fy_001\nearneditem=pd:started\n\
+             [sub1]\nsub\nowner=lazlo\ntalkto\nrequireditem=pd:started\ncutscene=lz_001\nearneditem=bprint:scanner\n\
+             [sub2]\nsub\nrequireditem=bprint:scanner\nrequireditemtocomplete=organic,metallic\nrequireditemcount=2,3\nearneditem=pd:gathered\ninventoryupdate\n\
+             [sub3]\nsub\nrequireditem=pd:gathered\nrequireditemtocomplete=s:SO_Keypad\nearneditem=pd:scanned\ninventoryupdate\n",
+        )
+        .unwrap();
+        gs.load_mission_defs(vec![mf]);
+        let bps = mtr_formats::tables::parse_transmogrifier_info(
+            "[bprint:scanner]\ninventoryitem=weapon:scannerSweep\nmetal=3\norg=2\nsynth=0\n",
+        )
+        .unwrap();
+        gs.load_blueprints(bps);
+
+        assert!(gs.npc_has_active_talk("a1_robinson", "franny"));
+        assert!(!gs.npc_has_active_talk("a1_robinson", "lazlo"));
+        assert_eq!(gs.npc_mission_state("a1_robinson", "franny"), 1);
+
+        let ev0 = gs.talk_to_npc("a1_robinson", "franny").unwrap();
+        assert_eq!(ev0.earned_item, "pd:started");
+        assert_eq!(ev0.cutscene.as_deref(), Some("fy_001"));
+        assert!(gs.npc_has_active_talk("a1_robinson", "lazlo"));
+
+        let ev1 = gs.talk_to_npc("a1_robinson", "lazlo").unwrap();
+        assert_eq!(ev1.earned_item, "bprint:scanner");
+        assert!(gs.has_inventory("bprint:scanner"));
+        // Not enough materials yet.
+        assert!(matches!(gs.craft_next_blueprint(), Err(Some(_))));
+
+        gs.add_inventory("organic", 2);
+        gs.add_inventory("metallic", 3);
+        let evs = gs.evaluate_missions("a1_robinson");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].earned_item, "pd:gathered");
+
+        let (bp, crafted) = gs.craft_next_blueprint().unwrap();
+        assert_eq!(bp, "bprint:scanner");
+        assert_eq!(crafted, "weapon:scannerSweep");
+        assert_eq!(gs.get_inventory("metallic"), 0);
+        assert_eq!(gs.get_inventory("organic"), 0);
+
+        gs.add_inventory("s:SO_Keypad", 1);
+        let evs = gs.evaluate_missions("a1_robinson");
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].earned_item, "pd:scanned");
+        assert_eq!(evs[1].earned_item, "pd:done");
+        assert_eq!(evs[1].cutscene.as_deref(), Some("fy_004"));
     }
 }

@@ -250,6 +250,39 @@ impl ScriptInstance {
         Ok(true)
     }
 
+    /// Invokes a named function (e.g. `OnInteraction`) synchronously on this instance without
+    /// disturbing its main coroutine state. Returns `Ok(true)` if the function existed and ran.
+    pub fn call_function(
+        &mut self,
+        fname: &str,
+        args: &[Value],
+        max_steps: usize,
+        host: &mut dyn Host,
+    ) -> Result<bool, VmFault> {
+        let Some(&entry) = self.func_by_name.get(fname) else {
+            return Ok(false);
+        };
+        let saved_pc = self.pc;
+        let saved_state = self.state;
+        let saved_wait = self.wait_remaining;
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_frames = std::mem::take(&mut self.frames);
+
+        self.start_at(entry, fname, args);
+        self.in_handler = true;
+        let res = self.step(0.0, max_steps, host);
+        self.in_handler = false;
+
+        self.pc = saved_pc;
+        self.state = saved_state;
+        self.wait_remaining = saved_wait;
+        self.stack = saved_stack;
+        self.frames = saved_frames;
+
+        res?;
+        Ok(true)
+    }
+
     /// Starts execution at `entry_word` (with optional caller-pushed arguments).
     pub fn start_at(&mut self, entry_word: usize, function_name: &str, args: &[Value]) {
         self.stack.clear();
@@ -771,6 +804,21 @@ impl ScriptWorld {
             msg,
             data,
         });
+    }
+
+    /// Synchronously invokes `fname` on the script instance belonging to `target`, if any.
+    pub fn call_actor_function(
+        &mut self,
+        target: u32,
+        fname: &str,
+        args: &[Value],
+        max_steps: usize,
+        host: &mut dyn Host,
+    ) -> Result<bool, VmFault> {
+        let Some(inst) = self.instances.iter_mut().find(|i| i.self_handle == target) else {
+            return Ok(false);
+        };
+        inst.call_function(fname, args, max_steps, host)
     }
 
     /// Steps all instances by `dt` and delivers any queued messages.

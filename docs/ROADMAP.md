@@ -525,6 +525,23 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Next:** owner play-test of the whole level in the window. Then the next story levels:
   `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.
 
+### S2: Story mode, level 2: `a1_robinson` hub & mission loop
+- **Status:** in progress (Antigravity, branch `ai/S2-a1-robinson`, off `ai/S1-egypt-playable`) · **Size:** L · **Depends:** S1, E22, E9b
+- **Touches:** `crates/mtr-formats/src/tables.rs`, `crates/mtr-vm/src/{game_state,lib,world_host}.rs`,
+  `crates/mtr-viewer/src/{scripts,combat,cutscene,main}.rs`
+- **Done:**
+  - Data-driven Mission Manager (`mission.hog` `*.MISSION`, `inventoryInfo.sca`, and `transmogrifierInfo.sca` loaded into `GameState`): parses `requireditem`, `requireditemtocomplete`/`count`, `cutscene`/`endcutscene`, `talkto`/`inventoryupdate`, and blueprint resource costs (`metal`, `synth`, `org`, `itemN`).
+  - Wired `StartMission`, `MissionTaskComplete`, `RestoreMissionStates`, `GetMissionState` (resolves actor `ai/missionName`), case-insensitive `pd:` persistent globals, and `ScriptWorld::call_actor_function` (`OnInteraction`).
+  - Interact (`I`) now talks to active mission NPCs (`franny`, `unclelazlo`, `grandpabud`, `unclegaston`, etc.) and invokes scripted `OnInteraction` (so `Transmogrifier` runs `Transmogrofier.sx` -> `FrontEnd_StartScreen("WilburInventoryPg2")` and crafts owned blueprints when resources are met).
+  - Collected pickups (`organic`, `metallic`, `synthetic`, gadgets) now update `GameState` inventory and re-evaluate missions.
+  - Scanner (`weapon:scannerSweep`) now scans `propScannable` actors (`s:<propScannableName>` + `ScanToggler` `"scanned"` message) and locks onto the aim-assist-selected target so `garage_panel` (priority 1) isn't blocked by `door_lobby` (priority 0).
+  - `cutscene::resolve_cut_path` resolves extensionless and mixed-case mission cutscene names (`fy_001` -> `fy_001.cut`, `lz_001.cut`, `fy_004.cut`, `gb_001.cut`).
+  - Verified headless in `a1_robinson`: Mission 0 (`mainzero`) end-to-end — talk to Franny (`fy_001.cut` + `pd:repairdoorstart`), talk to Uncle Lazlo (`lz_001.cut` + `bprint:scanner`), gather 10/10/10 (`pd:gathered10`), craft `weapon:scannerSweep` at `Transmogrifier` (`pd:builtScanner` -> `pd:scandoor`), scan `garage_panel` (`s:SO_keypad` -> `pd:scandoor_finished` -> `pd:fetchscannercomplete` + `fy_004.cut`, screenshot checked by eye); talk to Grandpa Bud (`gb_001.cut` + `pd:grandpastart`); `Switch_Level_Trigger3` after `garagedoor_go` -> `SwitchLevel("A1_subbasement")`.
+- **Open:**
+  - Mission 1 (`mainone`) full walkthrough across hub sub-levels: Grandpa's teeth (`mission:grandpasteeth` in Music Room), Uncle Art (`a1_robinsonhouse_ext` + 5 Zumzats), Aunt Billie (`a1_robinson_trainroom`), Uncle Lazlo (`bprint:housekey` + `skeleton_alloy`), Uncle Gaston's Cannon Room challenge (`pd:ccComplete` -> `YoureDoneDell` -> `garagedoor_go`).
+  - Transmogrifier UI screen (`WilburInventoryPg2`) currently auto-crafts the highest-priority affordable owned blueprint until `F12`/`E10` UI screens land.
+  - Owner in-window play-test of `a1_robinson`.
+
 ## Research (original executable)
 
 ### R1: Study Wilbur.exe (notes only)
