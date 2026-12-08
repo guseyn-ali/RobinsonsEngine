@@ -1088,11 +1088,14 @@ Decoded in `crates/mtr-formats/src/tables.rs` and verified across the whole inst
   `requireditem` and `sayext` (77 each), `levelname` (64), `requireditemtocomplete` (61) with
   `requireditemcount` (56), flags `inventoryupdate` (60) and `talkto` (22), `cutscene` (47),
   `endcutscene` (34) and `earneditemaftertalk` (17). Item lists are comma-separated, and a count
-  lines up with the item at the same position. What the port does with them (🔍, from key names
-  plus the a1_robinson Mission 0 run, not from the exe): a task unlocks when its `requireditem`
-  is held, completes when every `requireditemtocomplete` is held (`inventoryupdate`) or when you
-  talk to its `owner`/`reportto` NPC (`talkto`), and then grants `earneditem`. `levelname`,
-  `sayext`, `missionx/y/z` and `encourage`/`greeting` are parsed or kept but not used yet.
+  lines up with the item at the same position. The exe's parser also reads
+  `side`, `missionitem`, `donttalkto`, `missionrequired`, `complete`, `graphic` and `avi`. How
+  the engine uses the tasks is read from `Wilbur.exe` (`docs/exe-notes.md` § R5): a sub task
+  starts when its `requireditem` is held. An `inventoryupdate` task completes when every
+  `requireditemtocomplete` is held; it then grants `earneditem` once, plays `endcutscene` and
+  broadcasts `<name>_go`. `talkto` tasks complete through the NPC talk code, which is behind
+  SecuROM (🔍 in the port). `levelname`, `sayext`, `missionx/y/z` and `encourage`/`greeting`
+  are parsed or kept but not used yet.
 * **`transmogrifierInfo.sca` costs:** all 44 blueprints have `metal`, `synth`, `org`, `rare`; 2
   also have `item1`, 1 has `item2`. Reading `metal`/`synth`/`org` as costs in the
   `metallic`/`synthetic`/`organic` pickups is 🔍 (it matches the Mission 0 "gather 10/10/10"

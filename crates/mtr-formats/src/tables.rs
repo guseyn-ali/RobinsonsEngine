@@ -265,7 +265,12 @@ pub struct MissionTask {
     pub report_to: String,
     pub is_main: bool,
     pub is_sub: bool,
+    /// `side` flag (Wilbur.exe stores type 3; `main` = 1, `sub` = 2).
+    pub is_side: bool,
     pub is_talk_to: bool,
+    /// `submissions=N`: a main task with N > 0 is started by `StartMission`; one with 0 can
+    /// be completed by `MissionTaskComplete` (Wilbur.exe 0x427150 / 0x4293c0).
+    pub submissions: i32,
     pub is_inventory_update: bool,
     pub level_name: String,
     pub say_ext: String,
@@ -317,7 +322,12 @@ pub fn parse_mission_file(text: &str) -> Result<MissionFile, TableError> {
                 report_to: s.get("reportto").unwrap_or("").to_string(),
                 is_main: s.has_flag("main"),
                 is_sub: s.has_flag("sub"),
+                is_side: s.has_flag("side"),
                 is_talk_to: s.has_flag("talkto"),
+                submissions: s
+                    .get("submissions")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0),
                 is_inventory_update: s.has_flag("inventoryupdate"),
                 level_name: s.get("levelname").unwrap_or("").to_string(),
                 say_ext: s.get("sayext").unwrap_or("").to_string(),

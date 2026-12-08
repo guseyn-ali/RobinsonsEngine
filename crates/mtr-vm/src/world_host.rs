@@ -1379,12 +1379,31 @@ impl WorldHost {
                     .map(|c| format!(" cutscene={c:?}"))
                     .unwrap_or_default()
             );
-            if let Some(ref cut) = ev.cutscene {
-                self.pending_actions
-                    .push(HostAction::PlayCutScene { name: cut.clone() });
-            }
+            self.queue_mission_event_actions(ev);
         }
         events
+    }
+
+    /// Queues an event's cutscene and broadcasts (`SendMessageToAll` from the engine; a
+    /// `"SwitchLevel"` broadcast switches level, as a script's would).
+    fn queue_mission_event_actions(&mut self, ev: &crate::game_state::MissionEvent) {
+        if let Some(ref cut) = ev.cutscene {
+            self.pending_actions
+                .push(HostAction::PlayCutScene { name: cut.clone() });
+        }
+        for (msg, data) in &ev.broadcasts {
+            println!("mission: broadcast {msg} {data:?}");
+            if msg.eq_ignore_ascii_case("SwitchLevel") {
+                self.pending_actions.push(HostAction::SwitchLevel {
+                    level: data.clone().unwrap_or_default(),
+                });
+            }
+            self.pending_actions.push(HostAction::SendToAll {
+                sender: 0,
+                msg: msg.clone(),
+                data: data.clone().map_or(Value::Int(0), Value::Str),
+            });
+        }
     }
 
     /// Returns the `ai/missionName` parameter (or actor name) for `handle`.
@@ -2995,11 +3014,27 @@ impl Host for WorldHost {
                 let item = args.get(1).map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(self.game_state.get_inventory(&item))]
             }
-            // ❓ All three take no arguments. Scripts call `MissionTaskComplete()` right after
-            // `SetPersistentGlobalData("pd:<task>", 1)`, so it reads as "re-check task
-            // conditions"; the port does exactly that. What the exe really does is unread.
-            "StartMission" | "MissionTaskComplete" | "RestoreMissionStates" => {
-                self.record_call(name, ImplKind::Stub);
+            // Wilbur.exe 0x4293c0: completes the first active sub/side task (or main task with
+            // no submissions) and runs the exe's hard-coded story steps; see GameState.
+            "MissionTaskComplete" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(ev) = self.game_state.mission_task_complete(&self.world_name) {
+                    println!(
+                        "mission: MissionTaskComplete -> [{}] earned={:?}",
+                        ev.section, ev.earned_item
+                    );
+                    self.queue_mission_event_actions(&ev);
+                }
+                self.sync_missions();
+                Vec::new()
+            }
+            // StartMission (0x427150) starts the first not-started main task that has
+            // submissions; RestoreMissionStates (0x427eb0) resets every task and rebuilds the
+            // states from the items you hold. The port has no stored task state: it derives
+            // "started" and "done" from held items each time, so both only re-check
+            // completion. 🔍 The exe's task-start method itself is behind SecuROM.
+            "StartMission" | "RestoreMissionStates" => {
+                self.record_call(name, ImplKind::Real);
                 self.sync_missions();
                 Vec::new()
             }

@@ -684,3 +684,98 @@ Wilbur's ground movement is split across four components plus `data/avatars/wilb
     its reactions and the hoplight fight shift in time. Hits on Wilbur are 2 vs 1 and 5 vs 5,
     with the same respawn.
   - a1_robinson screenshot checked by eye: the closer, lower camera.
+
+## R5: Mission manager natives
+
+Read from the game code in `.text`. Five helpers jump through pointers into SecuROM's sections
+(`jmp *0xf…`) and were **not** read: AddTask `0x424f10`, task start `0x426910`, `0x427210`
+(probably "tell the parent task"), the `CEncounter` mission-state getter `0x42f040`, and the
+periodic entry `0x428ba0`. Two short spans of moved code inside the functions below
+(`0x4c6976`, `0x4971dc`) were treated the same way. Their effect is inferred from the code
+around them and marked 🔍.
+
+**Manager** (global `0x71b794`): `+0x9c` = current mission file (-1 = none), `+0xb8` = list of
+files, `+0xa8` = restoring flag, `+0xb4` = "first update done". **File:** tasks at `+0x730`,
+count at `+0x734`, 0x100 bytes per task.
+
+**Task fields** (named from their readers and the a1_robinson data):
+
+| Offset | Meaning | Evidence |
+|---|---|---|
+| `+0x0c` | `requireditem` | update reads it as the start condition |
+| `+0x10` / `+0x9c..` | `requireditemtocomplete` list / its counts (12 slots) | update and restore |
+| `+0x1c` | `earneditem` | granted on completion; `pd:ingredientfound` test |
+| `+0x20` | second granted item, 🔍 `earneditemaftertalk` | granted by `MissionTaskComplete` |
+| `+0x30` | `cutscene` | compared with `cutscene/lz_001.cut` (Lazlo's talk task) |
+| `+0x34` | `endcutscene` | played by the update; `mainzero` has `endcutscene=fy_004` and no script plays it |
+| `+0x5c` | parent task index | restore and update |
+| `+0x60` | `submissions` | `StartMission` only starts mains with `+0x60 ≠ 0` |
+| `+0x64` | type: 1 `main`, 2 `sub`, 3 `side` | the parser stores 1/2/3; readers compare them |
+| `+0x68` | state: 0 not started, 1 active, 13 done | written by complete / restore |
+| `+0x6c` | "show HUD message" for grants | passed to the grant helper |
+| `+0x70` | 🔍 `talkto`: blocks completion by items | update skips tasks with it set |
+| `+0x94` | 🔍 `inventoryupdate`: allows completion by items | update requires it |
+| `+0xcc` / `+0xd0` | HUD suppression while restoring / first update | |
+
+**Grant helper `0x4267c0(item, value, show)`:** a `pd:` item is set to `value` only if it is
+0; any other item is added only if none is held. A `HUDMissionMessage` (type 6) follows.
+
+**Update `0x428720`** (the manager tick runs it after 10 frames, then every 0.5 s 🔍). For each
+task not yet done:
+- **State 0:** a `sub` starts once its `requireditem` is held (or straight away if it has none).
+- **State 1:** the task completes when it has `+0x94`, all `requireditemtocomplete` items
+  are held, and `+0x70` is clear. It then:
+  - goes to state 13;
+  - grants `earneditem`;
+  - plays `endcutscene` if set;
+  - broadcasts `"<6 chars after cutscene\>_go"` (e.g. `fy_004_go`);
+  - if the earned item is `pd:ingredientfound`, also broadcasts `SwitchLevel
+    a2_altfuture_warehouse2`.
+
+**`MissionTaskComplete` `0x4293c0`:** takes the first task in file order with state 1 that is a
+`sub` or `side` task, or a `main` task with `submissions=0`. If there is none, it clears
+`0x71b780` and returns. Otherwise:
+1. The task goes to state 13, with `HUDMissionMessage` type 2 for a main or 5 for a sub.
+2. It grants `+0x1c` and `+0x20`.
+3. It runs these hard-coded steps, in order:
+   - `pd:zumzatStart > 0`: give the `chargeglove1` weapon (alt `chargeglove1alt`) unless held.
+   - `pd:getgloveStart == 1` and no `chargeglove1`: broadcast `chargeballglove_go`.
+   - The task's `cutscene` is `lz_001`: add 10 each of `organic`, `synthetic` and `metallic`.
+   - The task's `endcutscene` is `bl_002`: set `pd:auntbillyLeave = 1` (no a1 task has it;
+     the trainroom script sets the flag itself).
+   - Holding `bprint:housekey`: add organic 2, synthetic 10, metallic 8, and give
+     `disassembler1` (alt `disass1alt`) unless held.
+   - The inventory reports `pd:gathered10`: remove all organic, synthetic and metallic, and
+     give `scannerSweep` (alt `scannerPing`) unless held. 🔍 Whether the inventory ever holds
+     `pd:` items is unread.
+
+Only `a2_altfuture_warehouse3.sx`, `a2_sciencefair.sx` and `a2_sf_sewer.sx` call it, in
+`StartMissions` functions that set a run of `pd:` flags. The native is the method's only
+caller in `.text`. How talking to an NPC completes a `talkto` task is behind SecuROM
+(`CEncounter`).
+
+**`StartMission` `0x427150`:** the first `main` task with `submissions ≠ 0` and state 0 is
+started (`0x426910(1)`, behind SecuROM); one already at state 1 stops the search.
+`a1_robinson.sx` `Init` calls it while `pd:repairdoorstart == 0`.
+
+**`RestoreMissionStates` `0x427eb0`:**
+1. Sets `+0xa8`, then sets every task and parent task to state 0.
+2. For each task, recomputes its state from the items held: a task whose `+0x1c` or `+0x20` is
+   held is set to state 13, and its grants are re-applied.
+3. Restarts subs and mains whose `requireditem` is held.
+4. Clears `+0xcc`.
+
+Eleven sub-level scripts call it from `Init`/`Main`.
+
+**`GetMissionState(actor)` `0x41dd30`:** reads the actor's `CEncounter` component, then calls
+the protected getter. The only script use is `encounterNPC.sx` (Gaston): `== 1` broadcasts
+`cannonroom_go`, so 1 = active 🔍.
+
+**Applied in the port (branch `ai/R5-mission-natives`):**
+- Grants are add-once.
+- Item completion needs `inventoryupdate`, plays only `endcutscene`, and sends `<name>_go` and
+  the `ingredientfound` level switch.
+- `MissionTaskComplete` is real, including the hard-coded steps.
+- `StartMission` and `RestoreMissionStates` only re-check completion: the port has no stored
+  task states and works "started" and "done" out from held items, which matches what restore
+  rebuilds. 🔍 The update runs whenever a flag or item changes, not every 0.5 s.

@@ -14,6 +14,15 @@ pub struct MissionEvent {
     pub name: String,
     pub earned_item: String,
     pub cutscene: Option<String>,
+    /// Messages the engine sends to every actor: `(message, data)`; `None` data = `0`.
+    pub broadcasts: Vec<(String, Option<String>)>,
+}
+
+/// `cutscene\fy_004.cut`, `cutscene/fy_004.cut` or `fy_004` -> `fy_004`.
+fn bare_cutscene(name: &str) -> String {
+    let lower = name.trim().replace('\\', "/").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or_default();
+    base.strip_suffix(".cut").unwrap_or(base).to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,24 +212,44 @@ impl GameState {
         }
     }
 
-    /// Grants a mission reward (`pd:...` persistent global or inventory item).
+    /// Grants a mission reward once (Wilbur.exe 0x4267c0): a `pd:` flag is set to 1 only
+    /// while it is 0, any other item is added (1) only while none is held.
     pub fn grant_reward(&mut self, item: &str) {
         let item = item.trim();
         if item.is_empty() {
             return;
         }
         if item.to_ascii_lowercase().starts_with("pd:") {
-            // Preserve exact casing if already present, otherwise insert as given.
-            let existing = self
-                .persistent_global
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(item))
-                .cloned();
-            let key = existing.unwrap_or_else(|| item.to_string());
-            self.persistent_global.insert(key, Value::Int(1));
-        } else {
+            if self.persistent_int(item) == 0 {
+                self.set_persistent(item, Value::Int(1));
+            }
+        } else if self.get_inventory(item) == 0 {
             self.add_inventory(item, 1);
         }
+    }
+
+    /// Persistent global as an int, matching keys case-insensitively.
+    pub fn persistent_int(&self, key: &str) -> i32 {
+        self.persistent_global
+            .get(key)
+            .or_else(|| {
+                self.persistent_global
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            })
+            .map_or(0, Value::as_i32)
+    }
+
+    /// Sets a persistent global, keeping the casing of an existing key.
+    pub fn set_persistent(&mut self, key: &str, val: Value) {
+        let k = self
+            .persistent_global
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(key))
+            .cloned()
+            .unwrap_or_else(|| key.to_owned());
+        self.persistent_global.insert(k, val);
     }
 
     fn task_key(world_key: &str, idx: usize, task: &MissionTask) -> String {
@@ -258,7 +287,11 @@ impl GameState {
         loop {
             let mut progressed = false;
             for (idx, task) in tasks.iter().enumerate() {
-                if task.is_talk_to || task.required_items_to_complete.is_empty() {
+                // Wilbur.exe 0x428720: only tasks flagged `inventoryupdate` complete here.
+                if task.is_talk_to
+                    || !task.is_inventory_update
+                    || task.required_items_to_complete.is_empty()
+                {
                     continue;
                 }
                 if !self.is_task_unlocked(&wkey, idx, task) {
@@ -278,18 +311,27 @@ impl GameState {
                     self.missions
                         .insert(task.section.to_ascii_lowercase(), MissionStatus::Completed);
                     self.grant_reward(&task.earned_item);
-                    let cut = if !task.end_cutscene.is_empty() {
-                        Some(task.end_cutscene.clone())
-                    } else if !task.cutscene.is_empty() {
-                        Some(task.cutscene.clone())
-                    } else {
-                        None
-                    };
+                    // The exe plays only `endcutscene` here (task +0x34) and then sends
+                    // "<first 6 chars of its name>_go" to every actor.
+                    let mut broadcasts = Vec::new();
+                    if task.earned_item.eq_ignore_ascii_case("pd:ingredientfound") {
+                        broadcasts.push((
+                            "SwitchLevel".to_owned(),
+                            Some("a2_altfuture_warehouse2".to_owned()),
+                        ));
+                    }
+                    let cut = (!task.end_cutscene.trim().is_empty()).then(|| {
+                        let bare = bare_cutscene(&task.end_cutscene);
+                        let six: String = bare.chars().take(6).collect();
+                        broadcasts.push((format!("{six}_go"), None));
+                        task.end_cutscene.clone()
+                    });
                     events.push(MissionEvent {
                         section: task.section.clone(),
                         name: task.name.clone(),
                         earned_item: task.earned_item.clone(),
                         cutscene: cut,
+                        broadcasts,
                     });
                     progressed = true;
                 }
@@ -338,9 +380,76 @@ impl GameState {
                 name: task.name.clone(),
                 earned_item: task.earned_item.clone(),
                 cutscene: cut,
+                broadcasts: Vec::new(),
             });
         }
         None
+    }
+
+    /// `MissionTaskComplete()` (Wilbur.exe 0x4293c0). Completes the first active task in file
+    /// order that is a `sub`/`side` task, or a `main` task with `submissions=0`, grants its
+    /// two items once, then runs the exe's hard-coded story steps. Returns `None` when no task
+    /// is active.
+    ///
+    /// 🔍 "Active" is the port's "requireditem held and not done": the exe keeps an explicit
+    /// state (0 / 1 / 13), and its task-start method is behind SecuROM. The second granted
+    /// item is taken to be `earneditemaftertalk` (the code between the two grants is too).
+    pub fn mission_task_complete(&mut self, world: &str) -> Option<MissionEvent> {
+        let wkey = self.mission_world_key(world)?;
+        let tasks = self.mission_defs.get(&wkey)?.tasks.clone();
+        let (idx, task) = tasks.iter().enumerate().find(|(idx, t)| {
+            (t.is_sub || t.is_side || (t.is_main && t.submissions == 0))
+                && self.is_task_unlocked(&wkey, *idx, t)
+        })?;
+        self.completed_tasks
+            .insert(Self::task_key(&wkey, idx, task));
+        self.missions
+            .insert(task.section.to_ascii_lowercase(), MissionStatus::Completed);
+        self.grant_reward(&task.earned_item);
+        self.grant_reward(&task.earned_item_after_talk);
+
+        let mut broadcasts = Vec::new();
+        let weapon_glove = "weapon:chargeGlove1";
+        if self.persistent_int("pd:zumzatStart") > 0 && !self.has_inventory(weapon_glove) {
+            self.add_inventory(weapon_glove, 1);
+        }
+        if self.persistent_int("pd:getgloveStart") == 1 && !self.has_inventory(weapon_glove) {
+            broadcasts.push(("chargeballglove_go".to_owned(), None));
+        }
+        if bare_cutscene(&task.cutscene) == "lz_001" {
+            for m in ["organic", "synthetic", "metallic"] {
+                self.add_inventory(m, 10);
+            }
+        }
+        if bare_cutscene(&task.end_cutscene) == "bl_002" {
+            self.set_persistent("pd:auntbillyLeave", Value::Int(1));
+        }
+        if self.get_inventory("bprint:housekey") > 0 {
+            for (m, n) in [("organic", 2), ("synthetic", 10), ("metallic", 8)] {
+                self.add_inventory(m, n);
+            }
+            if !self.has_inventory("weapon:disassembler1") {
+                self.add_inventory("weapon:disassembler1", 1);
+            }
+        }
+        // 🔍 The exe asks the *inventory* for "pd:gathered10"; whether its inventory ever
+        // holds `pd:` items is unread (the grant helper sends them to persistent data).
+        if self.get_inventory("pd:gathered10") > 0 {
+            for m in ["organic", "synthetic", "metallic"] {
+                let n = self.get_inventory(m);
+                self.remove_inventory(m, n);
+            }
+            if !self.has_inventory("weapon:scannerSweep") {
+                self.add_inventory("weapon:scannerSweep", 1);
+            }
+        }
+        Some(MissionEvent {
+            section: task.section.clone(),
+            name: task.name.clone(),
+            earned_item: task.earned_item.clone(),
+            cutscene: None,
+            broadcasts,
+        })
     }
 
     /// Returns whether `mission_name` currently has an active `talkto` mission task.
@@ -704,5 +813,82 @@ mod tests {
         assert_eq!(evs[0].earned_item, "pd:scanned");
         assert_eq!(evs[1].earned_item, "pd:done");
         assert_eq!(evs[1].cutscene.as_deref(), Some("fy_004"));
+    }
+
+    fn load(gs: &mut GameState, text: &str) {
+        gs.load_mission_defs(vec![mtr_formats::tables::parse_mission_file(text).unwrap()]);
+    }
+
+    #[test]
+    fn rewards_are_granted_once() {
+        let mut gs = GameState::new();
+        gs.add_inventory("bprint:scanner", 1);
+        gs.grant_reward("bprint:scanner");
+        assert_eq!(gs.get_inventory("bprint:scanner"), 1);
+        gs.set_persistent("pd:x", Value::Int(5));
+        gs.grant_reward("PD:X");
+        assert_eq!(gs.persistent_int("pd:x"), 5);
+        gs.grant_reward("pd:y");
+        assert_eq!(gs.persistent_int("pd:y"), 1);
+    }
+
+    #[test]
+    fn inventory_completion_follows_the_exe_rules() {
+        let mut gs = GameState::new();
+        load(
+            &mut gs,
+            "name=a2_robinson\n\
+             [a]\nsub\nrequireditemtocomplete=pd:a\nearneditem=pd:a_done\ncutscene=zz_009\n\
+             [b]\nsub\ninventoryupdate\nrequireditemtocomplete=pd:b\nearneditem=pd:ingredientfound\nendcutscene=cutscene\\fy_004.cut\n",
+        );
+        gs.set_persistent("pd:a", Value::Int(1));
+        gs.set_persistent("pd:b", Value::Int(1));
+        let evs = gs.evaluate_missions("a2_robinson");
+        // [a] has no `inventoryupdate` flag, so only [b] completes.
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].section, "b");
+        assert_eq!(evs[0].cutscene.as_deref(), Some("cutscene\\fy_004.cut"));
+        assert_eq!(
+            evs[0].broadcasts,
+            vec![
+                (
+                    "SwitchLevel".to_owned(),
+                    Some("a2_altfuture_warehouse2".to_owned())
+                ),
+                ("fy_004_go".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn mission_task_complete_takes_the_first_active_task_and_runs_story_steps() {
+        let mut gs = GameState::new();
+        load(
+            &mut gs,
+            "name=a1_robinson\n\
+             [m]\nmain\nsubmissions=2\nearneditem=pd:m\n\
+             [s0]\nsub\nrequireditem=pd:never\nearneditem=pd:s0\n\
+             [s1]\nsub\ntalkto\ncutscene=lz_001\nearneditem=bprint:scanner\nearneditemaftertalk=pd:after\n",
+        );
+        let ev = gs.mission_task_complete("a1_robinson").unwrap();
+        // [m] has submissions and [s0] isn't unlocked, so [s1] completes.
+        assert_eq!(ev.section, "s1");
+        assert_eq!(gs.get_inventory("bprint:scanner"), 1);
+        assert_eq!(gs.persistent_int("pd:after"), 1);
+        for m in ["organic", "synthetic", "metallic"] {
+            assert_eq!(gs.get_inventory(m), 10);
+        }
+        assert!(gs.mission_task_complete("a1_robinson").is_none());
+
+        gs.set_persistent("pd:getgloveStart", Value::Int(1));
+        gs.add_inventory("bprint:housekey", 1);
+        gs.set_persistent("pd:never", Value::Int(1));
+        let ev = gs.mission_task_complete("a1_robinson").unwrap();
+        assert_eq!(ev.section, "s0");
+        assert_eq!(ev.broadcasts, vec![("chargeballglove_go".to_owned(), None)]);
+        assert_eq!(gs.get_inventory("organic"), 12);
+        assert_eq!(gs.get_inventory("synthetic"), 20);
+        assert_eq!(gs.get_inventory("metallic"), 18);
+        assert!(gs.has_inventory("weapon:disassembler1"));
     }
 }

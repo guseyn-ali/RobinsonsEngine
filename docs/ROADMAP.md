@@ -599,6 +599,18 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Left:** `Matrix3x3RotateAxisAngle` (stub), actor orientation matrices (yaw-only guess),
   the 141 natives that run through SecuROM, guarded-block cleanup, typed variables.
 
+### R5: Mission manager natives from `Wilbur.exe`
+- **Status:** done, pending owner merge (Claude, branch `ai/R5-mission-natives`, off `ai/S2-a1-robinson`) · **Size:** M
+- **Touches:** `crates/mtr-formats/src/tables.rs`, `crates/mtr-vm/src/{game_state,world_host}.rs`, `docs/exe-notes.md`
+- **Done:** read the mission update (`0x428720`), `MissionTaskComplete`, `StartMission`,
+  `RestoreMissionStates`, the grant helper and the task layout. The port now follows them:
+  add-once grants, item completion only for `inventoryupdate` tasks, `endcutscene` plus a
+  `<name>_go` broadcast, and `MissionTaskComplete` with its hard-coded story steps. See
+  `docs/exe-notes.md` § R5.
+- **Open:** five helpers sit behind SecuROM (task start, AddTask, parent notify, the
+  `CEncounter` state getter, the 0.5 s tick entry), so the NPC talk path and the exact
+  `GetMissionState` values stay 🔍. The port has no stored task state.
+
 ### R3: Study `Wilbur.exe` for behaviour & remaining systems (notes only)
 - **Status:** done (R3 branch `ai/R3-exe-behaviour`, Part A skipped by owner) · **Size:** L · **Depends:** R1, R2
 - **Touches:** `docs/exe-notes.md`, `docs/ROADMAP.md`
