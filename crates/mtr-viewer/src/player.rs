@@ -831,7 +831,10 @@ impl Player {
                 CLIMB_HIGH_MAX_H,
                 &[0.5, 1.0, 1.6],
             ) {
-                if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y) {
+                // Only onto something to stand on: the hub's stair rail led to the drop
+                // beyond it (owner). Guessed: 0.4 m further in must still be floor.
+                let deep = world.floor(top_pt - wall_n * 0.4, 0.15, 0.15).is_some();
+                if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y).filter(|_| deep) {
                     self.jump_buffer = 0.0;
                     self.start_climb(band, wall_n, top_pt);
                     return;
@@ -2453,6 +2456,29 @@ mod tests {
             run_for(&mut p, &w, 3.0, Intent::default());
             assert_eq!(p.pos.y > 1.8, up, "tag {tag}: y={}", p.pos.y);
         }
+    }
+
+    #[test]
+    fn jump_press_does_not_climb_onto_a_thin_rail() {
+        let mut w = ledge_world_tagged(-4.0, 4.0, 2.0, 1.3, None, 0);
+        // Cut the platform down to a 0.5 m rail.
+        for t in &mut w.tris {
+            for v in [&mut t.a, &mut t.b, &mut t.c] {
+                if v.z > 2.0 && v.y > 1.0 {
+                    v.z = 2.5;
+                }
+            }
+        }
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
+        p.settle(&w);
+        let jump = Intent {
+            direction: Vec3::Z,
+            jump: true,
+            ..Default::default()
+        };
+        p.update(DT, jump, &w);
+        run_for(&mut p, &w, 2.0, Intent::default());
+        assert!(p.pos.y < 0.5, "y={}", p.pos.y);
     }
 
     #[test]
