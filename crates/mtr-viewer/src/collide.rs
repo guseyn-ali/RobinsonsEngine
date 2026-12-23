@@ -9,6 +9,9 @@ use mtr_formats::collision::CollisionObject;
 pub const WALKABLE_NORMAL_Y: f32 = 0.422_618_26;
 const CELL: f32 = 2.0;
 
+/// `SurfType.tbl` index of `damage1`.
+const SURF_DAMAGE1: u8 = 10;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Tri {
     pub a: Vec3,
@@ -205,8 +208,13 @@ impl CollisionWorld {
     pub fn new(objects: &[CollisionObject]) -> Self {
         let tris: Vec<Tri> = objects
             .iter()
-            .flat_map(|o| &o.triangles)
-            .map(|t| Tri {
+            .flat_map(|o| o.triangles.iter().map(move |t| (o.slot, t)))
+            // Guess: `damage1` on layer 0, which nothing can switch off, isn't solid. In
+            // `a1_subbasement` two such sheets (security scanner beams) close the only corridor
+            // and hold the walk-in triggers that sound the alarm. The same surface on a
+            // switchable layer (the lasers) stays solid. No damage is dealt yet.
+            .filter(|(slot, t)| !(*slot == 0 && t.surface_type() == SURF_DAMAGE1))
+            .map(|(_, t)| Tri {
                 a: Vec3::from(t.vertices[0]),
                 b: Vec3::from(t.vertices[1]),
                 c: Vec3::from(t.vertices[2]),
@@ -516,6 +524,27 @@ impl CollisionWorld {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn damage_beams_are_solid_only_on_a_switchable_layer() {
+        let beam = |slot| CollisionObject {
+            slot,
+            flags: 0,
+            bbox_min: [0.0; 3],
+            bbox_max: [0.0; 3],
+            sphere: [0.0; 4],
+            unknown_34: 0,
+            triangles: vec![mtr_formats::collision::Triangle {
+                tag: u32::from(SURF_DAMAGE1) << 16,
+                normal: [1.0, 0.0, 0.0],
+                vertices: [[0.0, 0.0, -1.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]],
+                unknown_34: 0,
+            }],
+        };
+        let (from, to) = (Vec3::new(-1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0));
+        assert!(CollisionWorld::new(&[beam(0)]).ray(from, to).is_none());
+        assert!(CollisionWorld::new(&[beam(17)]).ray(from, to).is_some());
+    }
 
     #[test]
     fn a_moving_object_carries_only_what_stands_on_it() {

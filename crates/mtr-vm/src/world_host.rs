@@ -673,6 +673,9 @@ impl std::fmt::Debug for LosChecker {
     }
 }
 
+/// Guess: how far (m, horizontal) a camera bot's spotlight catches Wilbur.
+const SPOTLIGHT_RANGE: f32 = 6.0;
+
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
 /// persistent globals, parameters, actor positions/visibility, and message routing.
 #[derive(Debug)]
@@ -828,6 +831,16 @@ impl WorldHost {
         F: Fn([f32; 3], [f32; 3]) -> bool + Send + Sync + 'static,
     {
         self.los_checker = Some(LosChecker(Box::new(f)));
+    }
+
+    fn spotlight_sees_avatar(&self, bot: u32) -> bool {
+        let (Some(bot), Some(av)) = (self.actors.get(&bot), self.actors.get(&self.avatar_handle))
+        else {
+            return false;
+        };
+        let (b, a) = (bot.position, av.position);
+        (a[0] - b[0]).hypot(a[2] - b[2]) <= SPOTLIGHT_RANGE
+            && self.check_los(b, [a[0], a[1] + 1.0, a[2]])
     }
 
     /// Sets the downward ray used by `GetGroundHeightBelowPointExclude` (the viewer passes
@@ -5853,9 +5866,13 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
+            // Returns 1 when the spotlight has caught Wilbur; camerabot2.sx then raises its
+            // alarm. The exe's test can't be read, so this is a stand-in (guessed range):
+            // within [`SPOTLIGHT_RANGE`] on the ground and in line of sight.
             "CameraBotUpdateSpotlight" => {
                 self.record_call(name, ImplKind::Stub);
-                vec![Value::Int(0)]
+                let seen = self.spotlight_sees_avatar(caller);
+                vec![Value::Int(i32::from(seen))]
             }
             "ActorSetVelocity" | "ActorScale" => {
                 self.record_call(name, ImplKind::Real);

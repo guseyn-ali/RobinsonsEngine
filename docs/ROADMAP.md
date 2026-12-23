@@ -591,6 +591,25 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - The charge glove appears again when already owned; `pd:storageroomcomplete` isn't checked.
   - `ActorPauseScripts`, pickup launch motion, climbable props.
 
+### S4: Story mode, level 3: `a1_subbasement`
+- **Status:** in progress (Claude, branch `ai/S4-a1-subbasement`, off `ai/S3-a1-mission-one`) · **Size:** L · **Depends:** S3
+- **Touches:** `crates/mtr-viewer/src/{collide,scripts}.rs`, `crates/mtr-vm/src/world_host.rs`
+- **Done:** objectives 1 and 2 of 4 complete headless in one run from the level start (given
+  `disassembler1` and `chargeglove1`): take apart the box in front of `CB_Trigger1`, charge it,
+  the clock runs, the receptionist wakes (`mainzerosubone`); past the flywheels (their collision
+  goes off 8 s after the shot) and the scanner beams; the CamBot raises its alarm, the vault door
+  shuts, the hand reader gives `mainzerosubtwo` (`pd:SBAlternateWay`).
+- **Guesses 🔍:**
+  - `damage1` triangles on collision layer 0 aren't solid (the two scanner sheets close the only
+    corridor and hold the alarm's walk-in triggers). No damage dealt. Also affects
+    `a1_subbasement2`, not checked there.
+  - Triggers test Wilbur's body (0.3 m radius), not two points: `Snd_AccessDTrig` is 0.5 m wide
+    and against a wall. Applies to every trigger.
+  - CamBot spotlight: the exe's test is unreadable, so it catches Wilbur within 6 m on the
+    ground with line of sight.
+- **Open:** objective 3 (`guardianfound`, in `a1_subbasement3`) and 4 (boss); the route from the
+  vault to `LevelSwitch` (`A1_SubBasement2`). Not played in the window.
+
 ## Research (original executable)
 
 ### R1: Study Wilbur.exe (notes only)

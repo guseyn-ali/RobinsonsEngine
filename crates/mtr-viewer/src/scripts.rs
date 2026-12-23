@@ -133,13 +133,13 @@ impl StandSurface {
 }
 
 impl TriggerVolume {
-    pub fn contains(&self, p: [f32; 3]) -> bool {
-        p[0] >= self.min[0]
-            && p[0] <= self.max[0]
-            && p[1] >= self.min[1]
-            && p[1] <= self.max[1]
-            && p[2] >= self.min[2]
-            && p[2] <= self.max[2]
+    /// True when an upright body of this radius at `p` overlaps the volume. Some volumes are
+    /// smaller than the gap a body keeps from the prop they sit on (`a1_subbasement`
+    /// `Snd_AccessDTrig` is 0.5 m wide, on a hand reader by a wall).
+    pub fn touches(&self, p: [f32; 3], radius: f32) -> bool {
+        let dx = p[0] - p[0].clamp(self.min[0], self.max[0]);
+        let dz = p[2] - p[2].clamp(self.min[2], self.max[2]);
+        (self.min[1]..=self.max[1]).contains(&p[1]) && dx * dx + dz * dz <= radius * radius
     }
 }
 
@@ -748,7 +748,9 @@ impl ScriptRuntime {
                 // above the floor (a1_robinson `teleporter_Wilbur` node at y 1.05, feet at
                 // 0.16), so a feet-only test never fires them. Also test a point 0.8 m up.
                 let torso = [pos[0], pos[1] + 0.8, pos[2]];
-                let now_inside = t.contains(pos) || t.contains(torso) || forced == Some(t.handle);
+                let r = crate::player::RADIUS;
+                let now_inside =
+                    t.touches(pos, r) || t.touches(torso, r) || forced == Some(t.handle);
                 if now_inside {
                     self.host.trigger_occupants.insert(t.handle, vec![avatar]);
                 } else {
@@ -2956,10 +2958,13 @@ mod tests {
             is_warp: false,
             initially_off: false,
         };
-        assert!(t.contains([0.0, 1.0, 0.0]));
-        assert!(t.contains([-2.0, 0.0, 2.0]));
-        assert!(!t.contains([2.5, 1.0, 0.0]));
-        assert!(!t.contains([0.0, -0.5, 0.0]));
+        assert!(t.touches([0.0, 1.0, 0.0], 0.0));
+        assert!(t.touches([-2.0, 0.0, 2.0], 0.0));
+        assert!(!t.touches([2.5, 1.0, 0.0], 0.0));
+        assert!(!t.touches([0.0, -0.5, 0.0], 0.0));
+        assert!(t.touches([2.25, 1.0, 0.0], 0.3));
+        assert!(!t.touches([2.25, 1.0, 2.25], 0.3));
+        assert!(!t.touches([0.0, -0.5, 0.0], 0.3));
     }
 }
 
