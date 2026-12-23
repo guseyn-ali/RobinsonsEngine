@@ -26,6 +26,7 @@ mod pickups;
 mod play;
 mod player;
 mod post;
+mod route;
 mod scene;
 mod scripts;
 mod sfx;
@@ -139,7 +140,9 @@ struct Cli {
     #[arg(long, default_value_t = 0.0)]
     msg_time: f32,
     /// Headless autopilot: level-space waypoints "x,z;x,z,wait;..." Wilbur walks through in order
-    /// (runs with --run; other --input keys such as Space still apply; time from --walk)
+    /// (runs with --run; other --input keys such as Space still apply; time from --walk).
+    /// "@node" finds a way to a scene node, "=node" turns to it; "!E" taps a key there;
+    /// "|" goes on in the level the route so far switches to
     #[arg(long)]
     goto: Option<String>,
     /// Before --fire-warp: use the nearest enabled interactable (the I key)
@@ -477,6 +480,7 @@ fn drain_particles(sc: &mut scripts::ScriptRuntime, psys: &mut particles::Partic
 
 fn apply_cli_game_state(cli: &Cli, sc: &mut scripts::ScriptRuntime) {
     sc.host.teleporter_dest_override = cli.dest.clone();
+    sc.host.cutscene_player = true;
     for item in &cli.give {
         let (name, count) = match item.split_once('=') {
             Some((n, c)) => (n.trim(), c.trim().parse().unwrap_or(1)),
@@ -646,15 +650,7 @@ fn main() -> Result<()> {
                 let mut next_cli = cli.clone();
                 next_cli.file = next_dbl;
                 next_cli.at = warp_point;
-                let (ns, np, mut nc, npk, mut nsc) =
-                    load_level_bundle(&next_cli, scripts.as_ref())?;
-                if let Some(s) = nsc.as_mut() {
-                    let ppos = np.as_ref().map(|p| p.player.pos.to_array());
-                    for f in 0..=30 {
-                        s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut nc);
-                    }
-                }
-                return screenshot(&ns, &next_cli, None, out, np, &mut nc, &npk, nsc);
+                return screenshot_next_level(&next_cli, scripts.as_ref(), out);
             }
         }
         return screenshot(&scene, &cli, clip, out, play, &mut cast, &pickups, scripts);
@@ -839,6 +835,24 @@ fn upload_cast(r: &mut gpu::Renderer, cast: &[cast::CastMember]) {
     }
 }
 
+/// Where the scene node or script actor called `name` is now, for `--goto @name`.
+fn node_or_actor_pos(
+    name: &str,
+    scene: &Scene,
+    scripts: Option<&scripts::ScriptRuntime>,
+) -> Option<Vec3> {
+    let host = scripts.map(|s| &s.host);
+    let handle = host.and_then(|h| h.name_to_handle.get(&name.to_ascii_lowercase()));
+    if let Some(a) = handle.and_then(|h| host?.actors.get(h)) {
+        return Some(Vec3::from(a.position));
+    }
+    let node = scene
+        .node_positions
+        .iter()
+        .find(|n| n.0.eq_ignore_ascii_case(name))?;
+    Some(Vec3::from(node.1))
+}
+
 /// Uploads the cast, then the pickups, as one list of animated models.
 fn upload_movers(r: &mut gpu::Renderer, cast: &[cast::CastMember], pickups: &[pickups::Pickup]) {
     upload_cast(r, cast);
@@ -877,6 +891,7 @@ fn start_script_cutscene(
             }
             if let Some(sc) = scripts {
                 sc.host.cutscene_playing = true;
+                sc.send_cutscene_actor_message(&p, "ActorStartCutScene");
             }
             println!(
                 "cutscene: started {} ({:.2} s, {} actors)",
@@ -900,7 +915,7 @@ fn start_script_cutscene(
 fn stop_active_cutscene(
     cs_opt: &mut Option<cutscene::CutscenePlayer>,
     cast: &mut Vec<cast::CastMember>,
-    scripts: Option<&mut scripts::ScriptRuntime>,
+    mut scripts: Option<&mut scripts::ScriptRuntime>,
     r: &mut gpu::Renderer,
     pickups: &[pickups::Pickup],
 ) {
@@ -911,6 +926,9 @@ fn stop_active_cutscene(
         }
         println!("cutscene: finished {}", cs.name);
         end = cs.main_character_end();
+        if let Some(sc) = scripts.as_deref_mut() {
+            sc.send_cutscene_actor_message(&cs, "ActorEndCutScene");
+        }
     }
     if let Some(sc) = scripts {
         sc.host.cutscene_playing = false;
@@ -1096,6 +1114,22 @@ fn start_music(cli: &Cli) -> Option<music::Music> {
     }
 }
 
+/// Loads the level a warp leads to, carrying the scripts' state over, and goes on there.
+fn screenshot_next_level(
+    cli: &Cli,
+    scripts: Option<&scripts::ScriptRuntime>,
+    out: &PathBuf,
+) -> Result<()> {
+    let (scene, play, mut cast, pickups, mut scripts) = load_level_bundle(cli, scripts)?;
+    if let Some(s) = scripts.as_mut() {
+        let ppos = play.as_ref().map(|p| p.player.pos.to_array());
+        for f in 0..=30 {
+            s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut cast);
+        }
+    }
+    screenshot(&scene, cli, None, out, play, &mut cast, &pickups, scripts)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn screenshot(
     scene: &Scene,
@@ -1207,9 +1241,12 @@ fn screenshot(
             .map(input_script::InputScript::parse)
             .transpose()
             .map_err(|e| anyhow::anyhow!("bad --input: {e}"))?;
-        let mut goto = cli
-            .goto
-            .as_deref()
+        let (goto_here, goto_next) = match cli.goto.as_deref().map(|g| g.split_once('|')) {
+            Some(Some((here, next))) => (Some(here), Some(next)),
+            _ => (cli.goto.as_deref(), None),
+        };
+        let mut goto_node: Option<String> = None;
+        let mut goto = goto_here
             .map(input_script::Waypoints::parse)
             .transpose()
             .map_err(|e| anyhow::anyhow!("bad --goto: {e}"))?;
@@ -1229,13 +1266,95 @@ fn screenshot(
         let steps = (duration * 60.0).round() as usize;
         let mut got = 0;
         let mut combat = combat::CombatSystem::default();
+        let auto_route = goto_here.is_some_and(|g| g.contains(['@', '!']));
+        // Where and when the route last got anywhere.
+        let mut progress = (start, 0.0);
         for step_idx in 0..steps {
             let t = step_idx as f32 * dt;
-            let keys = input_seq
+            let mut keys = input_seq
                 .as_ref()
                 .map(|s| s.keys_at(t, dt))
                 .unwrap_or_else(|| default_keys.clone());
-            if input_seq.is_some() && keys.contains(&KeyCode::KeyE) {
+            if let Some(next) = goto_next {
+                let warp = scripts.as_mut().and_then(|s| s.pending_warp.take());
+                if let Some((level, warp_point)) = warp {
+                    let file = scripts::ScriptRuntime::resolve_level_dbl(&cli.file, &level)
+                        .with_context(|| format!("no level {level}"))?;
+                    println!("level transition -> {level} at {t:.2}s");
+                    let mut next_cli = cli.clone();
+                    next_cli.file = file;
+                    next_cli.at = warp_point;
+                    next_cli.goto = Some(next.to_owned());
+                    // Already in the state that carries over.
+                    next_cli.give.clear();
+                    next_cli.set_global.clear();
+                    return screenshot_next_level(&next_cli, scripts.as_ref(), out);
+                }
+            }
+            let free = cut_player.is_none()
+                && !gc.as_ref().is_some_and(|g| g.in_cutscene())
+                && !scripts.as_ref().is_some_and(|s| s.arriving());
+            if !free {
+                progress.1 = t;
+            }
+            if let Some(w) = goto.as_mut().filter(|_| free) {
+                let at = p.player.pos;
+                // Runs with `@node` / `!K` steps end soon after the route does, or once it stalls.
+                if auto_route {
+                    if w.finished() || at.distance(progress.0) > 0.5 {
+                        progress.0 = at;
+                    }
+                    if !w.finished() && progress.0 == at {
+                        progress.1 = t;
+                    }
+                    let limit = if w.finished() { 3.0 } else { 6.0 };
+                    if t - progress.1 > limit {
+                        println!(
+                            "goto: {} at {t:.2}s",
+                            if w.finished() { "finished" } else { "STALLED" }
+                        );
+                        break;
+                    }
+                }
+                match w.take_action() {
+                    Some(input_script::RouteAction::Tap(k)) => {
+                        // Turn to the last `@node`, as a player would before using it.
+                        if let Some(to) = goto_node
+                            .as_deref()
+                            .and_then(|n| node_or_actor_pos(n, scene, scripts.as_ref()))
+                        {
+                            p.player.facing = (to.x - at.x).atan2(to.z - at.z);
+                        }
+                        let f = p.player.forward();
+                        println!(
+                            "goto: tap {k:?} at {t:.2}s [{:.2}, {:.2}, {:.2}] facing [{:.2}, {:.2}]",
+                            at.x, at.y, at.z, f.x, f.z
+                        );
+                        keys.insert(k);
+                        w.insert(&[[at.x, at.z, 0.5]]);
+                    }
+                    // The next tap turns Wilbur to it.
+                    Some(input_script::RouteAction::Face(name)) => goto_node = Some(name),
+                    Some(input_script::RouteAction::GoTo(name)) => {
+                        let to = node_or_actor_pos(&name, scene, scripts.as_ref())
+                            .with_context(|| format!("--goto: no node named {name}"))?;
+                        let (path, found) = route::find(&p.world, at, to);
+                        println!(
+                            "goto: {} to {name} from [{:.2}, {:.2}, {:.2}] at {t:.2}s, ends {:.2?}",
+                            if found { "route" } else { "NO ROUTE" },
+                            at.x,
+                            at.y,
+                            at.z,
+                            path.last()
+                        );
+                        let points: Vec<_> = path.iter().map(|q| [q[0], q[1], 0.0]).collect();
+                        w.insert(&points);
+                        goto_node = Some(name);
+                    }
+                    None => {}
+                }
+            }
+            if keys.contains(&KeyCode::KeyE) {
                 if let Some(s) = scripts.as_mut() {
                     s.interact_nearest(p.player.pos.to_array());
                 }
@@ -1288,6 +1407,7 @@ fn screenshot(
                 s.drain_ai_attacks(&mut combat);
             }
             let hits = combat.step(dt, &p.world, &targets);
+            pickups::show_shots(&mut pickups, combat.shots());
             if !hits.is_empty() {
                 if let Some(s) = scripts.as_mut() {
                     s.apply_combat_hits(&hits);
@@ -1307,11 +1427,12 @@ fn screenshot(
                     p.player.on_ground,
                 );
             }
+            pickups::attract(&mut pickups, p.player.pos, 1.0 / 60.0);
             let collected = pickups::collect(&mut pickups, p.player.pos);
-            for (kind, node) in &collected {
-                println!("collected pickup: {kind} ({node})");
+            for got in &collected {
+                println!("collected pickup: {got}");
                 if let Some(sc) = scripts.as_mut() {
-                    sc.on_pickup_collected(kind, node);
+                    sc.on_pickup_collected(got);
                 }
             }
             got += collected.len();
@@ -1333,7 +1454,9 @@ fn screenshot(
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
                 if let Some(root) = music::game_root(&cli.file) {
-                    if s.take_new_cast(&root, scene, cast) {
+                    let mut changed = s.take_new_cast(&root, scene, cast);
+                    changed |= s.take_spawned_pickups(&root, &mut pickups);
+                    if changed {
                         upload_movers(&mut r, cast, &pickups);
                     }
                 }
@@ -1412,7 +1535,8 @@ fn screenshot(
             println!("wrote player trace {}", path.display());
         }
         if !pickups.is_empty() {
-            println!("collected {got} of {} pickups", pickups.len());
+            let all = pickups.iter().filter(|p| !p.is_shot()).count();
+            println!("collected {got} of {all} pickups");
         }
         // Let the animation settle into the current motion for a moment.
         let end_keys = if steps > 0 && cut_player.is_none() {
@@ -2106,6 +2230,7 @@ impl ApplicationHandler for App {
                             sc.drain_ai_attacks(&mut self.combat);
                         }
                         let hits = self.combat.step(dt, &p.world, &targets);
+                        pickups::show_shots(&mut self.pickups, self.combat.shots());
                         if !hits.is_empty() {
                             if let Some(sc) = self.scripts.as_mut() {
                                 sc.apply_combat_hits(&hits);
@@ -2115,13 +2240,15 @@ impl ApplicationHandler for App {
                             s.renderer
                                 .set_node_transform(ni, &self.scene, base, cur, [0.0; 3]);
                         }
-                        for (kind, node) in pickups::collect(&mut self.pickups, p.player.pos) {
-                            println!("collected pickup: {kind} ({node})");
+                        pickups::attract(&mut self.pickups, p.player.pos, dt);
+                        for got in pickups::collect(&mut self.pickups, p.player.pos) {
+                            println!("collected pickup: {got}");
                             if let Some(sc) = self.scripts.as_mut() {
-                                sc.on_pickup_collected(&kind, &node);
+                                sc.on_pickup_collected(&got);
                             }
+                            let kind = got.kind;
                             let n = self.collected.entry(kind.clone()).or_default();
-                            *n += 1;
+                            *n += got.amount as u32;
                             let left = self
                                 .pickups
                                 .iter()

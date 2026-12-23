@@ -779,3 +779,49 @@ the protected getter. The only script use is `encounterNPC.sx` (Gaston): `== 1` 
 - `StartMission` and `RestoreMissionStates` only re-check completion: the port has no stored
   task states and works "started" and "done" out from held items, which matches what restore
   rebuilds. 🔍 The update runs whenever a flag or item changes, not every 0.5 s.
+
+## S3: What Mission 1 needed (`a1_robinson`)
+
+Read from game code only, for branch `ai/S3-a1-mission-one`. ✅ = read in the code.
+
+**Messages** ✅
+- `0x59df40(name, value, target, sender)` messages one actor; `0x59de60(name, value, sender)`
+  messages everyone.
+- `ActorStartCutScene` (`0x527f84`) / `ActorEndCutScene` (`0x52b64b`): to each actor a cutscene
+  drives. `SweepScanned` (`0x486c8f`): to the target when a scan sweep ends. `ActorsCollided`
+  (`0x5ca7c3`): to both actors that touch.
+- `ActorDied` (`0x5b1720`) and `ManDown` (`0x5b2814`, `0x5d4e2a`) go to everyone, sent by the
+  dead actor; `spawner.sx` checks `sender == self`.
+- `TeleportComplete` (`0x5d9c2a`, `0x5d9c4a`): to the teleported actor and the requester.
+- `actorActivate` / `actorDeactivate` commands (`0x5b42e4`, `0x5b4341`) only send `Activate` /
+  `Deactivate` to their target.
+
+**Tutorial pages** ✅ (names `0x42e346`, page table `0x42ec5a`): closing the last one broadcasts
+`LevelDodgeTutorialDone` (`dodgeleft`), `TutorialDone` (`chargeball`, `hamsterball`),
+`QuickSwapTutorialDone` (`quickswap`) or `PismoTutorialDone` (`pizmodig2`).
+
+**Gaston's cannon challenge** ✅ (`0x42fe92`–`0x42fea4`, sent at `0x4307e6`): after a talk whose
+task has `pd:cannonstart`, everyone gets `cannonchallenge_go`. A task in state 13 skips only the
+cutscene, so talking to him again is how the player retries. The level's `cannon_temptrigger`
+sends the same message but can't be reached on foot.
+
+**Movement natives** ✅
+- `MoveRel` (`0x55feb0`) and the `moveRel` command (`0x5b4fd3`) turn the offset by the actor's own
+  matrix. `RotateTo*` / `RotateRel*` (`0x5609c0`–`0x560e20`) take radians and the shortest way;
+  the `rotRel` command takes degrees (`0x5b5384`).
+- `VelocityController` (`0x5edb50`): default gravity −22 (`0x547216`).
+- `ActorSetPositiveInclude` (`0x5beb20`): which categories may touch an actor.
+- `overrideOBB` (`0x5b63ea`, applied `0x5b7750`): type 1 multiplies the box, others replace it per
+  axis. 🔍 Sizes are taken as full extents.
+
+**Levels** ✅: `GetCurrentWorldID` `0x538f70`, `IsWorldName` `0x53b100`; `main` / `mainlevel` mean
+`MainLevelID`, `previous` / `previouslevel` the last level (`0x525b67`–`0x525c39`).
+
+**Magnet** ✅ (constructor `0x5ef2d0`, enter `0x5ef340`, pull `0x5ef4d0`): a magnetic pickup within
+15 m (`0x48e3ff`) of Wilbur reaches him in 3 s plus up to a quarter at random. 🔍 The port
+ignores walls.
+
+**Climb and jump surfaces** ✅: a walk-in climb (`0x43b0c0`–`0x43b142`) needs surface `climbable` or
+an actor with `propClimbable`, which confirms the port's E9a rule. The jump scan (`0x443990`) skips
+`nojump` and reaches 6.2 m (`0x443e69`). **Not applied:** the port still jumps up to 7 m and
+doesn't read `propClimbable` (53 actors in 11 levels, some in `a1_subbasement`).

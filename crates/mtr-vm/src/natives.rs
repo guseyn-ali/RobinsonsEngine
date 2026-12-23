@@ -189,6 +189,8 @@ fn exe_signature(name: &str) -> Option<NativeSig> {
         "GetGroundHeightBelowPointExclude" => (4, &[F], "Wilbur.exe handler 0x53fc10"),
         "StreamUpdatePosition" => (2, &[], "Wilbur.exe handler 0x57e2f0"),
         "GetBonePosition" => (2, &[F, F, F], "Wilbur.exe handler 0x53a520"),
+        "GetBoneEndPosition" => (2, &[F, F, F], "Wilbur.exe handler 0x53a590"),
+        "GetBoneDirection" => (2, &[F, F, F], "Wilbur.exe handler 0x53e920"),
         "SniperAntHoverPoint" => (8, &[], "Wilbur.exe handler 0x41d1c0"),
         "SniperAntMoveToId" => (1, &[], "Wilbur.exe handler 0x41d250"),
         "SniperAntIsAtHoverPoint" => (0, &[I], "Wilbur.exe handler 0x41d280"),

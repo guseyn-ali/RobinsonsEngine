@@ -65,9 +65,15 @@ pub struct ActorState {
     /// When the motion started by the last `StartAction` / `StartMotion` ends (`MotionEnded`).
     /// `None` until the script starts one: `MotionEnded` then reports "ended".
     pub motion_ends_at: Option<f32>,
-    /// `ActorSetVelocity` / `ActorGetVelocity` (Wilbur.exe `actor+0x94`). Stored only: the
-    /// exe's integrator for this field is unknown, so it doesn't move the actor.
+    /// `ActorSetVelocity` / `ActorGetVelocity` (Wilbur.exe `actor+0x94`). The viewer moves the
+    /// actor by it (see [`ActorState::velocity_controller`]).
     pub script_vel: [f32; 3],
+    /// `VelocityController` is attached and active: it adds gravity while the actor is off the
+    /// ground and moves it by `script_vel` (`0x5edb50`).
+    pub velocity_controller: bool,
+    /// `GroundFollower` is attached and active: landing zeroes the vertical velocity and sets
+    /// the `onGround` property (`0x5eaea0`).
+    pub ground_follower: bool,
     /// `ActorScale` / `ActorGetScale` (Wilbur.exe `actor+0xb8`). Stored only; not rendered.
     pub scale: [f32; 3],
     /// `AiCbTargets` component (`AicbtAddTarget` / `AicbtRemoveTarget` / `AicbtReset`):
@@ -78,6 +84,52 @@ pub struct ActorState {
     pub hover_points: Vec<([f32; 3], f32)>,
     /// Hover point selected by `SniperAntMoveToId`.
     pub hover_index: i32,
+    /// Bounding-box change from an `overrideOBB` command.
+    pub obb_override: Option<ObbOverride>,
+}
+
+/// `overrideOBB` `.AP` command: per-axis box size (replaced, or multiplied) and box centre.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ObbOverride {
+    pub multiply: bool,
+    pub size: [Option<f32>; 3],
+    /// Centre relative to the actor.
+    pub center: Option<[f32; 3]>,
+}
+
+/// Guessed: where AI shots leave an actor, above its feet. The meatball cannon's `gun` bone is
+/// 0.614 m up.
+const AI_MUZZLE_HEIGHT: f32 = 0.6;
+
+/// What Wilbur.exe broadcasts once the player closes the last help page of a `Tutorial`
+/// (names at 0x42e346, pages at 0x42ec5a). The port shows no help pages, so they count as read
+/// at once; `a1_robinson.sx` only starts the cannon challenge on `LevelDodgeTutorialDone`.
+fn tutorial_done_message(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "dodgeleft" => Some("LevelDodgeTutorialDone"),
+        "chargeball" | "hamsterball" => Some("TutorialDone"),
+        "quickswap" => Some("QuickSwapTutorialDone"),
+        "pizmodig2" => Some("PismoTutorialDone"),
+        _ => None,
+    }
+}
+
+impl ObbOverride {
+    /// Applies the change to a box given relative to the actor.
+    pub fn apply(&self, min: [f32; 3], max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let (mut lo, mut hi) = (min, max);
+        for i in 0..3 {
+            let old = max[i] - min[i];
+            let size = match self.size[i] {
+                Some(v) if self.multiply => old * v,
+                Some(v) => v,
+                None => old,
+            };
+            let c = self.center.map_or((min[i] + max[i]) * 0.5, |c| c[i]);
+            (lo[i], hi[i]) = (c - size * 0.5, c + size * 0.5);
+        }
+        (lo, hi)
+    }
 }
 
 /// Stand-in for the game's action layer. In the game an action runs in the actor's
@@ -254,8 +306,8 @@ impl Default for AiState {
             scan_timer: 0.0,
             eye_index: 0,
             forced_target: 0,
-            last_collision_time: -1.0,
-            last_enemy_collision_time: -1.0,
+            last_collision_time: 0.0,
+            last_enemy_collision_time: 0.0,
             touching_enemy: false,
             nav_mode: 0,
             nav_speed: 0.0,
@@ -305,6 +357,41 @@ pub struct MunitionImpact {
 }
 
 impl ActorState {
+    /// Moves an airborne actor, or one its `VelocityController` drives, for `dt`: gravity
+    /// (property `gravity`, default -22: `0x547216`), then position (`0x5edb50`,
+    /// `0x5d1a12`), then landing on `floor` (`0x5eaea0`). `SimpleGroundController` sets the
+    /// horizontal velocity from its own inputs, so only the vertical part counts without a
+    /// `VelocityController`. 🔍 Any upward velocity leaves the ground; the exe has an escape
+    /// speed (`GroundFollower_SetGroundEscapeVelocity`) whose default isn't read.
+    pub fn step_velocity(&mut self, dt: f32, floor: f32) {
+        const DEFAULT_GRAVITY: f32 = -22.0;
+        let mut grounded = self.on_ground() && self.script_vel[1] <= 0.0;
+        if !grounded {
+            let gravity = self.params.get("gravity").map(parse_param_float);
+            self.script_vel[1] += gravity.unwrap_or(DEFAULT_GRAVITY) * dt;
+        }
+        let v = self.script_vel;
+        if self.velocity_controller {
+            self.position[0] += v[0] * dt;
+            self.position[2] += v[2] * dt;
+        }
+        self.position[1] += v[1] * dt;
+        if v[1] <= 0.0 && self.position[1] <= floor {
+            self.position[1] = floor;
+            self.script_vel[1] = 0.0;
+            grounded = true;
+        }
+        self.params
+            .insert("onground".into(), Value::Int(i32::from(grounded)));
+    }
+
+    /// The `onGround` property (off until the first landing: `0x5e90c0`).
+    pub fn on_ground(&self) -> bool {
+        self.params
+            .get("onground")
+            .is_some_and(|v| parse_param_int(v) != 0)
+    }
+
     pub fn new(name: impl Into<String>, position: [f32; 3]) -> Self {
         Self {
             name: name.into(),
@@ -335,10 +422,13 @@ impl ActorState {
             action_anims: BTreeMap::new(),
             motion_ends_at: None,
             script_vel: [0.0; 3],
+            velocity_controller: false,
+            ground_follower: false,
             scale: [1.0; 3],
             cb_targets: Vec::new(),
             hover_points: Vec::new(),
             hover_index: 0,
+            obb_override: None,
         }
     }
 }
@@ -488,6 +578,12 @@ pub enum HostAction {
         position: [f32; 3],
         model: String,
         pickup_type: String,
+        /// Inventory name, when the command gives one; else it follows from the model.
+        item: Option<String>,
+        /// How many each pickup is worth.
+        amount: i32,
+        /// They fly to Wilbur when he is near.
+        magnetize: bool,
         count: usize,
     },
     ChangeMusic {
@@ -626,6 +722,11 @@ pub struct WorldHost {
     pub camera_target: [f32; 3],
     pub camera_facing: [f32; 3],
     pub cutscene_playing: bool,
+    /// Messages for everyone, to be sent once no cutscene plays.
+    pub after_cutscene: Vec<String>,
+    /// The host plays cutscenes and clears `cutscene_playing` when they end (the viewer does,
+    /// `mtr vm scan` doesn't).
+    pub cutscene_player: bool,
     particle_emitters: BTreeMap<u32, (bool, f32)>,
     next_particle_handle: u32,
     pub target_locked: bool,
@@ -640,6 +741,8 @@ pub struct WorldHost {
     next_vector_list: i32,
     actor_lists: BTreeMap<u32, Vec<u32>>,
     next_spawn_handle: u32,
+    /// Copies made by `ActorGetParamaterSetCopy`, by the handle scripts hold.
+    param_sets: BTreeMap<u32, BTreeMap<String, Value>>,
 }
 
 pub fn four_cc_int(s: &str) -> i32 {
@@ -700,6 +803,8 @@ impl WorldHost {
             camera_target: [0.0, 1.0, 0.0],
             camera_facing: [0.0, 0.0, 1.0],
             cutscene_playing: false,
+            after_cutscene: Vec::new(),
+            cutscene_player: false,
             particle_emitters: BTreeMap::new(),
             next_particle_handle: 1,
             target_locked: false,
@@ -714,6 +819,7 @@ impl WorldHost {
             next_vector_list: 1,
             actor_lists: BTreeMap::new(),
             next_spawn_handle: 200_000,
+            param_sets: BTreeMap::new(),
         }
     }
 
@@ -754,6 +860,27 @@ impl WorldHost {
                 child_params.insert(rest.to_string(), v.clone());
             }
         }
+        self.spawn_with_params(child_params, pos, yaw, inst_name)
+    }
+
+    /// Creates an actor from the parameter set `set` (0 or unknown set: no actor).
+    fn spawn_from_param_set(&mut self, args: &[Value], inst_name: &str) -> u32 {
+        let set = args.first().map(Value::as_handle).unwrap_or(0);
+        let Some(params) = self.param_sets.get(&set).cloned() else {
+            return 0;
+        };
+        let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
+        self.spawn_with_params(params, read_vec3(args, 2), yaw, inst_name)
+    }
+
+    /// Creates an actor with `child_params` and asks the viewer to start its `ai` script.
+    fn spawn_with_params(
+        &mut self,
+        child_params: BTreeMap<String, Value>,
+        pos: [f32; 3],
+        yaw: f32,
+        inst_name: &str,
+    ) -> u32 {
         let ai_script = child_params
             .get("ai")
             .map(Value::as_str)
@@ -788,6 +915,16 @@ impl WorldHost {
             yaw,
         });
         h
+    }
+
+    fn set_component_active(&mut self, h: u32, component: &str, on: bool) {
+        if let Some(a) = self.actors.get_mut(&h) {
+            match component.to_ascii_lowercase().as_str() {
+                "velocitycontroller" => a.velocity_controller = on,
+                "groundfollower" => a.ground_follower = on,
+                _ => {}
+            }
+        }
     }
 
     // ---- AiPerception (Wilbur.exe, R1 K4b) ----
@@ -1424,7 +1561,7 @@ impl WorldHost {
             return false;
         };
         let Some(ev) = self.game_state.talk_to_npc(&self.world_name, &mname) else {
-            return false;
+            return self.start_cannon_challenge(&mname);
         };
         println!(
             "mission: talked to {mname} -> completed [{}] earned={:?}{}",
@@ -1439,8 +1576,20 @@ impl WorldHost {
             self.pending_actions
                 .push(HostAction::PlayCutScene { name: cut });
         }
+        self.start_cannon_challenge(&mname);
         self.sync_missions();
         true
+    }
+
+    /// Queues `cannonchallenge_go` if a talk with `mission_name` leads to it.
+    fn start_cannon_challenge(&mut self, mission_name: &str) -> bool {
+        let starts = self
+            .game_state
+            .starts_cannon_challenge(&self.world_name, mission_name);
+        if starts {
+            self.after_cutscene.push("cannonchallenge_go".to_owned());
+        }
+        starts
     }
 
     fn resolve_targets(&self, owner: u32, triggering: u32, target: &CmdTarget) -> Vec<u32> {
@@ -1459,6 +1608,68 @@ impl WorldHost {
 
     fn count_command(&mut self, key: String) {
         *self.command_counts.entry(key).or_insert(0) += 1;
+    }
+
+    /// Slides an actor to `end` in `dur` seconds, or puts it there at once.
+    fn move_actor_to(&mut self, h: u32, end: [f32; 3], dur: f32) {
+        let Some(a) = self.actors.get_mut(&h) else {
+            return;
+        };
+        if dur <= 1e-4 {
+            a.position = end;
+            a.move_target = None;
+            self.pending_actions.push(HostAction::ActorMoved {
+                actor: h,
+                position: end,
+            });
+        } else {
+            a.move_target = Some((a.position, end, 0.0, dur));
+        }
+    }
+
+    /// Wilbur.exe `MoveRel` (0x55feb0) and the `moveRel` command (0x5b4fd3): the offset is in
+    /// the actor's own axes. 🔍 Only its yaw is used here; a tilted actor's pitch and roll
+    /// are not.
+    fn move_actor_rel(&mut self, h: u32, by: [f32; 3], dur: f32) {
+        let Some(a) = self.actors.get(&h) else {
+            return;
+        };
+        let (sin, cos) = (a.base_yaw + a.rot[1]).sin_cos();
+        let end = [
+            a.position[0] + by[0] * cos + by[2] * sin,
+            a.position[1] + by[1],
+            a.position[2] - by[0] * sin + by[2] * cos,
+        ];
+        self.move_actor_to(h, end, dur);
+    }
+
+    /// Turns an actor by `by` (radians, about its own axes). The exe interpolates quaternions
+    /// the short way round (0x560680), so each angle is wrapped to half a turn. 🔍 Turns about
+    /// more than one axis at once are added per axis here, not composed.
+    fn rotate_actor_rel(&mut self, h: u32, by: [f32; 3], dur: f32) {
+        let Some(a) = self.actors.get_mut(&h) else {
+            return;
+        };
+        let pi = std::f32::consts::PI;
+        let end: [f32; 3] = std::array::from_fn(|i| {
+            // Just over half a turn stays as written: scripts ask for exact 180s.
+            let short = if by[i].abs() <= pi + 1e-3 {
+                by[i]
+            } else {
+                (by[i] + pi).rem_euclid(2.0 * pi) - pi
+            };
+            a.rot[i] + short
+        });
+        if dur <= 1e-4 {
+            a.rot = end;
+            a.rot_target = None;
+            let yaw = a.base_yaw + end[1];
+            a.facing = [yaw.sin(), 0.0, yaw.cos()];
+            self.pending_actions
+                .push(HostAction::ActorRotated { actor: h, rot: end });
+        } else {
+            a.rot_target = Some((a.rot, end, 0.0, dur));
+        }
     }
 
     fn exec_command(&mut self, owner: u32, triggering: u32, mut cmd: Command) {
@@ -1511,20 +1722,7 @@ impl WorldHost {
                     cmd.f32("duration").unwrap_or(0.0)
                 };
                 for t in targets {
-                    if let Some(a) = self.actors.get_mut(&t) {
-                        let start = a.position;
-                        let end = [start[0] + dx, start[1] + dy, start[2] + dz];
-                        if dur <= 1e-4 {
-                            a.position = end;
-                            a.move_target = None;
-                            self.pending_actions.push(HostAction::ActorMoved {
-                                actor: t,
-                                position: end,
-                            });
-                        } else {
-                            a.move_target = Some((start, end, 0.0, dur));
-                        }
-                    }
+                    self.move_actor_rel(t, [dx, dy, dz], dur);
                 }
                 true
             }
@@ -1533,20 +1731,10 @@ impl WorldHost {
                 let ry = cmd.f32("roty").unwrap_or(0.0);
                 let rz = cmd.f32("rotz").unwrap_or(0.0);
                 let dur = cmd.f32("duration").unwrap_or(0.0);
+                // Wilbur.exe 0x5b5384 scales all three by pi/180.
+                let by = [rx.to_radians(), ry.to_radians(), rz.to_radians()];
                 for t in targets {
-                    if let Some(a) = self.actors.get_mut(&t) {
-                        let start = a.rot;
-                        let end = [start[0] + rx, start[1] + ry, start[2] + rz];
-                        if dur <= 1e-4 {
-                            a.rot = end;
-                            a.rot_target = None;
-                            a.facing = [end[1].sin(), 0.0, end[1].cos()];
-                            self.pending_actions
-                                .push(HostAction::ActorRotated { actor: t, rot: end });
-                        } else {
-                            a.rot_target = Some((start, end, 0.0, dur));
-                        }
-                    }
+                    self.rotate_actor_rel(t, by, dur);
                 }
                 true
             }
@@ -1614,10 +1802,46 @@ impl WorldHost {
                     }
                     self.pending_actions
                         .push(HostAction::ActorActive { actor: t, active });
+                    // All the exe does is send this (0x5b42e4, 0x5b4341), from the triggering
+                    // actor or else the target itself. The flag above is the port's own.
+                    self.pending_actions.push(HostAction::SendToActor {
+                        target: t,
+                        sender: if triggering != 0 { triggering } else { t },
+                        msg: if active { "Activate" } else { "Deactivate" }.to_owned(),
+                        data: Value::Int(0),
+                    });
                 }
                 true
             }
-            "overrideobb" | "setsurfacetype" => true,
+            // Wilbur.exe 0x5b63ea -> 0x5b7750: type 1 multiplies the box size, any other type
+            // replaces it, axis by axis; `nAdjustCenter` moves the box centre to an offset
+            // from the actor. 🔍 The size is taken to be the full extent, not the half.
+            "overrideobb" => {
+                let flag = |k: &str| cmd.bool(k).unwrap_or(false);
+                let num = |k: &str| cmd.f32(k).unwrap_or(0.0);
+                let ov = ObbOverride {
+                    multiply: cmd.i32("ai/noverridetype") == Some(1),
+                    size: [
+                        flag("ai/noverridex").then(|| num("ai/fnewobbx")),
+                        flag("ai/noverridey").then(|| num("ai/fnewobby")),
+                        flag("ai/noverridez").then(|| num("ai/fnewobbz")),
+                    ],
+                    center: flag("ai/nadjustcenter").then(|| {
+                        [
+                            num("ai/fnewoffsetx"),
+                            num("ai/fnewoffsety"),
+                            num("ai/fnewoffsetz"),
+                        ]
+                    }),
+                };
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.obb_override = Some(ov);
+                    }
+                }
+                true
+            }
+            "setsurfacetype" => true,
             "addinventory" => {
                 if let Some(item) = cmd.str("inventoryname") {
                     let amount = cmd.i32("inventoryamount").unwrap_or(1);
@@ -1635,6 +1859,16 @@ impl WorldHost {
                     .str("spawned/pickuptype")
                     .unwrap_or("battery")
                     .to_owned();
+                // What it adds to the inventory: `inventoryPickup`, or with `custom` the name in
+                // `inventoryName` (Lazlo's chest: `skeleton_alloy` in a transponder's model).
+                let item = match cmd.str("spawned/inventorypickup") {
+                    Some(i) if i.eq_ignore_ascii_case("custom") => cmd.str("spawned/inventoryname"),
+                    other => other,
+                }
+                .filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case("none"))
+                .map(str::to_owned);
+                let amount = cmd.i32("spawned/amount").unwrap_or(1).max(1);
+                let magnetize = cmd.bool("spawned/magnetize").unwrap_or(false);
                 let count = cmd.i32("ai/nnumpickups").unwrap_or(1).clamp(1, 16) as usize;
                 let has_offset = cmd.bool("hasoffset").unwrap_or(false);
                 let off = if has_offset {
@@ -1658,6 +1892,9 @@ impl WorldHost {
                         position: pos,
                         model: model.clone(),
                         pickup_type: pickup_type.clone(),
+                        item: item.clone(),
+                        amount,
+                        magnetize,
                         count,
                     });
                 }
@@ -2148,7 +2385,7 @@ impl WorldHost {
             }
             let origin = [
                 actor.position[0],
-                actor.position[1] + 0.6,
+                actor.position[1] + AI_MUZZLE_HEIGHT,
                 actor.position[2],
             ];
             let tgt_pos = actor
@@ -2404,7 +2641,15 @@ impl WorldHost {
                     world.send_to_actor(target, sender, msg, data);
                 }
                 HostAction::SendToAll { sender, msg, data } => {
+                    let done = if msg.eq_ignore_ascii_case("Tutorial") {
+                        tutorial_done_message(&data.as_str())
+                    } else {
+                        None
+                    };
                     world.send_to_all(sender, msg, data);
+                    if let Some(done) = done {
+                        world.send_to_all(sender, done.to_owned(), Value::Int(0));
+                    }
                 }
                 other => external.push(other),
             }
@@ -3125,7 +3370,9 @@ impl Host for WorldHost {
                     let target = args[0].as_handle();
                     let key = normalize_param_key(&args[1].as_str());
                     let val = args[2].clone();
-                    if let Some(a) = self.actors.get_mut(&target) {
+                    if let Some(set) = self.param_sets.get_mut(&target) {
+                        set.insert(key, val);
+                    } else if let Some(a) = self.actors.get_mut(&target) {
                         a.params.insert(key, val);
                     } else {
                         self.params.insert(key, val);
@@ -3447,6 +3694,7 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let comp = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.set_component_active(h, &comp, true);
                 if comp.eq_ignore_ascii_case("PathFollower") {
                     let (pname, speed) = self
                         .actors
@@ -3715,6 +3963,67 @@ impl Host for WorldHost {
                 }
                 Vec::new()
             }
+            // Wilbur.exe 0x5beb20: which kinds of object may touch this one. The port only tells
+            // "nothing" (dead, decorative or switched-off objects) from the rest.
+            "ActorSetPositiveInclude" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let mask = args.get(1).map(Value::as_str).unwrap_or_default();
+                let enabled = !mask.trim().eq_ignore_ascii_case("NO_CATEGORY");
+                if let Some(a) = self.actors.get_mut(&h) {
+                    if a.collision_enabled != enabled {
+                        a.collision_enabled = enabled;
+                        self.pending_actions
+                            .push(HostAction::ActorCollision { actor: h, enabled });
+                    }
+                }
+                Vec::new()
+            }
+            // Wilbur.exe 0x55feb0..0x5601b0, 0x5609c0..0x560e20: angles in radians, durations in
+            // seconds.
+            "MoveRel" | "MoveRelX" | "MoveRelY" | "MoveRelZ" | "MoveRelWithSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (by, last) = match name {
+                    "MoveRelX" => ([f(1), 0.0, 0.0], f(2)),
+                    "MoveRelY" => ([0.0, f(1), 0.0], f(2)),
+                    "MoveRelZ" => ([0.0, 0.0, f(1)], f(2)),
+                    _ => (read_vec3(args, 1), f(4)),
+                };
+                let dur = if name == "MoveRelWithSpeed" && last > 1e-4 {
+                    by.iter().map(|v| v * v).sum::<f32>().sqrt() / last
+                } else {
+                    last
+                };
+                self.move_actor_rel(h, by, dur);
+                Vec::new()
+            }
+            "RotateRel" | "RotateRelX" | "RotateRelY" | "RotateRelZ" | "RotateTo" | "RotateToX"
+            | "RotateToY" | "RotateToZ" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (mut by, dur) = match name.as_bytes()[name.len() - 1] {
+                    b'X' => ([f(1), 0.0, 0.0], f(2)),
+                    b'Y' => ([0.0, f(1), 0.0], f(2)),
+                    b'Z' => ([0.0, 0.0, f(1)], f(2)),
+                    _ => (read_vec3(args, 1), f(4)),
+                };
+                // `RotateTo…` gives the whole world orientation. 🔍 The placed pose is taken to
+                // be a pure yaw.
+                if name.starts_with("RotateTo") {
+                    if let Some(a) = self.actors.get(&h) {
+                        let now = [a.rot[0], a.rot[1] + a.base_yaw, a.rot[2]];
+                        let pi = std::f32::consts::PI;
+                        by = std::array::from_fn(|i| {
+                            (by[i] - now[i] + pi).rem_euclid(2.0 * pi) - pi
+                        });
+                    }
+                }
+                self.rotate_actor_rel(h, by, dur);
+                Vec::new()
+            }
             "MoveTo" | "MoveToWithSpeed" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -3946,6 +4255,9 @@ impl Host for WorldHost {
             "PlayCutScene" => {
                 self.record_call(name, ImplKind::Real);
                 let cs = args.first().map(Value::as_str).unwrap_or_default();
+                // Scripts test `IsCutScenePlaying()` right after this call, in the same step
+                // (frog.sx waits for FK_001 to end that way).
+                self.cutscene_playing |= self.cutscene_player;
                 self.pending_actions
                     .push(HostAction::PlayCutScene { name: cs });
                 Vec::new()
@@ -4138,6 +4450,24 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 Vec::new()
             }
+            // Only the two components the port models have an effect.
+            "ActivateComponent" | "DeactivateComponent" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let comp = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.set_component_active(h, &comp, name.starts_with('A'));
+                Vec::new()
+            }
+            "IsComponentActive"
+                if args
+                    .get(1)
+                    .is_some_and(|c| c.as_str().eq_ignore_ascii_case("VelocityController")) =>
+            {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let on = self.actors.get(&h).is_some_and(|a| a.velocity_controller);
+                vec![Value::Int(i32::from(on))]
+            }
             "IsMultiPlayer" | "IsComponentActive" => {
                 self.record_call(name, ImplKind::Stub);
                 vec![Value::Int(0)]
@@ -4161,6 +4491,22 @@ impl Host for WorldHost {
                     .unwrap_or(self.avatar_handle);
                 let hp = self.actors.get(&h).map(|a| a.health).unwrap_or(100.0);
                 vec![Value::Float(hp)]
+            }
+            // Wilbur.exe 0x539b70: hands the value to the health component. Scripts that call
+            // it poll `GetHealth` for 0 themselves, so no death is announced here.
+            "SetMyHealth" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let to = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.health = to.clamp(0.0, a.max_health);
+                    self.pending_actions.push(HostAction::HealthChanged {
+                        actor: h,
+                        health: a.health,
+                        max_health: a.max_health,
+                    });
+                }
+                Vec::new()
             }
             "GetMaxHealth" => {
                 self.record_call(name, ImplKind::Real);
@@ -4394,7 +4740,7 @@ impl Host for WorldHost {
                     .actors
                     .get(&caller)
                     .map(|a| a.ai.last_enemy_collision_time)
-                    .unwrap_or(-1.0);
+                    .unwrap_or(0.0);
                 vec![Value::Float(t)]
             }
             "MoveForward" => {
@@ -4698,8 +5044,15 @@ impl Host for WorldHost {
             }
             "AiwSelectWeapon" => {
                 self.record_call(name, ImplKind::Real);
-                let w = args.first().map(Value::as_str).unwrap_or_default();
                 if let Some(a) = self.actors.get_mut(&caller) {
+                    // By name, or by place in the order they were added (meatballcannon2.sx).
+                    let w = match args.first() {
+                        Some(Value::Int(i)) => usize::try_from(*i)
+                            .ok()
+                            .and_then(|i| a.ai.weapons.get(i).cloned())
+                            .unwrap_or_default(),
+                        other => other.map(Value::as_str).unwrap_or_default(),
+                    };
                     if !w.is_empty() {
                         a.ai.selected_weapon = Some(w);
                     }
@@ -5040,24 +5393,52 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Int(1)]
             }
-            "StartStreamedActorCreation" | "EndStreamedActorCreation" | "ParamaterSet_Free" => {
+            "ActorGetParamaterSetCopy" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let Some(params) = self.actors.get(&h).map(|a| a.params.clone()) else {
+                    return Ok(vec![Value::Handle(0)]);
+                };
+                // Shares the spawned actors' numbers, so a set never looks like an actor.
+                let set = self.next_spawn_handle;
+                self.next_spawn_handle += 1;
+                self.param_sets.insert(set, params);
+                vec![Value::Handle(set)]
+            }
+            "ParamaterSet_Free" => {
+                self.record_call(name, ImplKind::Real);
+                let set = args.first().map(Value::as_handle).unwrap_or(0);
+                self.param_sets.remove(&set);
+                Vec::new()
+            }
+            "StartStreamedActorCreation" | "EndStreamedActorCreation" => {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
-            "RegisterSpawnedActor"
-            | "SpawnerGetRandomSpawnLocation"
-            | "ActorGetParamaterSetCopy" => {
+            "RegisterSpawnedActor" | "SpawnerGetRandomSpawnLocation" => {
                 self.record_call(name, ImplKind::Stub);
                 vec![Value::Int(0)]
             }
             "ActorMarkForDeath" | "ActorMarkForDeathForced" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
-                if let Some(a) = self.actors.get_mut(&h) {
-                    a.dead = true;
+                let already = self
+                    .actors
+                    .get_mut(&h)
+                    .is_some_and(|a| std::mem::replace(&mut a.dead, true));
+                if !already {
+                    self.pending_actions
+                        .push(HostAction::ActorDied { actor: h });
+                    // Wilbur.exe 0x5b1720 tells everyone just before deleting the actor;
+                    // spawners count their spawns down with it.
+                    if h != self.avatar_handle {
+                        self.pending_actions.push(HostAction::SendToAll {
+                            sender: h,
+                            msg: "ActorDied".to_owned(),
+                            data: Value::Int(0),
+                        });
+                    }
                 }
-                self.pending_actions
-                    .push(HostAction::ActorDied { actor: h });
                 Vec::new()
             }
             "ActorCreateFromParametersWithPrefixWithScale" => {
@@ -5074,21 +5455,11 @@ impl Host for WorldHost {
                 let h = self.spawn_from_prefix(spawner_h, &prefix, pos, yaw, &inst_name);
                 vec![Value::Handle(h)]
             }
-            "ActorCreateFromParameterSetWithScale" => {
+            "ActorCreateFromParameterSetWithScale" | "ActorCreateFromParameterSet" => {
                 self.record_call(name, ImplKind::Real);
-                let pos = read_vec3(args, 2);
-                let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
-                let inst_name = args.get(9).map(Value::as_str).unwrap_or_default();
-                let h = self.spawn_from_prefix(caller, "st1/", pos, yaw, &inst_name);
-                vec![Value::Handle(h)]
-            }
-            "ActorCreateFromParameterSet" => {
-                self.record_call(name, ImplKind::Real);
-                let pos = read_vec3(args, 2);
-                let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
-                let inst_name = args.get(6).map(Value::as_str).unwrap_or_default();
-                let h = self.spawn_from_prefix(caller, "st1/", pos, yaw, &inst_name);
-                vec![Value::Handle(h)]
+                let name_arg = if name.ends_with("WithScale") { 9 } else { 6 };
+                let inst_name = args.get(name_arg).map(Value::as_str).unwrap_or_default();
+                vec![Value::Handle(self.spawn_from_param_set(args, &inst_name))]
             }
             "ActorIsHidden" => {
                 self.record_call(name, ImplKind::Real);
@@ -5455,11 +5826,27 @@ impl Host for WorldHost {
                 ]
             }
             // Needs the skeleton: the actor's position stands in for the bone's.
-            "GetBonePosition" => {
+            "GetBonePosition" | "GetBoneEndPosition" => {
                 self.record_call(name, ImplKind::Stub);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let p = self.actors.get(&h).map_or([0.0; 3], |a| a.position);
-                vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
+                // A "gun" bone is where the port's AI shots leave from, so they fly level.
+                let gun = args
+                    .get(1)
+                    .is_some_and(|b| b.as_str().eq_ignore_ascii_case("gun"));
+                let lift = if gun { AI_MUZZLE_HEIGHT } else { 0.0 };
+                vec![
+                    Value::Float(p[0]),
+                    Value::Float(p[1] + lift),
+                    Value::Float(p[2]),
+                ]
+            }
+            // Likewise: the way the actor faces stands in for the bone's direction.
+            "GetBoneDirection" => {
+                self.record_call(name, ImplKind::Stub);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = self.actors.get(&h).map_or([0.0, 0.0, 1.0], |a| a.facing);
+                vec![Value::Float(f[0]), Value::Float(f[1]), Value::Float(f[2])]
             }
             // Positional audio stream update and the camera-bot spotlight: no effect here.
             "StreamUpdatePosition" => {
@@ -5574,8 +5961,15 @@ impl Host for WorldHost {
                 ]
             }
             "GetCurrentWorldID" => {
-                self.record_call(name, ImplKind::Stub);
-                vec![Value::Int(0)]
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(self.game_state.world_id(&self.world_name))]
+            }
+            // Wilbur.exe 0x53b100: is this the current world's name?
+            "IsWorldName" => {
+                self.record_call(name, ImplKind::Real);
+                let w = args.first().map(Value::as_str).unwrap_or_default();
+                let same = w.trim().eq_ignore_ascii_case(&self.world_name);
+                vec![Value::Int(i32::from(same))]
             }
             "ActorLoadMotion" => {
                 self.record_call(name, ImplKind::Real);
@@ -5681,6 +6075,16 @@ impl Host for WorldHost {
                 if target == self.avatar_handle {
                     self.pending_actions
                         .push(HostAction::TeleportAvatar { pos, yaw: heading });
+                }
+                // Wilbur.exe 0x5d9c2a, 0x5d9c4a: both sides hear about it once he has arrived.
+                // `teleport.sx` runs its `arrivalCmd` on this.
+                for (to, from) in [(target, caller), (caller, target)] {
+                    self.pending_actions.push(HostAction::SendToActor {
+                        target: to,
+                        sender: from,
+                        msg: "TeleportComplete".to_owned(),
+                        data: Value::Int(0),
+                    });
                 }
                 Vec::new()
             }
@@ -6882,6 +7286,64 @@ mod tests {
         );
     }
 
+    fn native(h: &mut WorldHost, caller: u32, name: &str, args: &[Value]) -> Vec<Value> {
+        let sig = signature(name, -(args.len() as i32));
+        h.call_native(caller, name, args, &sig).unwrap()
+    }
+
+    #[test]
+    fn a_weapon_is_selected_by_name_or_by_its_place() {
+        let mut h = WorldHost::new("test");
+        h.register_actor(1, "cannon", [0.0; 3]);
+        for w in ["slow", "fast"] {
+            let args = [Value::Handle(1), Value::Str(w.into())];
+            native(&mut h, 1, "AiwAddWeapon", &args);
+        }
+        let selected = |h: &WorldHost| h.actors[&1].ai.selected_weapon.clone();
+        native(&mut h, 1, "AiwSelectWeapon", &[Value::Int(1)]);
+        assert_eq!(selected(&h).as_deref(), Some("fast"));
+        native(&mut h, 1, "AiwSelectWeapon", &[Value::Int(7)]);
+        assert_eq!(selected(&h).as_deref(), Some("fast"));
+        native(&mut h, 1, "AiwSelectWeapon", &[Value::Str("slow".into())]);
+        assert_eq!(selected(&h).as_deref(), Some("slow"));
+    }
+
+    #[test]
+    fn closing_a_tutorial_reports_it_done() {
+        assert_eq!(
+            tutorial_done_message("DodgeLeft"),
+            Some("LevelDodgeTutorialDone")
+        );
+        assert_eq!(tutorial_done_message("map"), None);
+    }
+
+    #[test]
+    fn relative_moves_and_turns_use_the_actors_own_axes() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let mut h = WorldHost::new("test");
+        h.register_actor(1, "tube", [1.0, 2.0, 3.0]);
+        h.actors.get_mut(&1).unwrap().base_yaw = FRAC_PI_2;
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        let f = Value::Float;
+
+        // Facing +X, "4 forward, 2 up" goes along +X.
+        let args = [Value::Handle(1), f(0.0), f(2.0), f(4.0), f(2.0)];
+        native(&mut h, 1, "MoveRel", &args);
+        h.advance(1.0);
+        assert!(near(h.actors[&1].position, [3.0, 3.0, 3.0]));
+        h.advance(1.0);
+        assert!(near(h.actors[&1].position, [5.0, 4.0, 3.0]));
+
+        native(&mut h, 1, "RotateRelY", &[Value::Handle(1), f(PI), f(1.0)]);
+        h.advance(0.5);
+        assert!((h.actors[&1].rot[1] - FRAC_PI_2).abs() < 1e-3);
+        h.advance(0.5);
+        // `RotateToY` is a world yaw, reached the short way round (270 -> 0 degrees).
+        native(&mut h, 1, "RotateToY", &[Value::Handle(1), f(0.0), f(0.0)]);
+        assert!((h.actors[&1].rot[1] - 1.5 * PI).abs() < 1e-3);
+        assert!(near(h.actors[&1].facing, [0.0, 0.0, 1.0]));
+    }
+
     #[test]
     fn movement_commands_drive_vel_rot_moverel_and_slaveto() {
         let mut host = WorldHost::new("a1_subbasement2");
@@ -7091,6 +7553,17 @@ mod tests {
             a,
             HostAction::TeleportAvatar { pos, .. } if *pos == [12.0, 3.0, -4.0]
         )));
+        let told: Vec<u32> = host
+            .pending_actions
+            .iter()
+            .filter_map(|a| match a {
+                HostAction::SendToActor { target, msg, .. } if msg == "TeleportComplete" => {
+                    Some(*target)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [1, 2]);
     }
 
     #[test]

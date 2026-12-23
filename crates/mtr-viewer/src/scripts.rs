@@ -7,6 +7,7 @@ use mtr_formats::ap::ApFile;
 use mtr_formats::sx::SxScript;
 use mtr_vm::{HostAction, ScriptWorld, Value, WorldHost};
 
+use crate::cutscene::CutscenePlayer;
 use crate::{cast, music, scene};
 
 /// Distance between an enemy and Wilbur that counts as touching (`AipLastEnemyCollisionTime`),
@@ -19,6 +20,8 @@ const AI_BODY_RADIUS: f32 = 0.45;
 const BODY_BLOCK_HEIGHT: f32 = 1.5;
 /// Speed at which an enemy above the floor drops onto it, in m/s. Guess.
 const AI_FALL_SPEED: f32 = 9.8;
+/// How far below a falling actor the port looks for a floor to land on.
+const AI_FALL_SEARCH: f32 = 60.0;
 /// After an enemy hit, Wilbur can't be hurt again for this long (seconds). His scripts only
 /// call `SetInvulnerable` on respawn, so the game must do this in engine code. Guess.
 const PLAYER_HIT_COOLDOWN: f32 = 1.0;
@@ -140,6 +143,18 @@ impl TriggerVolume {
     }
 }
 
+/// Pickups a `spawnPickups` command asked for, waiting for their models.
+struct PendingPickups {
+    who: String,
+    model: String,
+    ptype: String,
+    item: Option<String>,
+    amount: i32,
+    magnetize: bool,
+    pos: [f32; 3],
+    count: usize,
+}
+
 pub struct ScriptRuntime {
     pub world: ScriptWorld,
     pub host: WorldHost,
@@ -172,9 +187,13 @@ pub struct ScriptRuntime {
     /// Prop collision changed while the collision overlay was hidden: upload it when shown.
     overlay_stale: bool,
     pub player_delta: [f32; 3],
+    /// The node whose motion is in `player_delta`.
+    carried_by: Option<usize>,
     pub actions_logged: usize,
     pub on_screen_events: Vec<String>,
     pub pending_warp: Option<(String, Option<String>)>,
+    /// Came from another level and hasn't yet checked for a teleporter arrival.
+    arrival_due: bool,
     pub player_health: f32,
     pub player_max_health: f32,
     pub checkpoint_pos: Option<[f32; 3]>,
@@ -185,7 +204,12 @@ pub struct ScriptRuntime {
     /// Where the last cutscene left Wilbur (`CutscenePlayer::main_character_end`), for play
     /// to move him there.
     pub cutscene_player_end: Option<([f32; 3], f32)>,
-    pub pending_pickups: Vec<(String, String, String, [f32; 3], usize)>,
+    pending_pickups: Vec<PendingPickups>,
+    /// Models enemy shots have flown as so far, and those still to load.
+    shot_models: HashSet<String>,
+    pending_shot_models: Vec<String>,
+    /// Placed and spawner-made `pickup.sx` actors waiting for their model: (actor, name, model, position).
+    pending_script_pickups: Vec<(u32, String, String, [f32; 3])>,
     pub pending_music: Option<(String, bool, f32, f32)>,
     pub pending_sfx: Vec<PendingSfx>,
     pub pending_particles: Vec<PendingParticle>,
@@ -343,17 +367,35 @@ impl ScriptRuntime {
         let ap_path = file.with_extension("AP");
         let mut ap_count = 0usize;
         let mut trigger_boxes = Vec::new();
+        let mut script_pickups = Vec::new();
         let mut stand_surfaces = Vec::new();
         // Objects with no script still carry engine components (interactables, command blocks).
         let mut unscripted: Vec<(String, Vec<(String, String)>)> = Vec::new();
         if let Ok(ap_text) = std::fs::read_to_string(&ap_path) {
             if let Ok(ap) = ApFile::parse(&ap_text) {
                 for sec in &ap.sections {
-                    let Some(script_name) = sec.script() else {
-                        unscripted.push((sec.name.clone(), sec.entries.clone()));
-                        continue;
+                    // Without an `ai`, the animation script is the actor's only one and runs by
+                    // itself (43 actors: Gaston's meatball cannons, soda boxes, hoops, a foreman).
+                    let anim = sec.get("anim1").map(str::trim).filter(|a| !a.is_empty());
+                    let (dir, script_name) = match (sec.script(), anim) {
+                        (Some(ai), _) => (scripts_dir.clone(), ai),
+                        (None, Some(anim)) => {
+                            let (folder, file) =
+                                anim.rsplit_once(['\\', '/']).unwrap_or(("", anim));
+                            (
+                                scripts_dir.with_file_name(folder.to_ascii_lowercase()),
+                                file,
+                            )
+                        }
+                        (None, None) => {
+                            unscripted.push((sec.name.clone(), sec.entries.clone()));
+                            continue;
+                        }
                     };
-                    let Some(p) = find_script_case_insensitive(&scripts_dir, script_name) else {
+                    let Some(p) = find_script_case_insensitive(&dir, script_name) else {
+                        if sec.script().is_none() {
+                            unscripted.push((sec.name.clone(), sec.entries.clone()));
+                        }
                         continue;
                     };
                     if !sx_cache.contains_key(&p) {
@@ -374,6 +416,17 @@ impl ScriptRuntime {
                     host.register_actor(h, &sec.name, pos);
                     host.load_ap_section(h, &sec.entries);
                     ap_count += 1;
+                    // Placed pickups; `take_spawned_pickups` drops those the scene has already.
+                    if script_name.eq_ignore_ascii_case("pickup.sx") {
+                        if let Some(model) = sec.get("model_name") {
+                            script_pickups.push((
+                                h,
+                                sec.name.clone(),
+                                model.trim().to_owned(),
+                                pos,
+                            ));
+                        }
+                    }
 
                     let lower = sec.name.to_ascii_lowercase();
                     if sx.functions.iter().any(|f| f.name == "Handle_ActorOn") {
@@ -572,6 +625,14 @@ impl ScriptRuntime {
         if let Ok(bytes) = std::fs::read(file) {
             if let Ok(dbl) = mtr_formats::dbl::Dbl::parse(&bytes) {
                 for ch in &dbl.chunks {
+                    // Teleport targets such as a1_robinson `yard_loc` are locators, not nodes.
+                    if ch.kind == mtr_formats::light::LOCATOR_CHUNK {
+                        for l in mtr_formats::light::parse_locators(ch.data).unwrap_or_default() {
+                            host.named_points
+                                .entry(l.name.to_ascii_lowercase())
+                                .or_insert(l.position);
+                        }
+                    }
                     if ch.kind == mtr_formats::navmesh::CHUNK_NAVMESH {
                         if let Ok(nm) = mtr_formats::navmesh::NavMeshChunk::parse(ch.data) {
                             host.nav_world.chunks.push(nm);
@@ -621,9 +682,11 @@ impl ScriptRuntime {
             driven,
             overlay_stale: false,
             player_delta: [0.0; 3],
+            carried_by: None,
             actions_logged: 0,
             on_screen_events: Vec::new(),
             pending_warp: None,
+            arrival_due: false,
             player_health: 100.0,
             player_max_health: 100.0,
             checkpoint_pos: None,
@@ -633,6 +696,9 @@ impl ScriptRuntime {
             pending_cutscene: None,
             cutscene_player_end: None,
             pending_pickups: Vec::new(),
+            shot_models: HashSet::new(),
+            pending_shot_models: Vec::new(),
+            pending_script_pickups: script_pickups,
             pending_music: None,
             pending_sfx: Vec::new(),
             pending_particles: Vec::new(),
@@ -654,6 +720,16 @@ impl ScriptRuntime {
     }
 
     pub fn step(&mut self, dt: f32, player_pos: Option<[f32; 3]>, cast: &mut [cast::CastMember]) {
+        self.arrive_by_teleporter();
+        let cutscene_queued = self.pending_cutscene.is_some()
+            || (self.host.pending_actions.iter())
+                .any(|a| matches!(a, HostAction::PlayCutScene { .. }));
+        if !self.host.cutscene_playing && !cutscene_queued {
+            for msg in std::mem::take(&mut self.host.after_cutscene) {
+                println!("scripts: broadcast {msg}");
+                self.world.send_to_all(0, msg, Value::Int(0));
+            }
+        }
         if let Some(pos) = player_pos {
             let avatar = self.host.avatar_handle;
             if let Some(a) = self.host.actors.get_mut(&avatar) {
@@ -666,6 +742,7 @@ impl ScriptRuntime {
                     self.forced_inside = None;
                 }
             }
+            let mut ride = false;
             for t in &mut self.trigger_boxes {
                 // 🔍 The game presumably tests Wilbur's body, not his feet: some volumes float
                 // above the floor (a1_robinson `teleporter_Wilbur` node at y 1.05, feet at
@@ -680,6 +757,7 @@ impl ScriptRuntime {
                 if now_inside && !t.inside {
                     t.inside = true;
                     println!("scripts: trigger ENTER {} ({})", t.name, t.script);
+                    ride |= trigger_sends(&self.host, t.handle, "HamsterStart");
                     if t.script.eq_ignore_ascii_case("cameravolume.sx") {
                         let (dist, pitch, speed_t, sticky) = self
                             .host
@@ -740,6 +818,9 @@ impl ScriptRuntime {
                         Value::Handle(avatar),
                     );
                 }
+            }
+            if ride {
+                self.skip_hamster_ride();
             }
             for s in &mut self.stand_surfaces {
                 let offset = s
@@ -826,11 +907,13 @@ impl ScriptRuntime {
                             let prev = self.node_moved.get(&ni).map(|m| m.1).unwrap_or(base);
                             let rot = self.node_moved.get(&ni).map(|m| m.2).unwrap_or([0.0; 3]);
                             if let Some(ppos) = player_pos {
-                                // Carry Wilbur if he is standing near/on this moving object.
-                                let dx = ppos[0] - prev[0];
-                                let dy = ppos[1] - prev[1];
-                                let dz = ppos[2] - prev[2];
-                                if dx * dx + dz * dz < 9.0 && dy.abs() < 3.0 {
+                                let feet = glam::Vec3::from(ppos);
+                                let at = (base, prev, rot);
+                                let carried = (self.collision_node_tris.iter()).any(|(n, tris)| {
+                                    *n == ni && crate::collide::stands_on(tris, &at, feet)
+                                });
+                                // One at a time: a lift's floor, fan and glass move together.
+                                if carried && *self.carried_by.get_or_insert(ni) == ni {
                                     self.player_delta[0] += position[0] - prev[0];
                                     self.player_delta[1] += position[1] - prev[1];
                                     self.player_delta[2] += position[2] - prev[2];
@@ -1119,6 +1202,14 @@ impl ScriptRuntime {
                 }
                 HostAction::SwitchLevel { level } => {
                     println!("scripts: SwitchLevel({level:?})");
+                    let level = self
+                        .host
+                        .game_state
+                        .resolve_level(&level, &self.host.world_name);
+                    if level.trim().eq_ignore_ascii_case("ChargeBall") {
+                        self.skip_chargeball();
+                        continue;
+                    }
                     self.pending_warp = Some((level, self.last_warp_point.take()));
                 }
                 HostAction::HealthChanged {
@@ -1146,6 +1237,9 @@ impl ScriptRuntime {
                     position,
                     model,
                     pickup_type,
+                    item,
+                    amount,
+                    magnetize,
                     count,
                 } => {
                     let who = self
@@ -1154,8 +1248,16 @@ impl ScriptRuntime {
                         .get(&actor)
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "actor".into());
-                    self.pending_pickups
-                        .push((who, model, pickup_type, position, count));
+                    self.pending_pickups.push(PendingPickups {
+                        who,
+                        model,
+                        ptype: pickup_type,
+                        item,
+                        amount,
+                        magnetize,
+                        pos: position,
+                        count,
+                    });
                 }
                 HostAction::ChangeMusic {
                     track,
@@ -1439,29 +1541,6 @@ impl ScriptRuntime {
             if h == 0 || h == av || actor.dead || !actor.ai.terrain_collisions {
                 continue;
             }
-            if !actor.ai.navmesh_active && actor.ai.move_forward_speed.abs() <= 1e-4 {
-                continue;
-            }
-            let pos = glam::Vec3::from(actor.position);
-            let pushed = self
-                .collision_world
-                .push_out(pos + glam::Vec3::Y * 0.5, AI_BODY_RADIUS);
-            let moved_xz = (pushed.x - pos.x).powi(2) + (pushed.z - pos.z).powi(2);
-            if moved_xz > 1e-4 {
-                actor.position[0] = pushed.x;
-                actor.position[2] = pushed.z;
-                actor.ai.last_collision_time = now;
-            }
-            if let Some((fy, _)) =
-                self.collision_world
-                    .floor(glam::Vec3::from(actor.position), 1.2, 2.5)
-            {
-                if actor.position[1] > fy + 0.05 {
-                    actor.position[1] = (actor.position[1] - AI_FALL_SPEED * dt).max(fy);
-                } else {
-                    actor.position[1] = fy;
-                }
-            }
             if let Some(ppos) = player_pos {
                 let dx = actor.position[0] - ppos[0];
                 let dy = actor.position[1] - ppos[1];
@@ -1476,6 +1555,43 @@ impl ScriptRuntime {
                     actor.ai.last_collision_time = now;
                 }
                 actor.ai.touching_enemy = touching;
+            }
+            // Thrown, falling or knocked back: velocity moves the actor until it lands. With no
+            // floor below it stays put rather than leaving the level (the port's choice).
+            let by_velocity = actor.active
+                && actor.ground_follower
+                && (actor.velocity_controller || !actor.on_ground() || actor.script_vel[1] > 0.0);
+            let below = by_velocity
+                .then(|| {
+                    let pos = glam::Vec3::from(actor.position);
+                    self.collision_world.floor(pos, 0.5, AI_FALL_SEARCH)
+                })
+                .flatten();
+            if let Some((fy, _)) = below {
+                actor.step_velocity(dt, fy);
+            } else if !actor.ai.navmesh_active && actor.ai.move_forward_speed.abs() <= 1e-4 {
+                continue;
+            }
+            let pos = glam::Vec3::from(actor.position);
+            let pushed = self
+                .collision_world
+                .push_out(pos + glam::Vec3::Y * 0.5, AI_BODY_RADIUS);
+            let moved_xz = (pushed.x - pos.x).powi(2) + (pushed.z - pos.z).powi(2);
+            if moved_xz > 1e-4 {
+                actor.position[0] = pushed.x;
+                actor.position[2] = pushed.z;
+                actor.ai.last_collision_time = now;
+            }
+            let near_floor = below.is_none().then(|| {
+                let pos = glam::Vec3::from(actor.position);
+                self.collision_world.floor(pos, 1.2, 2.5)
+            });
+            if let Some((fy, _)) = near_floor.flatten() {
+                if actor.position[1] > fy + 0.05 {
+                    actor.position[1] = (actor.position[1] - AI_FALL_SPEED * dt).max(fy);
+                } else {
+                    actor.position[1] = fy;
+                }
             }
             if let Some(m) = find_cast_mut(cast, h, &actor.name) {
                 m.pos = actor.position;
@@ -1579,6 +1695,7 @@ impl ScriptRuntime {
         println!("scripts: Wilbur died -> respawning at {dest:.2?}");
         self.player_health = self.player_max_health;
         let av = self.host.avatar_handle;
+        self.world.send_to_all(av, "ManDown".into(), Value::Int(0));
         self.host.perception_actor_died(av);
         if let Some(a) = self.host.actors.get_mut(&av) {
             a.health = a.max_health;
@@ -1611,6 +1728,11 @@ impl ScriptRuntime {
                             }
                         }
                     }
+                }
+                if ai_file.eq_ignore_ascii_case("pickup.sx") {
+                    self.pending_script_pickups
+                        .push((handle, name, mdb_path, pos));
+                    continue;
                 }
                 let already_in_cast = cast.iter().any(|m| {
                     m.actor_handle == Some(handle)
@@ -1717,11 +1839,36 @@ impl ScriptRuntime {
         root: &Path,
         pickups: &mut Vec<crate::pickups::Pickup>,
     ) -> bool {
-        if self.pending_pickups.is_empty() {
-            return false;
-        }
         let mut added = false;
-        for (who, model, ptype, pos, count) in self.pending_pickups.drain(..) {
+        for model in self.pending_shot_models.drain(..) {
+            added |= crate::pickups::add_shot_models(root, &model, pickups);
+        }
+        for (handle, name, model, pos) in self.pending_script_pickups.drain(..) {
+            let dead = self.host.actors.get(&handle).is_none_or(|a| a.dead);
+            if dead || pickups.iter().any(|p| p.node.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            match crate::pickups::spawn_pickup(root, &name, &model, "", pos, 0.0) {
+                Some(mut pk) => {
+                    println!("scripts: spawned pickup {name} ({model}) at {pos:.2?}");
+                    pk.actor = Some(handle);
+                    pickups.push(pk);
+                    added = true;
+                }
+                None => println!("scripts: spawned pickup {name}: no model {model:?}"),
+            }
+        }
+        for spec in self.pending_pickups.drain(..) {
+            let PendingPickups {
+                who,
+                model,
+                ptype,
+                item,
+                amount,
+                magnetize,
+                pos,
+                count,
+            } = spec;
             let mut spawned = 0usize;
             for i in 0..count {
                 let angle = (i as f32) * std::f32::consts::TAU / (count.max(1) as f32);
@@ -1731,7 +1878,7 @@ impl ScriptRuntime {
                     pos[1] + 0.5,
                     pos[2] + r * angle.sin(),
                 ];
-                if let Some(pk) = crate::pickups::spawn_pickup(
+                if let Some(mut pk) = crate::pickups::spawn_pickup(
                     root,
                     &format!("{who}_pickup_{i}"),
                     &model,
@@ -1739,6 +1886,13 @@ impl ScriptRuntime {
                     p,
                     i as f32 * 0.7,
                 ) {
+                    if let Some(item) = &item {
+                        pk.kind = item.to_ascii_lowercase();
+                    }
+                    pk.amount = amount;
+                    if magnetize {
+                        pk.magnetize();
+                    }
                     pickups.push(pk);
                     spawned += 1;
                     added = true;
@@ -1794,6 +1948,7 @@ impl ScriptRuntime {
             }
         }
         let delta = std::mem::take(&mut self.player_delta);
+        self.carried_by = None;
         let moved_list: Vec<(usize, crate::collide::NodeXform)> = self
             .node_moved
             .iter()
@@ -1919,6 +2074,73 @@ impl ScriptRuntime {
     /// Transfers persistent game state across a level transition.
     pub fn transfer_persistent_state(&mut self, prev: &ScriptRuntime) {
         self.host.game_state = prev.host.game_state.clone();
+        self.host.game_state.previous_world = Some(prev.host.world_name.clone());
+        self.arrival_due = true;
+    }
+
+    /// ❓ Stand-in, not the game's behaviour: the hamster-ball ride in a1_robinsonhouse_ext isn't
+    /// ported and there is no way to walk it, so its start takes Wilbur straight to the trigger
+    /// that ends it (the one that sends `HamsterEnd`).
+    fn skip_hamster_ride(&mut self) {
+        let end = self
+            .trigger_boxes
+            .iter()
+            .find(|t| trigger_sends(&self.host, t.handle, "HamsterEnd"));
+        if let Some(t) = end {
+            let mid = |i: usize| 0.5 * (t.min[i] + t.max[i]);
+            let pos = [mid(0), mid(1), mid(2)];
+            println!(
+                "scripts: the hamster-ball ride isn't ported; skipped to {}",
+                t.name
+            );
+            self.pending_respawn = Some(pos);
+        }
+    }
+
+    /// ❓ Stand-in, not the game's behaviour: the ChargeBall minigame isn't ported and its level
+    /// can't be left, so going there is skipped. The tutorial (court 0) counts as done, as
+    /// `ChargeBall.sx` records it, and Wilbur comes back by the way out the game uses: hub 3,
+    /// destination 1. Any other match only stays put and gives no win.
+    fn skip_chargeball(&mut self) {
+        const CHARGEBALL_HUB: i32 = 3;
+        let gs = &mut self.host.game_state;
+        let tutorial = gs.persistent_int("CBMinigameCourt") == 0;
+        println!("scripts: ChargeBall isn't ported; skipped (tutorial: {tutorial})");
+        if tutorial {
+            gs.set_persistent("pd:cbtutorial_done", Value::Int(1));
+        }
+        gs.persistent_global.remove("CBMinigameCourt");
+        gs.set_persistent("TeleporterHubID", Value::Int(CHARGEBALL_HUB));
+        gs.set_persistent("TeleporterDestIndex", Value::Int(1));
+        self.arrival_due = true;
+    }
+
+    /// Whether a teleport from another level hasn't yet put Wilbur in his place.
+    pub fn arriving(&self) -> bool {
+        self.arrival_due || self.pending_respawn.is_some()
+    }
+
+    /// Finishes a teleport from another level: `teleport.sx` stored its hub and destination
+    /// before the switch, and the same hub here answers `LevelTeleportHub<n>` by moving Wilbur.
+    /// 🔍 Who sends that message in the game wasn't found; the short wait lets the teleporters
+    /// register first.
+    fn arrive_by_teleporter(&mut self) {
+        const REGISTERED_BY: f32 = 0.25;
+        if !self.arrival_due || self.host.time < REGISTERED_BY {
+            return;
+        }
+        self.arrival_due = false;
+        let store = &mut self.host.game_state.persistent_global;
+        let mut take = |k: &str| store.remove(k).map_or(0, |v| v.as_i32());
+        let (hub, dest) = (take("TeleporterHubID"), take("TeleporterDestIndex"));
+        if hub > 0 && dest > 0 {
+            println!("scripts: arriving by teleporter hub {hub}, destination {dest}");
+            self.host.pending_actions.push(HostAction::SendToAll {
+                sender: self.host.avatar_handle,
+                msg: format!("LevelTeleportHub{hub}"),
+                data: Value::Int(dest),
+            });
+        }
     }
 
     pub fn is_trigger_enabled(&self, t: &TriggerVolume) -> bool {
@@ -2116,6 +2338,32 @@ impl ScriptRuntime {
         }
     }
 
+    /// Tells every level actor `cs` drives that the cutscene started or ended. Wilbur.exe sends
+    /// `ActorStartCutScene` (0x527f84) / `ActorEndCutScene` (0x52b64b) to each such actor;
+    /// `grandpa.sx` and `encounterNPC.sx` advance their mission stage on the end message.
+    pub fn send_cutscene_actor_message(&mut self, cs: &CutscenePlayer, msg: &str) {
+        for track in &cs.actors {
+            let target = if track.track_type == "MainCharacter" {
+                Some(self.host.avatar_handle)
+            } else {
+                self.host
+                    .actors
+                    .iter()
+                    .find(|(_, a)| !a.dead && a.name.eq_ignore_ascii_case(track.instance_name()))
+                    .map(|(&h, _)| h)
+            };
+            let Some(target) = target.filter(|&h| h != 0) else {
+                continue;
+            };
+            self.host.pending_actions.push(HostAction::SendToActor {
+                target,
+                sender: target,
+                msg: msg.to_owned(),
+                data: Value::Int(0),
+            });
+        }
+    }
+
     /// Debug/interact key `I`: uses the nearest enabled interactable or active mission NPC within 4 m of `pos`.
     pub fn interact_nearest(&mut self, pos: [f32; 3]) -> bool {
         #[derive(Clone, Copy)]
@@ -2145,10 +2393,8 @@ impl ScriptRuntime {
             let Some(mname) = self.host.actor_mission_name(h) else {
                 continue;
             };
-            if !self
-                .host
-                .game_state
-                .npc_has_active_talk(&self.host.world_name, &mname)
+            let (gs, world) = (&self.host.game_state, &self.host.world_name);
+            if !gs.npc_has_active_talk(world, &mname) && !gs.starts_cannon_challenge(world, &mname)
             {
                 continue;
             }
@@ -2192,16 +2438,20 @@ impl ScriptRuntime {
         }
     }
 
-    /// Records a collected world/dropped pickup into `GameState` inventory and re-evaluates missions.
-    pub fn on_pickup_collected(&mut self, kind: &str, _node: &str) {
-        let item = match kind.to_ascii_lowercase().as_str() {
-            "chargeglove" => "weapon:chargeGlove1",
-            "disassembler" => "weapon:disassembler1",
-            "havocglove" => "weapon:havoc2",
-            "scanner" => "weapon:scannerSweep",
-            _ => kind,
-        };
-        self.host.game_state.add_inventory(item, 1);
+    /// Records a collected world/dropped pickup into `GameState` inventory and re-evaluates
+    /// missions. A pickup with an `actor` is told Wilbur touched it instead, and its own
+    /// script (`pickup.sx`) gives the item (`ActorsCollided`, Wilbur.exe 0x5ca7c3).
+    pub fn on_pickup_collected(&mut self, got: &crate::pickups::Collected) {
+        if let Some(target) = got.actor {
+            self.host.pending_actions.push(HostAction::SendToActor {
+                target,
+                sender: self.host.avatar_handle,
+                msg: "ActorsCollided".to_owned(),
+                data: Value::Int(0),
+            });
+            return;
+        }
+        self.host.game_state.add_inventory(&got.kind, got.amount);
         self.host.sync_missions();
     }
 
@@ -2292,15 +2542,25 @@ impl ScriptRuntime {
                 continue;
             }
             let pos = glam::Vec3::from(actor.position);
+            // Characters are placed with a placeholder model whose tiny box at their feet says
+            // nothing about them; they get the default body instead. Some nodes sit at the
+            // origin with their geometry modelled elsewhere (door_lobby1's is 18 m off), so
+            // the box is kept wherever it is, relative to the node.
+            let same = |n: &str| n.eq_ignore_ascii_case(&actor.name);
             let bounds = scene
                 .node_bounds
                 .iter()
-                .find(|(n, _, _)| n.eq_ignore_ascii_case(&actor.name))
+                .find(|(n, _, _)| same(n))
+                .filter(|_| !scene.placeholders.iter().any(|p| same(&p.node)))
                 .and_then(|(_, lo, hi)| {
-                    let lo = glam::Vec3::from(*lo);
-                    let hi = glam::Vec3::from(*hi);
-                    let center = (lo + hi) * 0.5;
-                    (center.distance_squared(pos) < 4.0).then_some((lo, hi))
+                    let (_, node, _) = scene.node_positions.iter().find(|(n, _, _)| same(n))?;
+                    let rel = |v: &[f32; 3]| glam::Vec3::from(*v) - glam::Vec3::from(*node);
+                    let (mut lo, mut hi) = (rel(lo), rel(hi));
+                    if let Some(ov) = actor.obb_override {
+                        let (l, h) = ov.apply(lo.to_array(), hi.to_array());
+                        (lo, hi) = (l.into(), h.into());
+                    }
+                    Some((pos + lo, pos + hi))
                 })
                 .or_else(|| {
                     self.trigger_boxes
@@ -2370,6 +2630,13 @@ impl ScriptRuntime {
                         Value::Int(id),
                     );
                     if *four_cc == "scan" {
+                        // The end of a scanner sweep: Wilbur.exe 0x486c8f.
+                        self.world.send_to_actor(
+                            *target,
+                            avatar,
+                            "SweepScanned".into(),
+                            Value::Int(0),
+                        );
                         if let Some(a) = self.host.actors.get(target) {
                             let is_scannable = a
                                 .params
@@ -2429,12 +2696,9 @@ impl ScriptRuntime {
                                 self.kill_avatar();
                             }
                         } else if died {
-                            self.world.send_to_actor(
-                                *target,
-                                avatar,
-                                "ManDown".into(),
-                                Value::Handle(avatar),
-                            );
+                            // To everyone, from the dead actor (Wilbur.exe 0x5b2814).
+                            self.world
+                                .send_to_all(*target, "ManDown".into(), Value::Int(0));
                         }
                     }
                     if !particle.is_empty() {
@@ -2557,6 +2821,10 @@ impl ScriptRuntime {
                         .map(|s| s.particle.clone())
                         .unwrap_or_default();
                     let snd = spec.as_ref().map(|s| s.sound.clone()).unwrap_or_default();
+                    let model = spec.as_ref().map(|s| s.model.clone()).unwrap_or_default();
+                    if !model.is_empty() && self.shot_models.insert(model.clone()) {
+                        self.pending_shot_models.push(model.clone());
+                    }
                     combat.fire_enemy_projectile(
                         owner,
                         Some(av),
@@ -2568,6 +2836,7 @@ impl ScriptRuntime {
                         react,
                         part,
                         snd,
+                        model,
                     );
                 }
                 PendingAiAttack::Aoe {
@@ -2634,6 +2903,14 @@ fn horizontal_overlap(a: [f32; 3], b: [f32; 3], min: f32) -> Option<[f32; 2]> {
         (1.0, 0.0)
     };
     Some([nx * (min - dist), nz * (min - dist)])
+}
+
+/// Whether walking into trigger `h` sends `msg` (`.AP` `entrycmd_2/message`).
+fn trigger_sends(host: &WorldHost, h: u32, msg: &str) -> bool {
+    host.actors
+        .get(&h)
+        .and_then(|a| a.params.get("entrycmd_2/message"))
+        .is_some_and(|m| m.as_str().trim().eq_ignore_ascii_case(msg))
 }
 
 /// Reads an actor param as a flag: ints/floats by value, strings as true/false/1/0.

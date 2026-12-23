@@ -154,6 +154,13 @@ pub struct ActorTrack {
 }
 
 impl ActorTrack {
+    /// The level instance this track drives (some tracks carry a "Shortcut to " prefix).
+    pub fn instance_name(&self) -> &str {
+        self.instance
+            .strip_prefix("Shortcut to ")
+            .unwrap_or(&self.instance)
+    }
+
     pub fn eval_pose(&self, t: f32) -> ([f32; 3], Quat, [f32; 3]) {
         let pos = [
             self.pos_curves[0]
@@ -495,10 +502,7 @@ impl CutscenePlayer {
         let mut spawned_any = false;
 
         for (actor_idx, track) in self.actors.iter().enumerate() {
-            let clean_inst = track
-                .instance
-                .strip_prefix("Shortcut to ")
-                .unwrap_or(&track.instance);
+            let clean_inst = track.instance_name();
             let existing = if track.track_type == "MainCharacter" {
                 None
             } else {

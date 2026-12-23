@@ -1215,6 +1215,7 @@ Reader: `crates/mtr-formats/src/varlib.rs`; CLI: `mtr varlib list|scan`. Checked
 - 🔍 **Tag & value types (`tag & 0x0FFF` = key index into key table; `tag >> 12` = value type):**
   - `0` → `u8` (1,754 fields: bools/small ints), `1` → `i16` (129 fields), `3` → `f32` (406 fields), `4` → NUL-terminated string (1,545 fields), `6` → `[u8; 3]` RGB (115 fields), `7` → `[u8; 4]` RGBA (62 fields), `8` → `[f32; 3]` Vec3 (16 fields).
 - ✅ **Key table (`0x8322..0x931A`):** 319 NUL-terminated ASCII/Latin-1 key names (`0..318`).
+- **Projectile `widget` records (S3):** `launchSpeed` is a vector whose third part is the forward speed, `lifetime` is in seconds, and `inAirModel` names a model in `data_dx/weapons/`. Read by the port; checked in play only on the meatball cannons 🔍.
 
 ## ✅ Navigation mesh — chunk `0x0284` (E24 K2)
 

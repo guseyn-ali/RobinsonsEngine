@@ -545,9 +545,40 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   before their gates. Egypt routes give the same results as S1. Mission natives,
   `GetMissionState`'s 0/1/2 and the auto-craft stand-in are now marked ❓ (stubs in scans).
 - **Open:**
-  - Mission 1 (`mainone`) full walkthrough across hub sub-levels: Grandpa's teeth (`mission:grandpasteeth` in Music Room), Uncle Art (`a1_robinsonhouse_ext` + 5 Zumzats), Aunt Billie (`a1_robinson_trainroom`), Uncle Lazlo (`bprint:housekey` + `skeleton_alloy`), Uncle Gaston's Cannon Room challenge (`pd:ccComplete` -> `YoureDoneDell` -> `garagedoor_go`).
+  - (Done in S3) Mission 1 (`mainone`) full walkthrough across hub sub-levels: Grandpa's teeth (`mission:grandpasteeth` in Music Room), Uncle Art (`a1_robinsonhouse_ext` + 5 Zumzats), Aunt Billie (`a1_robinson_trainroom`), Uncle Lazlo (`bprint:housekey` + `skeleton_alloy`), Uncle Gaston's Cannon Room challenge (`pd:ccComplete` -> `YoureDoneDell` -> `garagedoor_go`).
   - Transmogrifier UI screen (`WilburInventoryPg2`) currently auto-crafts the highest-priority affordable owned blueprint until `F12`/`E10` UI screens land.
   - Owner in-window play-test of `a1_robinson`.
+
+### S3: Story mode, Mission 1 in `a1_robinson` (`mainone`)
+- **Status:** done, pending owner play-test and merge (Claude, branch `ai/S3-a1-mission-one`, off `ai/R5-mission-natives`) · **Size:** L · **Depends:** S2, R5
+- **Touches:** `crates/mtr-vm/src/*`, `crates/mtr-formats/src/varlib.rs`,
+  `crates/mtr-viewer/src/{scripts,main,combat,collide,pickups,cutscene,input_script,route}.rs`
+- **Done:** every step of the mission completes headless, in segments that start from flags set by
+  hand: Grandpa Bud → frog → Uncle Art → glove → zumzats → Billie's train puzzle → Lazlo →
+  storage-room alloy → key → cannon room → Gaston's challenge → garage door →
+  `SwitchLevel("A1_subbasement")`. What the exe does is in `docs/exe-notes.md` § S3.
+  - Cannons: actors with only an `anim1` script now run it (43 in the install), so
+    `MeatballCannon2.sx` fires. Speed, damage and model come from `weapons.lib` (10 m/s, 100,
+    `meatball`); balls are drawn. One hit kills; talking to Gaston again restarts the course.
+    A replay dodges to the end in 8.3 s; screenshot checked.
+  - The house train now runs. Moving objects carry Wilbur only when he stands on them (before,
+    anything within 3 m did, and the train swept him out of the level).
+  - Rerun on the final build: Mission 0 steps, Egypt routes, storage tube and lift, house to glove.
+  - Headless `--goto`: `@node` finds a route, `=node` turns to it, `!E` taps a key, `|` goes on in
+    the next level.
+- **Stand-ins ❓:** the hamster-ball ride and the ChargeBall match are skipped; help pages count as
+  read at once.
+- **Guesses 🔍:** enemy shots pass through the back of collision walls (the cannons stand behind
+  one); the disassembler's probe goes on along the beam (11 m reach); a bone's position and
+  direction are the actor's.
+- **Open:**
+  - Not played in the window, nor in one run from start to end.
+  - `a1_subbasement` `LO_Elevator1`: the ride up works; riding down, Wilbur drops ahead of the lift
+    and is taken up again (same before this branch).
+  - From the tube by Franny the train room is listed as locked; the tube in the yard gets there.
+  - Garage door: the level switch was seen, but not Gaston's exit message opening the door.
+  - The charge glove appears again when already owned; `pd:storageroomcomplete` isn't checked.
+  - `ActorPauseScripts`, pickup launch motion, climbable props.
 
 ## Research (original executable)
 

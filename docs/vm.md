@@ -168,6 +168,16 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
     levels: real 3,008,815, stub 191,728, unknown 122,804, 0 faults.
 - **`mtr vm scan`:** `247 scripts: 247 clean (1 finished, 246 running), 0 problems`; standalone `unknown` fell `28,918 → 26,347`; across 27 levels: `real=2,980,694`, `stub=219,340`, `unknown=122,437` (down from `191,522`), `0 problems`.
 
+## S3 additions (states, animation scripts)
+- **Current state:** a state can run on into the next function without a jump
+  (`messagecombiner.sx` `Recount` → `SleepForever`), so the state is the function the base frame's
+  code has reached, not the one it started in.
+- **Animation scripts:** an actor with an `anim1` script and no `ai` runs that script. With both,
+  `anim1` is still only read for motion names.
+- **`AiwSelectWeapon`** takes a name or an index in the order weapons were added.
+- `GetBonePosition`, `GetBoneEndPosition` and `GetBoneDirection` are stubs: the actor's position and
+  facing (a `gun` bone is 0.6 m up).
+
 ## Still open
 
 - **Remaining `.AP` command types:** `eopcmd`, `trigcmd`, `activateCmd`, `allReceivedCmd`, and `commandN` edge cases.

@@ -180,8 +180,11 @@ mod tests {
 
 /// Headless autopilot (`--goto "x,z;x,z"`): steers Wilbur through level-space waypoints in
 /// order, so a route can be replayed without working out camera-relative keys.
+/// `@node` finds its own way to a scene node (`route.rs`), and `!K` taps key K, then waits 0.5 s.
 #[derive(Debug, Clone, Default)]
 pub struct Waypoints {
+    /// `@node` / `!K` steps still to run, keyed by the point they come before.
+    actions: Vec<(usize, RouteAction)>,
     /// x, z and seconds to wait there once reached.
     points: Vec<[f32; 3]>,
     next: usize,
@@ -197,7 +200,20 @@ impl Waypoints {
 
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut points = Vec::new();
+        let mut actions = Vec::new();
         for raw in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(node) = raw.strip_prefix('@') {
+                actions.push((points.len(), RouteAction::GoTo(node.to_owned())));
+                continue;
+            }
+            if let Some(node) = raw.strip_prefix('=') {
+                actions.push((points.len(), RouteAction::Face(node.to_owned())));
+                continue;
+            }
+            if let Some(k) = raw.strip_prefix('!') {
+                actions.push((points.len(), RouteAction::Tap(parse_key(k)?)));
+                continue;
+            }
             let v: Vec<f32> = raw
                 .split(',')
                 .map(|n| n.trim().parse::<f32>())
@@ -210,6 +226,7 @@ impl Waypoints {
             }
         }
         Ok(Waypoints {
+            actions,
             points,
             next: 0,
             wait_until: None,
@@ -223,6 +240,10 @@ impl Waypoints {
     pub fn steer(&mut self, pos: [f32; 3], t: f32) -> (Option<[f32; 3]>, Vec<usize>) {
         let mut reached = Vec::new();
         while let Some(p) = self.points.get(self.next) {
+            // An action comes first: wait for the caller to take it.
+            if self.actions.first().is_some_and(|(i, _)| *i <= self.next) {
+                break;
+            }
             if let Some(until) = self.wait_until {
                 if t < until {
                     return (None, reached);
@@ -261,11 +282,59 @@ impl Waypoints {
     pub fn len(&self) -> usize {
         self.points.len()
     }
+
+    /// True once every waypoint and action is done.
+    pub fn finished(&self) -> bool {
+        self.actions.is_empty() && self.next >= self.points.len()
+    }
+
+    /// The `@node` or `!K` step that is due now, if any. Follow it with [`Self::insert`].
+    pub fn take_action(&mut self) -> Option<RouteAction> {
+        let due = self.wait_until.is_none() && self.actions.first()?.0 <= self.next;
+        due.then(|| self.actions.remove(0).1)
+    }
+
+    /// Puts `points` (x, z, wait) before the next waypoint.
+    pub fn insert(&mut self, points: &[[f32; 3]]) {
+        for (i, _) in &mut self.actions {
+            *i += points.len();
+        }
+        self.points
+            .splice(self.next..self.next, points.iter().copied());
+    }
+}
+
+/// A `--goto` step that isn't a fixed point.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RouteAction {
+    /// Walk to a scene node or actor.
+    GoTo(String),
+    /// Look at one without walking there.
+    Face(String),
+    Tap(KeyCode),
 }
 
 #[cfg(test)]
 mod waypoint_tests {
-    use super::Waypoints;
+    use super::{RouteAction, Waypoints};
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn actions_run_between_waypoints() {
+        let mut w = Waypoints::parse("0,0; !E; @door; 9,0").unwrap();
+        assert_eq!(w.take_action(), None);
+        // Reaching the first point ends its (zero) wait, then stops for the action.
+        assert_eq!(w.steer([0.0; 3], 0.0).0, None);
+        assert_eq!(w.take_action(), Some(RouteAction::Tap(KeyCode::KeyE)));
+        w.insert(&[[0.0, 0.0, 0.5]]);
+        assert_eq!(w.steer([0.0; 3], 1.0).0, None);
+        assert_eq!(w.take_action(), None);
+        assert_eq!(w.steer([0.0; 3], 1.6).0, None);
+        assert_eq!(w.take_action(), Some(RouteAction::GoTo("door".into())));
+        w.insert(&[[0.0, 5.0, 0.0]]);
+        assert_eq!(w.steer([0.0; 3], 1.7).0, Some([0.0, 0.0, 1.0]));
+        assert_eq!(w.steer([0.0, 0.0, 5.0], 2.0).1, vec![2]);
+    }
 
     #[test]
     fn steers_to_each_waypoint_in_turn() {

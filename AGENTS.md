@@ -46,7 +46,7 @@ export MTR_GAME="$HOME/Downloads/Meet the Robinson"
 
 ```bash
 cargo build --release                 # everything
-cargo test                            # unit tests (64; no game data needed)
+cargo test                            # unit tests (227; no game data needed)
 cargo clippy --all-targets            # lint (some warnings already exist; don't add more)
 scripts/scan-all.sh                   # parse the whole game with every scanner; saves reports
 cargo run --release -p mtr-tool -- --help          # the `mtr` inspector (hog, dbl, tex, mesh, mat, skel, anim, world)

@@ -98,6 +98,34 @@ impl Tri {
 /// `(base_pos, current_pos, rot_xyz)` transform for a moved `0x60` node.
 pub type NodeXform = ([f32; 3], [f32; 3], [f32; 3]);
 
+/// A node's triangle where the moved node has it now.
+fn place(t: &[[f32; 3]; 3], &(base, cur, rot): &NodeXform) -> [Vec3; 3] {
+    let (base, cur) = (Vec3::from(base), Vec3::from(cur));
+    if rot.iter().all(|r| r.abs() <= 1e-5) {
+        return t.map(|p| Vec3::from(p) + (cur - base));
+    }
+    let mat = glam::Mat3::from_euler(glam::EulerRot::YXZ, rot[1], rot[0], rot[2]);
+    t.map(|p| cur + mat * (Vec3::from(p) - base))
+}
+
+/// Whether someone with his feet at `feet` stands on a moved node's triangles, so that it
+/// carries him along. Being next to it is not enough: the a1_robinson train runs past Wilbur.
+pub fn stands_on(tris: &[[[f32; 3]; 3]], xform: &NodeXform, feet: Vec3) -> bool {
+    const TOLERANCE: f32 = 0.5;
+    tris.iter().any(|t| {
+        let [a, b, c] = place(t, xform);
+        let tri = Tri {
+            a,
+            b,
+            c,
+            n: Vec3::Y,
+            surface_type: 0,
+        };
+        tri.height_at(feet.x, feet.z)
+            .is_some_and(|y| (y - feet.y).abs() <= TOLERANCE)
+    })
+}
+
 /// A ladder: a vertical `.dbl` path (`0x203`) whose name starts with `ladder`. The game's
 /// ladders are these paths, not tagged walls: none of the install's 16 ladder paths stands on
 /// `SurfType` `ladder` collision (`a1_egypt` `Ladder_room2` is the sand-room ladder).
@@ -234,24 +262,7 @@ impl CollisionWorld {
             }
             let xform = moved.iter().find(|m| m.0 == *ni);
             for t in raw_tris {
-                let mut pts = t.map(Vec3::from);
-                if let Some(&(_, (base, cur, rot))) = xform {
-                    let rotated = rot[0].abs() > 1e-5 || rot[1].abs() > 1e-5 || rot[2].abs() > 1e-5;
-                    let mat = if rotated {
-                        glam::Mat3::from_euler(glam::EulerRot::YXZ, rot[1], rot[0], rot[2])
-                    } else {
-                        glam::Mat3::IDENTITY
-                    };
-                    let base_v = Vec3::from(base);
-                    let delta = Vec3::from(cur) - base_v;
-                    for p in &mut pts {
-                        if rotated {
-                            *p = base_v + mat * (*p - base_v);
-                        }
-                        *p += delta;
-                    }
-                }
-                let [a, b, c] = pts;
+                let [a, b, c] = xform.map_or(t.map(Vec3::from), |(_, x)| place(t, x));
                 let n = (b - a).cross(c - a);
                 if n.length_squared() < 1e-12 {
                     continue;
@@ -472,6 +483,16 @@ impl CollisionWorld {
     }
 
     pub fn ray_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, Tri)> {
+        self.ray_hit_where(from, to, |_| true)
+    }
+
+    /// Like [`Self::ray_hit`], but only triangles `keep` accepts can stop the ray.
+    pub fn ray_hit_where(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        keep: impl Fn(&Tri) -> bool,
+    ) -> Option<(f32, Tri)> {
         let delta = to - from;
         let len = delta.length();
         if len < 1e-6 {
@@ -483,6 +504,9 @@ impl CollisionWorld {
             .into_iter()
             .filter_map(|i| {
                 let tri = self.tris[i as usize];
+                if !keep(&tri) {
+                    return None;
+                }
                 tri.ray(from, dir, len).map(|t| (t, tri))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -492,6 +516,16 @@ impl CollisionWorld {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn a_moving_object_carries_only_what_stands_on_it() {
+        let top = [[[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [0.0, 1.0, 1.0]]];
+        let moved = ([0.0; 3], [10.0, 0.0, 0.0], [0.0; 3]);
+        assert!(stands_on(&top, &moved, Vec3::new(10.0, 1.1, 0.0)));
+        assert!(!stands_on(&top, &moved, Vec3::new(12.0, 1.1, 0.0)));
+        assert!(!stands_on(&top, &moved, Vec3::new(10.0, 0.0, 0.0)));
+        assert!(!stands_on(&top, &moved, Vec3::new(0.0, 1.1, 0.0)));
+    }
 
     /// A 20 m floor at y = 0 split in two triangles, normal up.
     pub fn floor(y: f32) -> Vec<Tri> {

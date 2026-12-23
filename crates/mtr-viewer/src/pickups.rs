@@ -27,7 +27,48 @@ pub struct Pickup {
     pub pos: [f32; 3],
     pub scene: Rc<Scene>,
     pub taken: bool,
+    /// The script actor behind a spawner-made pickup.
+    pub actor: Option<u32>,
+    /// How many it adds to the inventory.
+    pub amount: i32,
+    magnet: Magnet,
     phase: f32,
+    /// Not a pickup but a model for an enemy shot in flight, `taken` while unused.
+    shot: bool,
+}
+
+/// How many shots with the same model can be seen at once.
+const SHOTS_SHOWN: usize = 40;
+
+/// Wilbur.exe's `Magnet` component on Wilbur (0x5ef340, 0x5ef4d0; range set at 0x48e3ff): a
+/// `magnetize` pickup within range closes the distance in a set time, wherever he goes. It
+/// turns magnetic half a second after it appears (`pickup.sx` `IDLE`). 🔍 Walls are ignored.
+const MAGNET_RANGE: f32 = 15.0;
+const MAGNET_DELAY: f32 = 0.5;
+/// Plus up to a quarter at random; the port spreads them by [`Pickup::phase`].
+const MAGNET_TIME: f32 = 3.0;
+
+#[derive(Clone, Copy)]
+enum Magnet {
+    Off,
+    /// Seconds until it can be pulled.
+    Waiting(f32),
+    /// Seconds until it reaches him.
+    Pulled(f32),
+}
+
+/// A pickup Wilbur just touched.
+pub struct Collected {
+    pub kind: String,
+    pub node: String,
+    pub actor: Option<u32>,
+    pub amount: i32,
+}
+
+impl std::fmt::Display for Collected {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}x {} ({})", self.amount, self.kind, self.node)
+    }
 }
 
 /// `objects/pickup_battery.dbl` -> `battery`.
@@ -81,8 +122,48 @@ pub fn spawn_pickup(
         pos,
         scene,
         taken: false,
+        actor: None,
+        amount: 1,
+        magnet: Magnet::Off,
         phase,
+        shot: false,
     })
+}
+
+/// Adds hidden copies of `weapons/<model>.dbl` for [`show_shots`]; false if there is no such file.
+pub fn add_shot_models(root: &Path, model: &str, pickups: &mut Vec<Pickup>) -> bool {
+    let Some(scene) = load_pickup_model(root, &format!("weapons/{model}")) else {
+        return false;
+    };
+    pickups.extend((0..SHOTS_SHOWN).map(|i| Pickup {
+        node: String::new(),
+        kind: model.to_owned(),
+        pos: [0.0; 3],
+        scene: scene.clone(),
+        taken: true,
+        actor: None,
+        amount: 0,
+        magnet: Magnet::Off,
+        phase: i as f32 * 0.7,
+        shot: true,
+    }));
+    true
+}
+
+/// Puts the shot models where the shots are now.
+pub fn show_shots<'a>(pickups: &mut [Pickup], shots: impl Iterator<Item = (&'a str, Vec3)>) {
+    for p in pickups.iter_mut().filter(|p| p.shot) {
+        p.taken = true;
+    }
+    for (model, pos) in shots.filter(|(m, _)| !m.is_empty()) {
+        if let Some(p) = pickups
+            .iter_mut()
+            .find(|p| p.shot && p.taken && p.kind == model)
+        {
+            p.taken = false;
+            p.pos = pos.to_array();
+        }
+    }
 }
 
 /// Loads every pickup a level places. Returns the pickups and notes about files that could
@@ -118,7 +199,11 @@ pub fn load_pickups(root: &Path, placeholders: &[Placeholder]) -> (Vec<Pickup>, 
                 pos: *pos,
                 scene,
                 taken: false,
+                actor: None,
+                amount: 1,
+                magnet: Magnet::Off,
                 phase: i as f32 * 0.7,
+                shot: false,
             });
         }
     }
@@ -126,12 +211,23 @@ pub fn load_pickups(root: &Path, placeholders: &[Placeholder]) -> (Vec<Pickup>, 
 }
 
 impl Pickup {
+    /// Whether this is only the model of an enemy shot ([`add_shot_models`]).
+    pub fn is_shot(&self) -> bool {
+        self.shot
+    }
+
+    /// Makes it fly to Wilbur ([`MAGNET_RANGE`]).
+    pub fn magnetize(&mut self) {
+        self.magnet = Magnet::Waiting(MAGNET_DELAY);
+    }
+
     /// Vertices at `seconds`: spinning, bobbing, at the node. Taken pickups collapse to a
     /// point so their buffers can stay in place.
     pub fn posed(&self, seconds: f32) -> Vec<Vec<GpuVertex>> {
         let t = seconds + self.phase;
         let (s, c) = (t * SPIN).sin_cos();
-        let lift = BOB * (1.0 + (t * BOB_RATE * std::f32::consts::TAU).sin());
+        let bob = if self.shot { 0.0 } else { BOB };
+        let lift = bob * (1.0 + (t * BOB_RATE * std::f32::consts::TAU).sin());
         let turn = |v: [f32; 3]| [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
         self.scene
             .batches
@@ -168,14 +264,46 @@ impl Pickup {
     }
 }
 
-/// Marks pickups the player touches as taken; returns (kind, node) of each one just
-/// collected.
-pub fn collect(pickups: &mut [Pickup], feet: Vec3) -> Vec<(String, String)> {
-    let mut got = Vec::new();
+/// Moves magnetic pickups towards Wilbur.
+pub fn attract(pickups: &mut [Pickup], feet: Vec3, dt: f32) {
+    let target = feet + Vec3::Y * BODY_CENTRE;
     for p in pickups.iter_mut().filter(|p| !p.taken) {
+        let (magnet, pos) = p
+            .magnet
+            .pull(Vec3::from(p.pos), target, p.phase.fract(), dt);
+        p.magnet = magnet;
+        p.pos = pos.to_array();
+    }
+}
+
+impl Magnet {
+    /// One step of `dt`; `spread` (0..1) sets how much of the extra quarter it takes.
+    fn pull(self, pos: Vec3, target: Vec3, spread: f32, dt: f32) -> (Self, Vec3) {
+        match self {
+            Magnet::Off => (self, pos),
+            Magnet::Waiting(t) if t > dt => (Magnet::Waiting(t - dt), pos),
+            Magnet::Waiting(_) if pos.distance(target) <= MAGNET_RANGE => {
+                (Magnet::Pulled(MAGNET_TIME * (1.0 + 0.25 * spread)), pos)
+            }
+            Magnet::Waiting(_) => (Magnet::Waiting(0.0), pos),
+            Magnet::Pulled(t) if t <= dt => (Magnet::Pulled(0.0), target),
+            Magnet::Pulled(t) => (Magnet::Pulled(t - dt), pos.lerp(target, dt / t)),
+        }
+    }
+}
+
+/// Marks pickups the player touches as taken; returns the ones just collected.
+pub fn collect(pickups: &mut [Pickup], feet: Vec3) -> Vec<Collected> {
+    let mut got = Vec::new();
+    for p in pickups.iter_mut().filter(|p| !p.taken && !p.shot) {
         if p.touches(feet) {
             p.taken = true;
-            got.push((p.kind.clone(), p.node.clone()));
+            got.push(Collected {
+                kind: p.kind.clone(),
+                node: p.node.clone(),
+                actor: p.actor,
+                amount: p.amount,
+            });
         }
     }
     got
@@ -184,6 +312,62 @@ pub fn collect(pickups: &mut [Pickup], feet: Vec3) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn magnetic_pickups_fly_to_wilbur_from_fifteen_metres() {
+        let run = |start: Vec3, steps: usize| {
+            (0..steps).fold((Magnet::Waiting(MAGNET_DELAY), start), |(m, p), _| {
+                m.pull(p, Vec3::ZERO, 0.0, 0.1)
+            })
+        };
+        let near = Vec3::new(0.0, 6.0, 10.0);
+        assert_eq!(run(near, 4).1, near);
+        let half_way = run(near, 21).1.length();
+        assert!((half_way - 0.5 * near.length()).abs() < 1.0, "{half_way}");
+        assert!(run(near, 37).1.length() < 0.01);
+        let far = Vec3::new(0.0, 0.0, 16.0);
+        assert_eq!(run(far, 60).1, far);
+    }
+
+    #[test]
+    fn shot_models_follow_the_shots_and_are_not_collected() {
+        let mut list: Vec<Pickup> = (0..2)
+            .map(|_| Pickup {
+                node: String::new(),
+                kind: "meatball".into(),
+                pos: [0.0; 3],
+                scene: Rc::new(Scene {
+                    batches: Vec::new(),
+                    images: Vec::new(),
+                    skeleton: None,
+                    anims: None,
+                    bounds: ([0.0; 3], [0.0; 3]),
+                    node_positions: Vec::new(),
+                    node_bounds: Vec::new(),
+                    collision_objects: Vec::new(),
+                    actions: Vec::new(),
+                    collision: Vec::new(),
+                    collision_tags: Vec::new(),
+                    prop_triangles: Vec::new(),
+                    prop_node_tris: Vec::new(),
+                    other_node_tris: Vec::new(),
+                    placeholders: Vec::new(),
+                }),
+                taken: true,
+                actor: None,
+                amount: 0,
+                magnet: Magnet::Off,
+                phase: 0.0,
+                shot: true,
+            })
+            .collect();
+        let at = Vec3::new(0.0, BODY_CENTRE, 0.0);
+        show_shots(&mut list, [("meatball", at), ("other", at)].into_iter());
+        assert_eq!(list.iter().filter(|p| !p.taken).count(), 1);
+        assert!(collect(&mut list, Vec3::ZERO).is_empty());
+        show_shots(&mut list, std::iter::empty());
+        assert!(list.iter().all(|p| p.taken));
+    }
 
     #[test]
     fn kinds_come_from_the_file_name() {

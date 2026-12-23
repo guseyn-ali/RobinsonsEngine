@@ -143,6 +143,16 @@ impl ScriptInstance {
             .map(|&entry| (entry, name.clone()))
     }
 
+    /// The state a paused main thread is in: the function its base frame's code has reached.
+    /// A state can run on into the function after it with no jump (`messagecombiner.sx`
+    /// `Recount` ends in `SleepForever`), so the name it started under may be out of date.
+    fn base_function(&self, frames: &[CallFrame], pc: usize) -> Option<&str> {
+        let base_pc = frames.get(1).map_or(Some(pc), |f| f.return_pc)?;
+        frames.first()?;
+        let (_, name) = self.func_names.range(..=base_pc).next_back()?;
+        Some(name.as_str())
+    }
+
     /// A `jmp` from the main thread's base frame into another function is how compiled
     /// scripts move to another state (e.g. `damagetrigger.sx` `GoDamage` ends with
     /// `jmp Idle`). Relabel the base frame so a later "switch to `GoDamage`" is not mistaken
@@ -230,7 +240,7 @@ impl ScriptInstance {
 
         if res.is_ok() && self.state == ExecState::Finished {
             if let Some((entry, name)) = self.state_target(self.stack.last()) {
-                let current = saved_frames.first().map(|f| f.function.as_str());
+                let current = self.base_function(&saved_frames, saved_pc);
                 if current != Some(name.as_str()) {
                     // Switch the main thread to the returned state instead of resuming it.
                     self.state_changes += 1;
@@ -1091,6 +1101,39 @@ mod tests {
         // The main thread now runs Busy instead of resuming Main.
         vm.step(0.0, 1000, &mut host).unwrap();
         assert_eq!(vm.var(0), Some(&Value::Int(7)));
+    }
+
+    #[test]
+    fn state_that_ran_on_into_the_next_one_can_be_entered_again() {
+        // Like messagecombiner.sx: Go does v0 += 1 and runs on into Sleep with no jump.
+        let words = [
+            0x0002, 0, 100, 0x002F, 0x0032, 0x0026, 0, 0, // w0 Main: wait(100); yield; jmp w0
+            0x0004, 0, 0x0029, // w8 Handle_Go: push_str "Go"; return
+            0x0000, 0, 0x0002, 0, 1, 0x0012, 0x0006, 0, // w11 Go: v0 = v0 + 1
+            0x0002, 0, 100, 0x002F, 0x0032, 0x0029, // w19 Sleep: wait(100); yield; return
+        ];
+        let mut sx = make_script(&words, vec![var("v0")]);
+        sx.strings = vec!["Go".to_owned()];
+        sx.functions = ["Main", "Handle_Go", "Go", "Sleep"]
+            .iter()
+            .zip([0u32, 8, 11, 19])
+            .map(|(n, w)| SxFunction {
+                name: (*n).to_owned(),
+                hash: 0,
+                code_start_word: w,
+                code_end_word: w + 1,
+            })
+            .collect();
+        let mut vm = ScriptInstance::new("runon.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        vm.step(0.0, 1000, &mut host).unwrap();
+        for expected in 1..=2 {
+            vm.dispatch_message("Go", Value::Int(0), Value::Int(0), 1000, &mut host)
+                .unwrap();
+            vm.step(0.0, 1000, &mut host).unwrap();
+            assert_eq!(vm.var(0), Some(&Value::Int(expected)));
+        }
     }
 
     #[test]

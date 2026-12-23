@@ -59,9 +59,44 @@ pub struct GameState {
     pub selected_gadget: Option<String>,
     /// True once `CBallUpgrade` has been unlocked (`cb1` -> `cb2`).
     pub cball_upgraded: bool,
+    /// Worlds met so far; a world's id (`GetCurrentWorldID`) is its place here plus 1.
+    pub worlds: Vec<String>,
+    /// The world the player was in before this one (`SwitchLevel "previous"`).
+    pub previous_world: Option<String>,
 }
 
 impl GameState {
+    /// `GetCurrentWorldID`: a number that stays the same for `world` all game and is never 0
+    /// (Wilbur.exe treats a zero `MainLevelID` as unset). The game's own numbers are not known.
+    pub fn world_id(&mut self, world: &str) -> i32 {
+        let w = world.trim().to_ascii_lowercase();
+        let i = self.worlds.iter().position(|x| *x == w);
+        (i.unwrap_or_else(|| {
+            self.worlds.push(w);
+            self.worlds.len() - 1
+        }) + 1) as i32
+    }
+
+    /// The level a `SwitchLevel` name means (Wilbur.exe 0x525b67): `main` / `mainlevel` is the
+    /// world whose id is in `MainLevelID`, `previous` / `previouslevel` the last one.
+    ///
+    /// 🔍 With no `MainLevelID` (a level started on its own) the port uses the world the
+    /// current mission file belongs to.
+    pub fn resolve_level(&self, name: &str, world: &str) -> String {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "main" | "mainlevel" => {
+                let id = self.persistent_int("MainLevelID");
+                usize::try_from(id - 1)
+                    .ok()
+                    .and_then(|i| self.worlds.get(i).cloned())
+                    .or_else(|| self.mission_world_key(world))
+            }
+            "previous" | "previouslevel" => self.previous_world.clone(),
+            _ => None,
+        }
+        .unwrap_or_else(|| name.to_owned())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -89,7 +124,17 @@ impl GameState {
 
     // ---- Inventory ----
 
+    /// Adds `count` of `item`. Gadget pickups name their item in short (`chargeglove`); they
+    /// are stored under the inventory name missions ask for.
+    /// 🔍 Matched by name; the exe's own pickup-to-weapon table wasn't found.
     pub fn add_inventory(&mut self, item: &str, count: i32) {
+        let item = match item.trim().to_ascii_lowercase().as_str() {
+            "chargeglove" => "weapon:chargeGlove1",
+            "disassembler" => "weapon:disassembler1",
+            "havocglove" => "weapon:havoc2",
+            "scanner" => "weapon:scannerSweep",
+            _ => item,
+        };
         let key = item.trim().to_ascii_lowercase();
         if key.is_empty() {
             return;
@@ -384,6 +429,25 @@ impl GameState {
             });
         }
         None
+    }
+
+    /// Whether talking to this NPC starts Gaston's cannon challenge: his `pd:cannonstart` talk
+    /// is behind Wilbur and the course isn't finished. Wilbur.exe (0x42fe92) starts it after
+    /// every talk with him, also when the task is already done, which is how the player tries
+    /// again. 🔍 Stopping once the course is finished is the port's choice.
+    pub fn starts_cannon_challenge(&self, world: &str, mission_name: &str) -> bool {
+        let Some(wkey) = self.mission_world_key(world) else {
+            return false;
+        };
+        self.persistent_int("pd:ccComplete") == 0
+            && self.mission_defs.get(&wkey).is_some_and(|m| {
+                m.tasks.iter().enumerate().any(|(idx, t)| {
+                    t.is_talk_to
+                        && t.owner.eq_ignore_ascii_case(mission_name)
+                        && t.earned_item.eq_ignore_ascii_case("pd:cannonstart")
+                        && self.is_task_completed(&wkey, idx, t)
+                })
+            })
     }
 
     /// `MissionTaskComplete()` (Wilbur.exe 0x4293c0). Completes the first active task in file
@@ -759,6 +823,39 @@ mod tests {
         gs.reward_collectible("a1_robinson", "AF_ArmyAnt");
         assert!(gs.is_collectible_collected("af_armyant"));
         assert_eq!(gs.total_collectibles(), 1);
+    }
+
+    #[test]
+    fn switch_level_names_resolve_to_worlds() {
+        let mut gs = GameState::new();
+        let hub = gs.world_id("A1_Hub");
+        assert_ne!(hub, gs.world_id("a1_yard"));
+        assert_eq!(gs.world_id("a1_hub"), hub);
+        assert_eq!(gs.resolve_level("Main", "a1_yard"), "Main");
+        gs.set_persistent("MainLevelID", Value::Int(hub));
+        assert_eq!(gs.resolve_level("Main", "a1_yard"), "a1_hub");
+        gs.previous_world = Some("a1_yard".into());
+        assert_eq!(gs.resolve_level("previous", "a1_hub"), "a1_yard");
+        assert_eq!(gs.resolve_level("a1_egypt", "a1_hub"), "a1_egypt");
+    }
+
+    #[test]
+    fn talking_to_gaston_starts_the_cannons_until_the_course_is_done() {
+        let mut gs = GameState::new();
+        let mf = mtr_formats::tables::parse_mission_file(
+            "name=a1_robinson\n\
+             [s1]\nsub\nowner=gaston\ntalkto\nearneditem=pd:cannonstart\n\
+             [s2]\nsub\nowner=lazlo\ntalkto\nearneditem=pd:other\n",
+        )
+        .unwrap();
+        gs.load_mission_defs(vec![mf]);
+        assert!(!gs.starts_cannon_challenge("a1_robinson", "gaston"));
+        gs.talk_to_npc("a1_robinson", "gaston").unwrap();
+        assert!(!gs.npc_has_active_talk("a1_robinson", "gaston"));
+        assert!(gs.starts_cannon_challenge("a1_robinson", "gaston"));
+        assert!(!gs.starts_cannon_challenge("a1_robinson", "lazlo"));
+        gs.set_persistent("pd:ccComplete", Value::Int(1));
+        assert!(!gs.starts_cannon_challenge("a1_robinson", "gaston"));
     }
 
     #[test]
