@@ -544,6 +544,17 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   scan from the side → `fy_004`; Grandpa Bud after). Lazlo and Grandpa Bud correctly refuse
   before their gates. Egypt routes give the same results as S1. Mission natives,
   `GetMissionState`'s 0/1/2 and the auto-craft stand-in are now marked ❓ (stubs in scans).
+- **S3 play-test fix (Claude, 2026-12-22):** the owner was stuck after Lazlo gave the scanner
+  blueprint. Two causes. Enter dropped the skipped part of a cutscene, including `lz_001.cut`'s
+  `tubetrigger` that raises the storage tube; skipping now runs the remaining events without
+  sound (`--input Enter@t` does it headless). In `a1_robinson_storage` the Disassembler sits on
+  a stand (steps of 0.9, 1.4, 1.6 m) and the way back to the tube is a 2.3 m step, none
+  `climbable`; Space now climbs any ledge but `nojump` (see `docs/exe-notes.md`). Checked
+  headless in segments: talk → skip → tube → climb → collect → disassembling yields all three
+  ingredients → tube back → Transmogrifier crafts `weapon:scannerSweep` (ingredients and
+  Disassembler given with `--give` for the last leg). Three documented `a1_egypt` jump routes
+  end where they did. 🔍 Not played in the window; Space may now reach ledges elsewhere that
+  the game would not allow.
 - **Open:**
   - (Done in S3) Mission 1 (`mainone`) full walkthrough across hub sub-levels: Grandpa's teeth (`mission:grandpasteeth` in Music Room), Uncle Art (`a1_robinsonhouse_ext` + 5 Zumzats), Aunt Billie (`a1_robinson_trainroom`), Uncle Lazlo (`bprint:housekey` + `skeleton_alloy`), Uncle Gaston's Cannon Room challenge (`pd:ccComplete` -> `YoureDoneDell` -> `garagedoor_go`).
   - Transmogrifier UI screen (`WilburInventoryPg2`) currently auto-crafts the highest-priority affordable owned blueprint until `F12`/`E10` UI screens land.

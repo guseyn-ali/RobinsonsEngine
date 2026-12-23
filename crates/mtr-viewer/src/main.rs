@@ -973,10 +973,11 @@ fn step_active_cutscene(
             cs.apply_event(ev);
             match ev {
                 cutscene::CutEventKind::Sound(wav) => {
-                    let ok = host
-                        .sfx
-                        .as_deref_mut()
-                        .is_some_and(|e| e.play_cutscene_sound(wav));
+                    // No sound engine: the cutscene is being skipped.
+                    let Some(sfx) = host.sfx.as_deref_mut() else {
+                        continue;
+                    };
+                    let ok = sfx.play_cutscene_sound(wav);
                     println!(
                         "cutscene {}: sound {wav:?} ({})",
                         cs.name,
@@ -1013,6 +1014,19 @@ fn step_active_cutscene(
     if finished {
         stop_active_cutscene(cs_opt, cast, host.scripts, r, pickups);
     }
+}
+
+/// Enter: runs the rest of the cutscene at once. Its script messages still have to arrive
+/// (`lz_001`'s `tubetrigger` raises the storage tube 24.6 s in); only its sounds are dropped.
+fn skip_active_cutscene(
+    cs_opt: &mut Option<cutscene::CutscenePlayer>,
+    cast: &mut Vec<cast::CastMember>,
+    mut host: CutHost<'_>,
+    r: &mut gpu::Renderer,
+    pickups: &[pickups::Pickup],
+) {
+    host.sfx = None;
+    step_active_cutscene(cs_opt, f32::MAX, cast, host, r, pickups);
 }
 
 /// Keeps Wilbur out of solid AI bodies (enemies), without pushing him into a wall.
@@ -1437,9 +1451,15 @@ fn screenshot(
             }
             got += collected.len();
             if cut_player.is_some() {
+                // `--input Enter@t` skips, as in the window.
+                let step_dt = if keys.contains(&KeyCode::Enter) {
+                    f32::MAX
+                } else {
+                    1.0 / 60.0
+                };
                 step_active_cutscene(
                     &mut cut_player,
-                    1.0 / 60.0,
+                    step_dt,
                     cast,
                     CutHost {
                         scripts: scripts.as_mut(),
@@ -1948,10 +1968,18 @@ impl ApplicationHandler for App {
                     }
                     KeyCode::KeyF if self.play.is_some() => self.fly = !self.fly,
                     KeyCode::Enter if self.cutscene.is_some() => {
-                        stop_active_cutscene(
+                        skip_active_cutscene(
                             &mut self.cutscene,
                             &mut self.cast,
-                            self.scripts.as_mut(),
+                            CutHost {
+                                scripts: self.scripts.as_mut(),
+                                sfx: None,
+                                particles: if self.cli.no_particles {
+                                    None
+                                } else {
+                                    Some(&mut self.particles)
+                                },
+                            },
                             &mut s.renderer,
                             &self.pickups,
                         );

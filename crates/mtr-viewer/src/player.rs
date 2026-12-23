@@ -64,6 +64,9 @@ const SURF_LADDER: u8 = 4; // data: SurfType.tbl line index 4 (ladder:static)
 /// this tag. **Hypothesis**: the tag sits on ~19k triangles in 15 levels, but nothing in the
 /// scripts names it; `Player::grab_any` (`--grab-anywhere`) switches the check off.
 const SURF_CLIMBABLE: u8 = 7;
+/// `nojump:dynamic`. The game's jump scanner skips these and, unlike a walk-in climb, asks
+/// for no `climbable` tag (Wilbur.exe `0x443e82`, `0x44458d`).
+const SURF_NOJUMP: u8 = 59; // data: SurfType.tbl line index
 const LADDER_REACH: f32 = RADIUS + 0.45; // guessed
 const LADDER_SPEED: f32 = 2.0; // data: wilbur.mdb clips 41-44 MotionRate=2.0
 const LADDER_STEP_TIME: f32 = 90.0 / 300.0; // data: wilbur.mdb clip 41 end=90 @ 300 ticks/s
@@ -781,14 +784,7 @@ impl Player {
                 ) {
                     if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y) {
                         self.jump_buffer = 0.0;
-                        self.state = PlayerState::Climb(band);
-                        self.state_timer = band.duration();
-                        self.pullup_start = self.pos;
-                        self.pullup_end = top_pt;
-                        self.facing = (-wall_n.x).atan2(-wall_n.z);
-                        self.vel_y = 0.0;
-                        self.speed = 0.0;
-                        self.on_ground = false;
+                        self.start_climb(band, wall_n, top_pt);
                         return;
                     }
                 }
@@ -824,6 +820,22 @@ impl Player {
                 self.on_ground = false;
                 self.facing = vel.x.atan2(vel.z);
                 self.fall_start_y = self.pos.y;
+            } else if let Some((_, wall_n, top_pt)) = probe_ledge_range(
+                // Nothing else to jump to: up onto a ledge of any surface but `nojump`
+                // (the storage room's Disassembler stand and the step back to its tube).
+                self.pos,
+                fwd,
+                world,
+                true,
+                STEP + 0.05,
+                CLIMB_HIGH_MAX_H,
+                &[0.5, 1.0, 1.6],
+            ) {
+                if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y) {
+                    self.jump_buffer = 0.0;
+                    self.start_climb(band, wall_n, top_pt);
+                    return;
+                }
             }
         }
         if !self.on_ground {
@@ -903,6 +915,17 @@ impl Player {
         } else {
             PlayerState::Ground
         };
+    }
+
+    fn start_climb(&mut self, band: ClimbBand, wall_n: Vec3, top: Vec3) {
+        self.state = PlayerState::Climb(band);
+        self.state_timer = band.duration();
+        self.pullup_start = self.pos;
+        self.pullup_end = top;
+        self.facing = (-wall_n.x).atan2(-wall_n.z);
+        self.vel_y = 0.0;
+        self.speed = 0.0;
+        self.on_ground = false;
     }
 
     fn update_ledge_hang(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
@@ -1422,7 +1445,10 @@ fn probe_ledge_range(
         let from = pos + Vec3::Y * probe_y;
         let to = from + fwd * LEDGE_REACH_FWD;
         if let Some((t, tri)) = world.ray_hit(from, to) {
-            if tri.n.y.abs() < 0.3 && (any_surface || tri.surface_type == SURF_CLIMBABLE) {
+            if tri.n.y.abs() < 0.3
+                && tri.surface_type != SURF_NOJUMP
+                && (any_surface || tri.surface_type == SURF_CLIMBABLE)
+            {
                 let wn = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
                 if wn.dot(fwd) < -0.5 && best.as_ref().is_none_or(|b| t < b.0) {
                     best = Some((t, from + fwd * t, wn));
@@ -2410,10 +2436,9 @@ mod tests {
     }
 
     #[test]
-    fn ignores_walls_not_tagged_climbable_unless_grab_any() {
-        // Same 2.7 m ledge and 1.85 m obstacle, but the wall carries the default surface tag.
-        for h in [2.7, 1.85] {
-            let w = ledge_world_tagged(-4.0, 4.0, 2.0, h, None, 0);
+    fn jump_press_climbs_an_untagged_ledge_but_not_a_nojump_one() {
+        for (tag, up) in [(0, true), (SURF_NOJUMP, false)] {
+            let w = ledge_world_tagged(-4.0, 4.0, 2.0, 1.85, None, tag);
             let mut p = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
             p.settle(&w);
             p.update(
@@ -2421,6 +2446,28 @@ mod tests {
                 Intent {
                     direction: Vec3::Z,
                     jump: true,
+                    ..Default::default()
+                },
+                &w,
+            );
+            run_for(&mut p, &w, 3.0, Intent::default());
+            assert_eq!(p.pos.y > 1.8, up, "tag {tag}: y={}", p.pos.y);
+        }
+    }
+
+    #[test]
+    fn ignores_walls_not_tagged_climbable_unless_grab_any() {
+        // Same 2.7 m ledge, and a 1.85 m obstacle walked into without jumping: the wall
+        // carries the default surface tag.
+        for (h, jump) in [(2.7, true), (1.85, false)] {
+            let w = ledge_world_tagged(-4.0, 4.0, 2.0, h, None, 0);
+            let mut p = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
+            p.settle(&w);
+            p.update(
+                DT,
+                Intent {
+                    direction: Vec3::Z,
+                    jump,
                     ..Default::default()
                 },
                 &w,

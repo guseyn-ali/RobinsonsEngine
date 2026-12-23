@@ -823,5 +823,7 @@ ignores walls.
 
 **Climb and jump surfaces** ✅: a walk-in climb (`0x43b0c0`–`0x43b142`) needs surface `climbable` or
 an actor with `propClimbable`, which confirms the port's E9a rule. The jump scan (`0x443990`) skips
-`nojump` and reaches 6.2 m (`0x443e69`). **Not applied:** the port still jumps up to 7 m and
+`nojump` and reaches 6.2 m (`0x443e69`). Applied in part: Space now climbs onto a ledge of any
+surface but `nojump` (up to 2.5 m) when there is nothing else to jump to; 🔍 the scan's exact
+height limits are not read. **Not applied:** the port still jumps up to 7 m and
 doesn't read `propClimbable` (53 actors in 11 levels, some in `a1_subbasement`).

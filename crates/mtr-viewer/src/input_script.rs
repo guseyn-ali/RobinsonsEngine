@@ -98,6 +98,7 @@ fn parse_key(name: &str) -> Result<KeyCode, String> {
         "shift" | "lshift" => Ok(KeyCode::ShiftLeft),
         "ctrl" | "lctrl" => Ok(KeyCode::ControlLeft),
         "e" => Ok(KeyCode::KeyE),
+        "enter" => Ok(KeyCode::Enter),
         "j" => Ok(KeyCode::KeyJ),
         "k" => Ok(KeyCode::KeyK),
         "tab" => Ok(KeyCode::Tab),
