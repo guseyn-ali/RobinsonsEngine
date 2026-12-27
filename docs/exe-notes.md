@@ -356,7 +356,7 @@ still open.
 | `AnimFrame(layer)` | `ftol(layer.time × 30 + 0.5)`, i.e. 30 fps rounded to the nearest frame. Layers are `0x108` bytes apart, time at `+0x1fc`. |
 | `AipGetAtLeastOneStimulis()` | `AiPerception` (by name, `0x54a300`): 1 if one of the two stimulus times (`+0x12c`/`+0x130`) is set and perception is not deactivated (`+0x204`). See below. |
 
-### AiBodyControl ✅ (except the part of `AibTurnToPoint` behind SecuROM)
+### AiBodyControl ✅
 
 Component `"AiBodyControl"` (factory `0x549320`, `0x84` bytes, vtable `0x6c57a8`). Init
 (`0x5491c0`) caches the movement interface (`+0x10`), another interface (`+0x14`) and the
@@ -366,7 +366,7 @@ speed, param) and sets the auto flag `+0x1d`.
 
 | Native | Handler | What it does |
 |---|---|---|
-| `AibTurnToPoint(p)` | `0x5494b0(p, 0, 0, 0)` | Partly SecuROM (`jmpl *0xf871b0`); the readable end calls `0x5492b0`: unless `p` has the actor's own x/z, face `p` through the controller at full turn input (max turn speed). |
+| `AibTurnToPoint(p)` | `0x5494b0(p, 0, 0, 0)` | Channel 0: store target, mode 1, head-look at `p` (`0x549240`), then face `p` at full turn input (`0x5492b0`). The SecuROM part is only a stolen block. |
 | `AibTurnAtSpeed(v)` | `0x549590(v, 0, 0)` | Channel 0 mode 3. If max turn < `|v|`, saves it at `+0x80` and raises it to `|v|`. Sets the turn input to `v` (slot 7): **a continuous spin at v rad/s** until stopped. |
 | `AibStopTurning()` | `0x549130(0)` | Zeroes every controller input (slot 14), channel 0 mode 0. The saved max turn is not restored here. |
 
@@ -609,11 +609,11 @@ Wilbur's ground movement is split across four components plus `data/avatars/wilb
 ### 5. Action / animation layer ✅
 
 - **`StartAction` (`0x55ef40`) / `EndAction` (`0x55efa0`):** call `ActionHandler` (`0x5ee150`, vtable `0x6d1780`: `0x5eebe0` / `0x5eeca0`). `ActionHandler` only manages action-group priority, overrides (`GroupOverrides`), and blocking—it does **not** select or blend animation clips.
-- **Clip selection & blending:** done by `StartMotion(name, layer, interp_frames)` (`0x6762a0`, `3/0` → `0x5b2b20`) and `StartMotionByIndex(idx, layer, interp_frames)` (`0x676d30`, `3/0` → `0x5b0a10`), where `interp_frames` is blend duration in 30 fps frames.
+- **Clip selection & blending:** done by `StartMotion(name, layer, interp_frames)` (`0x6762a0`, `3/0` → `0x5b2b20`) and `StartMotionByIndex(idx, layer, interp_frames)` (`0x676d30`, `3/0` → `0x5b0a10`), where `interp_frames` is blend duration in 30 fps frames. The third argument also carries flag bits: bit 6 (`0x40`) loops the clip and bit 2 (`0x4`) plays it once and then blends out over 1/6 s.
 - **`MotionEnded(layer)` (`0x676e70` → `0x4d3010`):**
   - Returns `1` if `layer+0x18` (active clip) is null.
-  - Returns `0` if `layer.flags & 0x02` (paused, with `layer+0x04 > 0`) or `layer.flags & 0x0800` (looping).
-  - Otherwise computes `duration = frame_count / 30.0` (plus `1/30` if `layer.flags & 0x2000`), and returns `1` when `time >= duration` (forward, `rate >= 0`) or `time <= 0.0` (reverse, `rate < 0`).
+  - Returns `0` if `layer.flags & 0x02` (delayed switch, with `layer+0x04 > 0`) or `layer.flags & 0x0800` (time set from outside; not looping, which is bit 6 `0x40`).
+  - Otherwise computes `duration = frame_count / 30.0` (plus `1/30` if `layer.flags & 0x2000`), and returns `1` when `time > duration` (strict; forward, `rate >= 0`) or `time <= 0.0` (reverse, `rate < 0`). Checked in emulation. A looping (bit 6) clip wraps in the same update, so scripts never see it end.
 
 ### 6. File loaders ✅/🔍
 

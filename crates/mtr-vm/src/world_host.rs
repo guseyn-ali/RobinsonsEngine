@@ -65,6 +65,10 @@ pub struct ActorState {
     /// When the motion started by the last `StartAction` / `StartMotion` ends (`MotionEnded`).
     /// `None` until the script starts one: `MotionEnded` then reports "ended".
     pub motion_ends_at: Option<f32>,
+    /// The motion each channel (`MotionEnded`'s layer, see [`motion_channel`]) was last
+    /// started with by `StartMotion`. Channel 0 falls back to [`Self::motion_ends_at`] after
+    /// `StartAction`.
+    pub channel_motions: BTreeMap<u32, ChannelMotion>,
     /// `ActorSetVelocity` / `ActorGetVelocity` (Wilbur.exe `actor+0x94`). The viewer moves the
     /// actor by it (see [`ActorState::velocity_controller`]).
     pub script_vel: [f32; 3],
@@ -152,6 +156,71 @@ pub const AOE_FALLBACK_DAMAGE: f32 = 20.0;
 
 /// How long an action with no known clip stays in progress, in seconds. Guess.
 pub const DEFAULT_ACTION_SECONDS: f32 = 0.5;
+
+/// Bits of `StartMotion`'s flag word (third argument) that the per-frame motion update acts on
+/// (Wilbur.exe `0x4d2ae0` -> `0xf9a640`, `0x4d2ef0`, `0x4d3010`, `0x4d2fd0`).
+pub mod motion_flags {
+    /// Bit 2: at the end of the clip, fire its events and blend the channel out over 1/6 s.
+    pub const ONCE: u32 = 0x4;
+    /// Bit 6: at the end of the clip, wrap the time by one clip length (loop).
+    pub const LOOP: u32 = 0x40;
+    /// Bit 11: the time is not advanced (set from outside); `MotionEnded` stays 0.
+    pub const TIME_SET: u32 = 0x800;
+    /// Bit 13: hold at the end; the clip only counts as ended 1/30 s after its length.
+    pub const HOLD: u32 = 0x2000;
+    /// Blend-out time of [`ONCE`] (the `0x3e2aaaab` passed to `0x4d2a30`).
+    pub const BLEND_OUT_SECONDS: f32 = 1.0 / 6.0;
+}
+
+/// A motion started on one channel by `StartMotion`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelMotion {
+    pub start: f32,
+    pub flags: u32,
+    /// Clip length in seconds, once the viewer knows it (`DEFAULT_ACTION_SECONDS` until then).
+    pub length: Option<f32>,
+}
+
+impl ChannelMotion {
+    /// When it counts as ended (`f32::INFINITY` for never); see [`motion_end_time`].
+    pub fn end(&self) -> f32 {
+        let length = self.length.unwrap_or(DEFAULT_ACTION_SECONDS);
+        motion_end_time(self.start, length, self.flags).unwrap_or(f32::INFINITY)
+    }
+}
+
+/// Channel (layer) a `StartMotion` flag word selects: Wilbur.exe `0x4d2db0` -> `0x40e030`,
+/// an exact match on `flags & 0x1f830100` (two channel bits together select channel 0).
+pub fn motion_channel(flags: u32) -> u32 {
+    match flags & 0x1f83_0100 {
+        0x100 => 1,
+        0x1_0000 => 2,
+        0x2_0000 => 3,
+        0x80_0000 => 4,
+        0x100_0000 => 5,
+        0x200_0000 => 6,
+        0x400_0000 => 7,
+        0x800_0000 => 8,
+        0x1000_0000 => 9,
+        _ => 0,
+    }
+}
+
+/// When a motion of `length` seconds started at `start` with `flags` counts as ended
+/// (Wilbur.exe `0x4d3010`: `time > length`, plus 1/30 s with [`motion_flags::HOLD`]).
+/// `None` when it never ends: a looping clip wraps in the same update that would see the end,
+/// and a [`motion_flags::TIME_SET`] clip is never "ended".
+pub fn motion_end_time(start: f32, length: f32, flags: u32) -> Option<f32> {
+    if flags & (motion_flags::LOOP | motion_flags::TIME_SET) != 0 {
+        return None;
+    }
+    let hold = if flags & motion_flags::HOLD != 0 {
+        1.0 / 30.0
+    } else {
+        0.0
+    };
+    Some(start + length + hold)
+}
 
 /// Eye-point offsets of `AiPerception` (Wilbur.exe `0x54a640`): six per side, cycled by the
 /// sight scan so that a partly hidden target is found within a few scans.
@@ -421,6 +490,7 @@ impl ActorState {
             running_actions: Vec::new(),
             action_anims: BTreeMap::new(),
             motion_ends_at: None,
+            channel_motions: BTreeMap::new(),
             script_vel: [0.0; 3],
             velocity_controller: false,
             ground_follower: false,
@@ -531,6 +601,8 @@ pub enum HostAction {
     StartMotion {
         actor: u32,
         motion: String,
+        /// The flag word (third argument); see [`motion_flags`].
+        flags: u32,
     },
     LoadMotion {
         actor: u32,
@@ -1375,10 +1447,13 @@ impl WorldHost {
         }
     }
 
-    /// Sets when the motion started by `StartMotion` on `actor` ends (the viewer's clip length).
-    pub fn set_motion_length(&mut self, actor: u32, seconds: f32) {
+    /// Sets the clip length of the motion `StartMotion` started on `actor` with `flags` (the
+    /// channel they select): the viewer's clip length.
+    pub fn set_motion_length(&mut self, actor: u32, flags: u32, seconds: f32) {
         if let Some(a) = self.actors.get_mut(&actor) {
-            a.motion_ends_at = Some(a.action_start_time + seconds.max(0.1));
+            if let Some(m) = a.channel_motions.get_mut(&motion_channel(flags)) {
+                m.length = Some(seconds.max(0.1));
+            }
         }
     }
 
@@ -6337,6 +6412,7 @@ impl Host for WorldHost {
                     a.action_start_time = now;
                     if name == "StartAction" {
                         a.motion_ends_at = Some(now + DEFAULT_ACTION_SECONDS);
+                        a.channel_motions.remove(&0);
                         let key = action.to_ascii_lowercase();
                         let group = a
                             .action_anims
@@ -6379,15 +6455,25 @@ impl Host for WorldHost {
             }
             "StartMotion" => {
                 self.record_call(name, ImplKind::Real);
+                // `StartMotion(name, start_frame, flags)`: the third argument is a flag word
+                // (Wilbur.exe `0x5b0a10`), not blend frames. The start frame is not modelled.
                 let motion = args.first().map(Value::as_str).unwrap_or_default();
+                let flags = args.get(2).map_or(0, Value::as_i32) as u32;
+                let now = self.time;
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.current_motion = Some(motion.clone());
-                    a.action_start_time = self.time;
-                    a.motion_ends_at = Some(self.time + DEFAULT_ACTION_SECONDS);
+                    a.action_start_time = now;
+                    let m = ChannelMotion {
+                        start: now,
+                        flags,
+                        length: None,
+                    };
+                    a.channel_motions.insert(motion_channel(flags), m);
                 }
                 self.pending_actions.push(HostAction::StartMotion {
                     actor: caller,
                     motion,
+                    flags,
                 });
                 Vec::new()
             }
@@ -6447,16 +6533,25 @@ impl Host for WorldHost {
             }
             "MotionEnded" => {
                 // Ended once the clip of the caller's last `StartAction` / `StartMotion` has
-                // played (length set by the viewer, else `DEFAULT_ACTION_SECONDS`). Was a stub
+                // played (length set by the viewer, else `DEFAULT_ACTION_SECONDS`): strictly
+                // past the end, as Wilbur.exe `0x4d3010` (`time > length`). Was a stub
                 // that always said "ended": hoplight.sx restarted its swing every few frames
-                // and never reached the `AnimFrame() >= 10` hit frame.
+                // and never reached the `AnimFrame() >= 10` hit frame. The argument is the
+                // layer (motion channel, `0x676e70` -> `0x4d3010`); a layer with no motion
+                // has ended.
                 self.record_call(name, ImplKind::Real);
                 let now = self.time;
+                let layer = args.first().map_or(0, Value::as_i32) as u32;
                 let ended = self
                     .actors
                     .get(&caller)
-                    .and_then(|a| a.motion_ends_at)
-                    .is_none_or(|t| now >= t);
+                    .and_then(|a| {
+                        a.channel_motions
+                            .get(&layer)
+                            .map(ChannelMotion::end)
+                            .or(if layer == 0 { a.motion_ends_at } else { None })
+                    })
+                    .is_none_or(|t| now > t);
                 vec![Value::Int(i32::from(ended))]
             }
             _ => {
@@ -8288,6 +8383,65 @@ mod tests {
         host.advance(0.5);
         assert_eq!(in_progress(&mut host), 0);
         assert_eq!(motion_ended(&mut host), 1);
+    }
+
+    #[test]
+    fn motion_ended_follows_the_start_motion_flags() {
+        // Wilbur.exe 0x4d3010 / 0xf9a640: strictly past the end; bit 6 loops (never ends);
+        // bit 13 holds and ends 1/30 s late; bit 2 ends like a plain clip.
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Rat", [0.0; 3]);
+        let mut ended_after = |flags: i32, length: f32, t: f32| {
+            let args = [Value::Str("WALK".into()), Value::Int(0), Value::Int(flags)];
+            host.call_native(2, "StartMotion", &args, &signature("StartMotion", -3))
+                .unwrap();
+            host.set_motion_length(2, flags as u32, length);
+            host.advance(t);
+            host.call_native(
+                2,
+                "MotionEnded",
+                &[Value::Int(0)],
+                &signature("MotionEnded", 0),
+            )
+            .unwrap()[0]
+                .as_i32()
+        };
+        assert_eq!(ended_after(0, 1.0, 0.9), 0);
+        assert_eq!(ended_after(0, 1.0, 1.05), 1);
+        assert_eq!(ended_after(0x4, 1.0, 1.05), 1);
+        assert_eq!(ended_after(0x40, 1.0, 50.0), 0);
+        assert_eq!(ended_after(0x800, 1.0, 50.0), 0);
+        assert_eq!(ended_after(0x2000, 1.0, 1.02), 0);
+        assert_eq!(ended_after(0x2000, 1.0, 1.05), 1);
+        assert_eq!(motion_end_time(2.0, 1.0, 0x40), None);
+        assert_eq!(motion_channel(0x80_0040), 4);
+        assert_eq!(motion_channel(0x100 | 0x1_0000), 0);
+        // A loop on channel 4 doesn't hold up channel 0 (MotionEnded's argument is the layer).
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Lazlo", [0.0; 3]);
+        for flags in [0x4, 0x80_0040] {
+            let args = [Value::Str("A".into()), Value::Int(0), Value::Int(flags)];
+            host.call_native(2, "StartMotion", &args, &signature("StartMotion", -3))
+                .unwrap();
+        }
+        // Lengths arrive after both starts, as from the viewer.
+        host.set_motion_length(2, 0x4, 1.0);
+        host.set_motion_length(2, 0x80_0040, 1.0);
+        host.advance(1.5);
+        let ended = |host: &mut WorldHost, layer: i32| {
+            host.call_native(
+                2,
+                "MotionEnded",
+                &[Value::Int(layer)],
+                &signature("MotionEnded", 0),
+            )
+            .unwrap()[0]
+                .as_i32()
+        };
+        assert_eq!(ended(&mut host, 0), 1);
+        assert_eq!(ended(&mut host, 4), 0);
+        assert_eq!(ended(&mut host, 7), 1);
+        assert_eq!(motion_end_time(2.0, 1.0, 0x4), Some(3.0));
     }
 
     #[test]

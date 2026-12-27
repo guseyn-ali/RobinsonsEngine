@@ -14,6 +14,8 @@ use std::rc::Rc;
 use anyhow::Result;
 use mtr_formats::{anim, dbl::Dbl};
 
+use mtr_vm::world_host::motion_flags;
+
 use crate::scene::{GpuVertex, Scene};
 
 /// Node name (lower case, trailing digits and `_N` removed) -> model file in
@@ -88,6 +90,12 @@ pub struct CastMember {
     /// A clip for a few bones played once over `clip` (a weight shift), and when it began.
     overlay: Option<(usize, f32)>,
     pub actor_handle: Option<u32>,
+    /// Started with `StartMotion` flag bit 2 ([`motion_flags::ONCE`]): blend out at the end.
+    pub blend_out: bool,
+    /// The looping clip (and its start time) that a play-once clip replaced: what shows when
+    /// the play-once clip blends out. The engine blends the channel's weight to 0 so lower
+    /// channels show through; we have one clip per member, so the last loop stands in for them.
+    pub base: Option<(Option<usize>, Option<f32>)>,
 }
 
 impl CastMember {
@@ -106,7 +114,33 @@ impl CastMember {
             start_time: None,
             overlay: None,
             actor_handle: None,
+            blend_out: false,
+            base: None,
         }
+    }
+
+    /// Key time of `clip` at `time`, started at `start` (`None`: free-running with the
+    /// member's phase), looping or held at the end.
+    fn clip_ticks(&self, clip: Option<usize>, start: Option<f32>, looping: bool, time: f32) -> f32 {
+        let end = clip.map_or(1.0, |c| self.scene.clip_end(c).max(1.0));
+        match (start, looping) {
+            (Some(t0), true) => ((time - t0).max(0.0) * TICKS_PER_SECOND) % end,
+            (Some(t0), false) => ((time - t0).max(0.0) * TICKS_PER_SECOND).min(end),
+            (None, true) => (time * TICKS_PER_SECOND + self.phase) % end,
+            (None, false) => 0.0,
+        }
+    }
+
+    /// Weight of [`Self::base`] at `time`: 0 while the play-once clip runs, rising to 1 over
+    /// [`motion_flags::BLEND_OUT_SECONDS`] after its end (Wilbur.exe `0xf9a640` bit 2).
+    fn blend_out_weight(&self, time: f32) -> f32 {
+        let (Some(t0), Some(c), true, Some(_)) =
+            (self.start_time, self.clip, self.blend_out, self.base)
+        else {
+            return 0.0;
+        };
+        let len = self.scene.clip_end(c).max(1.0) / TICKS_PER_SECOND;
+        ((time - t0 - len) / motion_flags::BLEND_OUT_SECONDS).clamp(0.0, 1.0)
     }
 
     /// Vertices posed at `time` seconds, turned to face `facing` and placed at `pos`.
@@ -114,36 +148,47 @@ impl CastMember {
         if self.hidden {
             return vec![Vec::new(); self.scene.batches.len()];
         }
-        let end = self.clip.map_or(1.0, |c| self.scene.clip_end(c).max(1.0));
-        let t = match (self.start_time, self.looping) {
-            (Some(t0), true) => ((time - t0).max(0.0) * TICKS_PER_SECOND) % end,
-            (Some(t0), false) => ((time - t0).max(0.0) * TICKS_PER_SECOND).min(end),
-            (None, true) => (time * TICKS_PER_SECOND + self.phase) % end,
-            (None, false) => 0.0,
+        let w = self.blend_out_weight(time);
+        let base = self.base.unwrap_or((None, None));
+        let base_pose = || {
+            let t = self.clip_ticks(base.0, base.1, true, time);
+            self.scene.posed_vertices(base.0, t)
         };
         let over = self.overlay.and_then(|(clip, t0)| {
             let t = (time - t0).max(0.0) * TICKS_PER_SECOND;
             (t < self.scene.clip_end(clip)).then_some((clip, t))
         });
-        let vertices = match (&self.scene.anims, self.clip, over) {
-            (Some(set), Some(clip), Some(over)) => {
-                self.scene.posed_vertices_layered(set, &[(clip, t), over])
+        let vertices = if w >= 1.0 {
+            base_pose()
+        } else {
+            let t = self.clip_ticks(self.clip, self.start_time, self.looping, time);
+            let mut vertices = match (&self.scene.anims, self.clip, over) {
+                (Some(set), Some(clip), Some(over)) => {
+                    self.scene.posed_vertices_layered(set, &[(clip, t), over])
+                }
+                _ => self.scene.posed_vertices(self.clip, t),
+            };
+            if w > 0.0 {
+                blend_poses(&mut vertices, &base_pose(), w);
             }
-            _ => self.scene.posed_vertices(self.clip, t),
+            vertices
         };
         place(vertices, self.pos, self.facing)
     }
 
     /// Plays a script motion from `now`. A clip that moves only a few bones goes over the
     /// one already playing; replacing it would leave every other bone in the T-pose.
-    /// `looping`: `None` keeps the current setting.
-    pub fn start_motion(&mut self, motion: &str, now: f32, looping: Option<bool>) -> bool {
+    /// `flags`: the word of `StartMotion(name, start_frame, flags)`: loops on bit 6 and
+    /// blends out at the end on bit 2; other clips hold their last frame. `None`
+    /// (`StartAction` has no flags) keeps the current looping.
+    pub fn start_motion(&mut self, motion: &str, now: f32, flags: Option<u32>) -> bool {
         // `ProceduralFollow` is not played in time: the engine picks its frame from where
         // the character should look. We don't turn heads yet.
         if motion.eq_ignore_ascii_case("follow") {
             return true;
         }
-        let before = self.clip;
+        let before = (self.clip, self.start_time, self.looping);
+        let blend_out = self.blend_out;
         if !self.set_motion(motion) {
             return false;
         }
@@ -151,16 +196,25 @@ impl CastMember {
             let set = self.scene.anims.as_ref()?;
             Some(set.anims.get(clip?)?.tracks.len())
         };
-        if let (Some(now_playing), Some(new)) = (tracks(before), tracks(self.clip)) {
+        if let (Some(now_playing), Some(new)) = (tracks(before.0), tracks(self.clip)) {
             if is_partial(new, now_playing) {
                 self.overlay = self.clip.map(|c| (c, now));
-                self.clip = before;
+                self.clip = before.0;
+                self.blend_out = blend_out;
                 return true;
             }
         }
         self.overlay = None;
         self.start_time = Some(now);
-        self.looping = looping.unwrap_or(self.looping);
+        if let Some(flags) = flags {
+            self.looping = flags & motion_flags::LOOP != 0;
+            self.blend_out = flags & motion_flags::ONCE != 0 && !self.looping;
+        }
+        if self.looping {
+            self.base = None;
+        } else if before.2 {
+            self.base = Some((before.0, before.1));
+        }
         true
     }
 
@@ -205,6 +259,7 @@ impl CastMember {
             });
         if let Some(idx) = found {
             self.clip = Some(idx);
+            self.blend_out = false;
             true
         } else {
             false
@@ -515,6 +570,8 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
             start_time: None,
             overlay: None,
             actor_handle: None,
+            blend_out: false,
+            base: None,
         });
     }
     (cast, notes)
@@ -569,7 +626,25 @@ pub fn load_prop_member(
         start_time: None,
         overlay: None,
         actor_handle: None,
+        blend_out: false,
+        base: None,
     })
+}
+
+/// Moves `a` towards `b` by weight `w` (positions and normals), batch by batch. A linear
+/// stand-in for the engine's channel blend; batches that differ in size are left alone.
+fn blend_poses(a: &mut [Vec<GpuVertex>], b: &[Vec<GpuVertex>], w: f32) {
+    for (va, vb) in a.iter_mut().zip(b) {
+        if va.len() != vb.len() {
+            continue;
+        }
+        for (x, y) in va.iter_mut().zip(vb) {
+            for k in 0..3 {
+                x.position[k] += (y.position[k] - x.position[k]) * w;
+                x.normal[k] += (y.normal[k] - x.normal[k]) * w;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -608,6 +683,25 @@ mod tests {
             .collect();
         assert_eq!(bone_match(&skel, &anim), 0.75);
         assert_eq!(bone_match(&[], &anim), 0.0);
+    }
+
+    #[test]
+    fn blend_out_moves_towards_the_base_pose() {
+        let v = |x: f32| GpuVertex {
+            position: [x, 0.0, 0.0],
+            uv: [0.0; 2],
+            color: [1.0; 4],
+            normal: [0.0, 1.0, 0.0],
+            lit: 1.0,
+            fog: 1.0,
+        };
+        let mut a = vec![vec![v(0.0), v(2.0)], vec![v(5.0)]];
+        let b = vec![vec![v(4.0), v(2.0)], vec![v(1.0), v(1.0)]];
+        blend_poses(&mut a, &b, 0.25);
+        assert_eq!(a[0][0].position[0], 1.0);
+        assert_eq!(a[0][1].position[0], 2.0);
+        // batch sizes differ: left alone
+        assert_eq!(a[1][0].position[0], 5.0);
     }
 
     #[test]

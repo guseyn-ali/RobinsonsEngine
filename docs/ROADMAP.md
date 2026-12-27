@@ -380,6 +380,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - Interactive window playtest of enemy chase and combat.
   - Running the anim scripts themselves (follow-up card: root motion, `SG_StartMotion` helpers
     with variable motions, sounds and effects keyed to frames).
+  - `StartMotion` flags (branch `ai/R5-motion-flags`): the viewer loops on bit 6 (not on the
+    clip name) and blends out on bit 2. `MotionEnded(layer)` is per channel and strict, from
+    the recovered update `0xf9a640`. Still open: channels in
+    the renderer, start frames, and bit 18.
   - ~~Actor-actor collision~~: done in E25.
   - `sentry.sx` outside `SentryGlssCntr` (`LO_Spawners_go` / `LO_Sentryspawner2`).
   - End-to-end runs of `bug.sx`, `spike.sx`, `robotscrewball.sx`, `zumzat.sx`.
