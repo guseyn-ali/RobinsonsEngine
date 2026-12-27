@@ -29,3 +29,4 @@ pub mod texture;
 pub mod var;
 pub mod varlib;
 pub mod worlddb;
+pub mod visibility;

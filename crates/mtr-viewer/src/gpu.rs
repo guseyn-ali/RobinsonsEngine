@@ -13,6 +13,7 @@ use crate::particles::{ParticleBatch, ParticleInstance};
 use crate::post::{Post, HDR_FORMAT};
 use crate::scene::{Blend, GpuVertex, Scene};
 use mtr_formats::light::{Light, LightKind};
+use mtr_formats::visibility::Visibility;
 
 const PARTICLE_SHADER: &str = r#"
 struct Uniforms {
@@ -243,6 +244,9 @@ pub struct Renderer {
     batches: Vec<GpuBatch>,
     /// Per-`0x60`-node visibility (`true` = hidden).
     pub hidden_nodes: Vec<bool>,
+    visibility: Option<Visibility>,
+    /// Nodes something has moved: drawn wherever they are, since their region was for the old place.
+    moved_nodes: Vec<bool>,
     /// Nodes a script is fading, and how opaque they are (absent: as drawn).
     faded_nodes: HashMap<usize, f32>,
     /// Batch indices in `batches` belonging to each `0x60` node.
@@ -551,6 +555,8 @@ impl Renderer {
             white_bg: 0,
             batches: Vec::new(),
             hidden_nodes: scene.starts_hidden.clone(),
+            visibility: scene.visibility.clone(),
+            moved_nodes: vec![false; scene.node_positions.len()],
             faded_nodes: HashMap::new(),
             node_batches: vec![Vec::new(); scene.node_positions.len()],
             collision: Vec::new(),
@@ -831,6 +837,18 @@ impl Renderer {
         };
     }
 
+    /// Whether node `ni` belongs to one of the visibility regions drawn this frame.
+    fn in_sight(&self, ni: usize, regions: Option<&[bool]>) -> bool {
+        let (Some(v), Some(seen)) = (&self.visibility, regions) else {
+            return true;
+        };
+        self.moved_nodes.get(ni).copied().unwrap_or(false)
+            || match v.node_region.get(ni) {
+                Some(Some(r)) => seen[*r as usize],
+                _ => true,
+            }
+    }
+
     pub fn set_node_hidden(&mut self, node_idx: usize, hidden: bool) {
         if let Some(slot) = self.hidden_nodes.get_mut(node_idx) {
             *slot = hidden;
@@ -877,6 +895,11 @@ impl Renderer {
         let dx = pos[0] - base_pos[0];
         let dy = pos[1] - base_pos[1];
         let dz = pos[2] - base_pos[2];
+        if rotated || dx.abs().max(dy.abs()).max(dz.abs()) > 1e-4 {
+            if let Some(m) = self.moved_nodes.get_mut(node_idx) {
+                *m = true;
+            }
+        }
         let fade = self.faded_nodes.get(&node_idx).copied();
         for &bi in batch_indices {
             let Some(src) = scene.batches.get(bi) else {
@@ -997,6 +1020,8 @@ impl Renderer {
 
     /// Draws the scene into `target` (of size `width`×`height`).
     pub fn draw(&mut self, target: &wgpu::TextureView, width: u32, height: u32, view_proj: Mat4) {
+        // Seen from the camera: guessed, the exe's own choice of point is not read.
+        let regions = self.visibility.as_ref().map(|v| v.seen_from(self.eye));
         let u = Uniforms {
             view_proj: view_proj.to_cols_array_2d(),
             light: [0.4, 0.8, -0.5, 0.0],
@@ -1087,6 +1112,7 @@ impl Renderer {
                             && (self.show_collision
                                 || b.node.is_none_or(|ni| {
                                     !self.hidden_nodes.get(ni).copied().unwrap_or(false)
+                                        && self.in_sight(ni, regions.as_deref())
                                 }))
                     })
                 {

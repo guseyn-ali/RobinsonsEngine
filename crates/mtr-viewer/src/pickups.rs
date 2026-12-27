@@ -339,6 +339,7 @@ mod tests {
                 scene: Rc::new(Scene {
                     lights: Vec::new(),
                     starts_hidden: Vec::new(),
+                    visibility: None,
                     node_models: Vec::new(),
                     hidden_bones: Vec::new(),
                     batches: Vec::new(),

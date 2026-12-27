@@ -12,6 +12,7 @@ use mtr_formats::{
     node::{self, is_placeholder, Node},
     skeleton::{self, Bone},
     texture::{AnimatedTexture, TextureSet},
+    visibility::{self, Visibility},
 };
 
 /// A vertex as uploaded to the GPU.
@@ -122,6 +123,8 @@ pub struct Scene {
     pub lights: Vec<Light>,
     /// Whether each scene node has [`NODE_HIDDEN`] (`node_positions` order).
     pub starts_hidden: Vec<bool>,
+    /// Which nodes are drawn from where (chunks 0x68/0x69), in levels.
+    pub visibility: Option<Visibility>,
     /// Level scene node AABBs in level space (name, bbox_min, bbox_max).
     pub node_bounds: Vec<(String, [f32; 3], [f32; 3])>,
     /// Level collision triangles (chunk 0x280), for play mode.
@@ -548,6 +551,15 @@ impl Scene {
         let collision_tags = collision_batches(&collision_objects, true);
         // The storage room has a few of these nodes too, but no second sky to choose from.
         let two_skies = (nodes.iter().flatten()).any(|n| n.name == "a2_1");
+        let find = |k| dbl.chunks.iter().find(|c| c.kind == k).map(|c| c.data);
+        let visibility = match (
+            find(visibility::CHUNK_REGIONS),
+            find(visibility::CHUNK_TREE),
+            &nodes,
+        ) {
+            (Some(r), Some(t), Some(ns)) => Some(Visibility::parse(r, t, ns.len())?),
+            _ => None,
+        };
         let starts_hidden = nodes.as_ref().map_or_else(Vec::new, |ns| {
             ns.iter()
                 .map(|n| n.flags & NODE_HIDDEN != 0 || (two_skies && act_sky(&n.name) == Some(1)))
@@ -561,6 +573,7 @@ impl Scene {
             lights,
             node_models,
             starts_hidden,
+            visibility,
             hidden_bones: Vec::new(),
             placeholders,
             prop_triangles,

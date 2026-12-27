@@ -96,6 +96,7 @@ Chunk = 0x40-byte header + data
 | 0x0209 | ~25 | 0.9 | per-model key/value properties (`instance_index`, `texture_transform_uvel`: scrolling textures) |
 | 0x0600 / 0x0601 | ~24 | — | world sound emitters? (`fire_loop`) |
 | 0x0098 / 0x0099 / 0x009A | 8 | 3 | ✅ driven-key animation: animated nodes, curves, drivers (below); `0x009B`/`0x009C` (particle and sound events on those drivers) not decoded |
+| 0x0068 / 0x0069 (levels) | 27 | <1 | ✅ visibility regions (below) |
 | `0x0064–0x006D, 0x0084–0x008C` | ≤39 | 2.5 | ✅ particle systems (`data_dx/particles/*.dbl`, below) |
 
 Run `mtr dbl scan <game dir>` for the full table.
@@ -648,6 +649,24 @@ no values; the viewer then plays the driver over its curves' whole key range (`a
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
 - `.sc`/`.sc7`/`.sct`/`.sdt`. (`.dba`, `.dct` and `.fnt` now have sections.) (`.mdb`, `.var`, `.cut` now have sections above.)
+
+## ✅ Visibility regions: `.dbl` chunks `0x69`, `0x68`
+
+Reader: `crates/mtr-formats/src/visibility.rs` (byte layout in its `//!` header); `mtr vis list` / `scan`:
+27 levels, 422 regions, 17,525 of 24,692 nodes in one, **0 problems**.
+
+A level is cut into named, possibly turned boxes (`VIS_Music`, `VIS_mainFoyer`). `0x69` holds the boxes and,
+for each, the regions seen from it. `0x68` is a tree whose top branches are the regions and whose leaves are
+`0x60` nodes. The last region, `_REST_OF_WORLD_`, is always drawn and sees everything. Nodes outside the
+tree (actors, triggers, markers) have no region. Without this, scenery meant for one room shows in another:
+`a1_robinson`'s `Dinning_facade_view` (in `VIS_backyard`) blocked the stairs to Lazlo's lab.
+
+| Claim | Status | Evidence |
+|---|---|---|
+| Layout; one branch per region; no node twice; no region lists itself | ✅ | every level; turned boxes fill their level-space bounds within 5 cm |
+| Regions are picked by the camera's position, and overlapping boxes add up | 🔍 | not read in the exe. With it on, 68 of 74 sampled views in 10 levels are unchanged; the others lose only misplaced scenery |
+| A node a script has moved is drawn from everywhere | 🔍 | our own safety rule |
+| Record flags `0x20000000`, `0x40000000`, `0x2000000` | ❓ | |
 
 ## Split nodes (`(Vis …)`)
 

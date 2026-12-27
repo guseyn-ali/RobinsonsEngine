@@ -23,6 +23,7 @@ mod sx;
 mod tables;
 mod tex;
 mod varlib;
+mod visibility;
 mod vm;
 mod world;
 
@@ -134,6 +135,11 @@ enum Cmd {
     Driven {
         #[command(subcommand)]
         cmd: driven::DrivenCmd,
+    },
+    /// Visibility regions (0x69) and the scene nodes in each (0x68)
+    Vis {
+        #[command(subcommand)]
+        cmd: visibility::VisCmd,
     },
     /// Survey camera volumes, actors, paths, and natives
     Camera {
@@ -336,6 +342,7 @@ fn main() -> Result<()> {
         Cmd::Sound { cmd } => sound::run(cmd),
         Cmd::Campath { cmd } => campath::run(cmd),
         Cmd::Driven { cmd } => driven::run(cmd),
+        Cmd::Vis { cmd } => visibility::run(cmd),
         Cmd::Camera { cmd } => camera::run(cmd),
         Cmd::Vm { cmd } => vm::run(cmd),
         Cmd::Particle { cmd } => particle::run(cmd),

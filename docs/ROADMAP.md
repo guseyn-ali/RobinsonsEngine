@@ -635,6 +635,8 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
     who jumps the blocks finishes about 10 m ahead, one who climbs them is caught.
   - Checked headless: the whole sand climb, 50 s of standing still (dies twice), Rooms 4 and 5, 18 spots
     by eye, 7 other levels against the old build.
+- **Then a grey slab on the stairs to Lazlo's lab** (owner): the viewer drew every room at once. It now
+  follows the levels' visibility regions (chunks `0x68`/`0x69`, `mtr vis`).
 - **Guesses 🔍:** ambient light, directional scale, which clips are layers, which textures are
   tinted glass (see `docs/formats.md`).
 - **Open:** heads don't turn to follow Wilbur (`FOLLOW`), lights don't flicker, later levels not
