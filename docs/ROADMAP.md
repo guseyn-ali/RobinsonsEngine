@@ -580,7 +580,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - Owner in-window play-test of `a1_robinson`.
 
 ### S3: Story mode, Mission 1 in `a1_robinson` (`mainone`)
-- **Status:** done, pending owner play-test and merge (Claude, branch `ai/S3-a1-mission-one`, off `ai/R5-mission-natives`) · **Size:** L · **Depends:** S2, R5
+- **Status:** done, merged 2026-12-27, full play-test still to do (Claude, branch `ai/S3-a1-mission-one`, off `ai/R5-mission-natives`) · **Size:** L · **Depends:** S2, R5
 - **Touches:** `crates/mtr-vm/src/*`, `crates/mtr-formats/src/varlib.rs`,
   `crates/mtr-viewer/src/{scripts,main,combat,collide,pickups,cutscene,input_script,route}.rs`
 - **Done:** every step of the mission completes headless, in segments that start from flags set by
@@ -630,7 +630,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   vault to `LevelSwitch` (`A1_SubBasement2`). Not played in the window.
 
 ### V1: Visual check of the first six levels
-- **Status:** done, pending owner look and merge (Claude, branch `ai/V1-visual-check`, off `ai/S4-a1-subbasement`) · **Size:** M · **Depends:** S4
+- **Status:** done, merged 2026-12-27 (Claude, branch `ai/V1-visual-check`, off `ai/S4-a1-subbasement`) · **Size:** M · **Depends:** S4
 - **Touches:** `crates/mtr-formats/src/{anim,skeleton}.rs`,
   `crates/mtr-viewer/src/{scene,gpu,play,cast,cutscene,scripts,main}.rs`
 - **Done:** looked at frames from `a1_egypt`, `a1_robinson`, `a1_robinsonhouse_ext`,
@@ -721,7 +721,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   the 141 natives that run through SecuROM, guarded-block cleanup, typed variables.
 
 ### R5: Mission manager natives from `Wilbur.exe`
-- **Status:** done, pending owner merge (Claude, branch `ai/R5-mission-natives`, off `ai/S2-a1-robinson`) · **Size:** M
+- **Status:** done, merged 2026-12-27 (Claude, branch `ai/R5-mission-natives`, off `ai/S2-a1-robinson`) · **Size:** M
 - **Touches:** `crates/mtr-formats/src/tables.rs`, `crates/mtr-vm/src/{game_state,world_host}.rs`, `docs/exe-notes.md`
 - **Done:** read the mission update (`0x428720`), `MissionTaskComplete`, `StartMission`,
   `RestoreMissionStates`, the grant helper and the task layout. The port now follows them:
