@@ -95,6 +95,8 @@ Chunk = 0x40-byte header + data
 | 0x0203 / 0x0210 | ~24 | — | camera paths (`MR_campath`) |
 | 0x0209 | ~25 | 0.9 | per-model key/value properties (`instance_index`, `texture_transform_uvel`: scrolling textures) |
 | 0x0600 / 0x0601 | ~24 | — | world sound emitters? (`fire_loop`) |
+| 0x0098 / 0x0099 / 0x009A | 8 | 3 | ✅ driven-key animation: animated nodes, curves, drivers (below); `0x009B`/`0x009C` (particle and sound events on those drivers) not decoded |
+| 0x0068 / 0x0069 (levels) | 27 | <1 | ✅ visibility regions (below) |
 | `0x0064–0x006D, 0x0084–0x008C` | ≤39 | 2.5 | ✅ particle systems (`data_dx/particles/*.dbl`, below) |
 
 Run `mtr dbl scan <game dir>` for the full table.
@@ -195,13 +197,23 @@ lies inside its object's bounding box.
     - ✅ **Bits 24–31 (`tag >> 24`):** dominant normal axis/sign bucket (`0` = `+Z`, `1` = `+Y`, `2` = `+X`, `4` = `-Z`, `5` = `-Y`, `6` = `-X`), verified against all **142,858 / 142,858** triangles across 27 levels (`1`: 58,476/58,476 have `ny > 0.5`; `5`: 8,076/8,076 have `ny < -0.5`; `0`/`4`: 37,267/37,267 have `|nz| >= |nx|`; `2`/`6`: 39,039/39,039 have `|nx| > |nz|`).
     - ✅ **Bits 16–23 (`(tag >> 16) & 0xFF`):** `SurfType.tbl` index (`0..50` seen across 64 entries): `0` `default` (34,350), `4` `ladder` (8 tris in `a1_sciencefair`), `5` `vaulttrigger` (945 tris, 11 levels), `7` `climbable` (19,080 tris, 15 levels), `10`/`12` `damage1`/`damage3` (102 + 5,047), `16`–`18` `shallowwater`/`deepwater`/`water` (1,445 + 5,868 + 345), `50` `sidlebarrier` (2,659 tris in `a1_robinsonhouse_ext`).
     - 🔍 **Bits 0–15 (`tag & 0xFFFF`):** RGB565 debug/editor colour (`0xFFFF` white, `0x7BEF` grey, `0xF81F` magenta).
-    - **Ladders & traversal markers:** Most ladders are `0x60` scene nodes / `.AP` actors (`Ladder1_1`, `Sand_Ladder`, `FireEscape_Ladder*`, `S_ladderA`, `LADDER`) or `climbable` (`7`) collision rather than tag `4` (`ladder`, only 8 tris in `a1_sciencefair`). Sidle ledges use `sidletrigger.sx` + `SidleBarrier.sx` in `.AP` (`a1_robinson`, `a1_egypt`); pushable props use `propPushPullable=True` in `.AP` (`a1_subbasement`, `pushpull_included=True` in `a1_egypt`). The `ladder` (4) triangles are a chain-link gate panel and two fence-top strips in `a1_sciencefair`, not ladders. 🔍 `climbable` (7) is used by the viewer as the ledge-grab/climb marker: plausible (it sits on ledge walls and tops across 15 levels), not proven; `noledgegrab` (61) and `vaultable` (6) occur nowhere. Of the 11 pushables, only `a1_egypt`'s `PUSHPULL_STATUE` has collision of its own; the `a1_subbasement` vases and `a1_subbasement2` soda packs have none in the level or on their node.
+    - **Ladders & traversal markers:** Most ladders are `0x60` scene nodes / `.AP` actors (`Ladder1_1`, `Sand_Ladder`, `FireEscape_Ladder*`, `S_ladderA`, `LADDER`) or `climbable` (`7`) collision rather than tag `4` (`ladder`, only 8 tris in `a1_sciencefair`). 🔍 What makes them climbable is a vertical `0x203` path named `ladder…` (see Camera paths): none of the 16 stands on tag-`4` collision. Sidle ledges use `sidletrigger.sx` + `SidleBarrier.sx` in `.AP` (`a1_robinson`, `a1_egypt`); pushable props use `propPushPullable=True` in `.AP` (`a1_subbasement`, `pushpull_included=True` in `a1_egypt`). The `ladder` (4) triangles are a chain-link gate panel and two fence-top strips in `a1_sciencefair`, not ladders. 🔍 `climbable` (7) is used by the viewer as the ledge-grab/climb marker: plausible (it sits on ledge walls and tops across 15 levels), not proven; `noledgegrab` (61) and `vaultable` (6) occur nowhere. Of the 11 pushables, only `a1_egypt`'s `PUSHPULL_STATUE` has collision of its own; the `a1_subbasement` vases and `a1_subbasement2` soda packs have none in the level or on their node.
 
 **Placement:** collision is stored directly in level space, with no node transforms. Checked: the
 collision floor is 0.24 below `Start_Position` in `a1_robinson`, and 1.5 cm from a dining chair's
 base. It is much coarser than the visible mesh: stairs are ramps, for example.
 
 Object 0 is the level itself (`a1_egypt`: 7,040 triangles); the others are small separate pieces.
+
+**Collision layers.** Each object's slot (1–31) is a *layer* that scripts switch on and off:
+`collisiontoggle.sx` reads `ai/nLayer` (the slot), `ai/nInitOn` and `ai/strMsgOn`/`ai/strMsgOff`, and
+calls `EnableCollisionLayer(layer)` / `DisableCollisionLayer(layer)` (101 toggles across the
+install; `HoloMiniHamster.sx` also calls them). 🔍 Slot = layer is shown by `a1_egypt`: slot 2 is a
+ring of 12 m invisible walls around Room 1's rotunda (x 11–21), its toggle
+`CollisionTriggerVolume_001` has `nInitOn=0`, and `WalkInTrigger_OnCol2` (active only after
+`EnableSet3`, just past `CP1b`) sends its `OnColl2`. With the layer always on, Wilbur was walled in
+at the foot of the stairs (owner's window test); with it off he walks through to `CP1b`. Layers no
+toggle names stay on (a guess).
 `0x283` holds two bounding boxes covering the collision; `0x281` is not decoded yet. `0x284` is
 the AI navmesh (see the navmesh section below).
 
@@ -223,7 +235,7 @@ Node record (`0xF0` bytes, from offset `0x10`; count at `0x00`, record size `0xF
 | `0x00` | transform (16 × f32) |
 | `0x40` | bounding sphere, level space |
 | `0x50` / `0x5C` | bounding box min / max, level space |
-| `0x68` | flags (`0x80` is *not* "visible": walls and floors lack it) |
+| `0x68` | flags: `0x01` starts hidden, `0x04` glass (`0x80` is *not* "visible": walls and floors lack it) |
 | `0x70` | kind: `0x27` prop parts, `0x2F` / `0x37` / `0x3F` actors and doors, `0x31` most others |
 | `0x7C` | model index (`0xFFFFFFFF` = none) |
 | `0x9C` | offset of extra data after the node table |
@@ -231,6 +243,11 @@ Node record (`0xF0` bytes, from offset `0x10`; count at `0x00`, record size `0xF
 
 **What not to draw:**
 
+- **Nodes with flag `0x01`** (1,716 of 16,577): broken halves of breakable things, forced-hide
+  collision, triggers, effect markers. Scripts show them later; `Wilbur.exe` sets and clears the
+  same bit (`0x422950`). Their collision still counts.
+- **The other act's sky.** The garden and the train room hold two skies, `a1_0`–`a1_17` (bright day)
+  and `a2_0`–`a2_17` (ruined city). The second is shown when `pd:actNumber` is 1 (`0x4228d1`).
 - **Placeholder models:** named after another file (`characters/Frankie_Hi.DBL`,
   `objects/HavocGloveSeal.dbl`), just a unit box or marker, used by spawn points, triggers,
   occluders and sound emitters. The transmogrifier keeps a full embedded copy and *is* drawn.
@@ -296,13 +313,20 @@ Bone (0xF0 bytes)
 0xC8 u8 group               body-part group: 1 root/body, 2 spine, 3 head, 8/9 right leg/foot,
                             10/11 left leg/foot, 14 twist, 23 face, 31 helper bones
 0xC9 u8 index               the bone's own index; in record 0, the bone count
-0xCB u8 percent             NN on "ol <bone>-NN" helper bones (probably a blend weight)
+0x94 f32[3]                 pivot: the bind position (part of the bind matrix)
+0xCA u8 per_axis            1 on "olxyz" helper bones: one share per axis
+0xCB u8[3] percent          share of the followed bone's turn, NN on "ol <bone>-NN"
+0xCE u8 follows             the followed bone, 0 = none
+0xCF u8 follows_too         a second followed bone, taking percent[1]; 0 = none
+0xE8 u8, 0xE9 u8            0xE9 is 1 on "unscale" bones 🔍
 ```
 
 - Parents don't always come before their children (e.g. `Chain2`).
 - Some rigs are flat: the receptionist robot's arm segments are all parented to `main`.
-- Rigs include helper bones: `unscale <bone>` and `ol <bone>-NN`, probably for scale
-  compensation and partial-follow twist.
+- Rigs include helper bones, which no `.mdb` has tracks for. `ol <bone>-NN` turns by NN % of
+  the followed bone's turn away from its bind pose, about its own pivot (`0x4c71d0`); it shapes
+  sleeves, elbows and shoulders. `mtr skel scan` checks that the followed bones exist.
+  `unscale <bone>` probably undoes scaling 🔍 (not implemented).
 
 **Skinning** is rigid, one bone per vertex. A skinned vertex's extra float (always a whole number
 0–15) is a *slot*; the draw's palette turns the slot into a skeleton bone index. The posed vertex is
@@ -342,13 +366,25 @@ are always `11`) is added to the pointer's position + 4.
 
 **Applying keys:** they are offsets from the rest pose. A bone's local rotation is
 `R(key quaternion) × R(rest)`, in the D3D row-vector convention; its translation is
-`rest translation + key translation`. `mtr_formats::anim::pose` implements this. It was confirmed by eye:
+`rest translation + key translation × R(rest)`: keys move a bone along its *own* rest axes, not
+its parent's. That matters wherever the rest rotation is not the identity (lips, jaws and brows,
+which hang from a turned `head`; the limbs of the foreman and MiniSentry). Evidence: the middle
+upper lip (child of `head`) should move with its neighbours (children of `jaw4`); over 7,475
+frames of 46 cutscenes it differs from them by 2.8 mm rms along its own axes, 10.6 mm along the
+parent's (they move 7.3 mm). By eye, Franny's upper lip stays whole, the foreman's legs fit his
+chair, and the pieces of a disassembled couch, lamp and table land on the floor instead of hanging
+in the air. `mtr_formats::anim::pose` implements this. The rotations were confirmed by eye:
 Wilbur's stance stands naturally and his walk and run cycles stride correctly. The transposed
 quaternion, and the reversed multiplication order, both produce broken poses.
 
 **`0x102` action names:** `u32 count, u32 id[count]`, then the names. There is exactly one per
 animation in the same order, so they give the full gameplay names that the truncated animation
 names lose: `WALK`, `RUN`, `LEDGEGRAB`, `CHARGEBALL_THROWC`, `FACE_BLINK_GROUP`…
+
+**Partial clips:** scripts also start clips with tracks for only 1–7 bones (`FOLLOW`, `SHUFFLE`,
+`PROPELLER_SPIN`); full-body clips have 40 or more. The viewer plays them on top of the current clip
+(guess 🔍: a clip counts as partial when it has under a quarter of the playing clip's tracks).
+Alone they leave the character in its bind pose, arms out.
 
 Still open: what the action ids and the two header words after the track count mean, and the
 exact time unit (keys run to ~10 × duration, slightly over in a few clips).
@@ -396,6 +432,10 @@ or after a motion (`AR_801_Stanley`, `_001_WilburAllB`, `lbur_motion_run`; names
 that character's `tracks`. Bone names match the model's skeleton by `anim::bone_key`: lower-case
 and the first 15 characters, because skeleton names (chunk `0x23`) are stored lower-case and cut
 to 15 characters while clip bone names keep their case and run to 16 (`lowereyelid1Righ`).
+The cut leaves about 33 characters with two bones called `lipscornerright`, for the clips'
+`LipsCornerRight1` and `LipsCornerRight2`. The mirrored left bones keep their digit and tell them
+apart (`2` is the outer one ✅, and comes first in the skeletons); where both sides are cut, the
+reader numbers them in skeleton order 🔍.
 With that rule **88.2 %** of a clip's animated bones are found in its model's skeleton (mean over
 90 resolved character tracks, range 31–100 %; 9 tracks at 100 %). Whole-name, case-sensitive
 matching found far fewer (e.g. `ar_001.cut` Wilbur: 64 of 193, vs 156 of 193 now). The rest are
@@ -574,10 +614,76 @@ Unresolved definitions (9 / 387):
 - `a1_subbasement3`: `Particle7` → `spark_trail_blue`, `Particle14` → `spark_trail_blue`
 - `a2_magma_interior`: `FX_Sparks`, `FX_Sparks1`..`FX_Sparks5` → `Motor_Sparks` (6)
 
+## ✅ Driven-key animation — `.dbl` chunks `0x98`, `0x99`, `0x9A`
+
+Reader: `crates/mtr-formats/src/driven.rs` (byte layout in its `//!` header). Viewer:
+`crates/mtr-viewer/src/driven.rs`. `mtr driven scan` parses the whole install with **0 problems**:
+8 levels, 181 drivers, 1,242 animated nodes, 5,964 curves, 108,300 keys.
+
+It is Maya's set-driven keys, exported. A **driver** (`0x9A`) is one number named by a Maya
+attribute path (`|DriverSets_RM003|Set14|Driver_Set14.Fall14`). An **animated node** (`0x98`) names
+a parent and a `0x60` scene node, stores its rest transform (translate, rotate in radians, scale,
+local to the parent) and lists **channels**: target (0 visibility, 1–3 translate, 4–6 rotate,
+7–9 scale), driver index and curve index. A **curve** (`0x99`) is keys of (time = driver value,
+value, in/out tangents). Levels start a driver from `.AP`: `animatedinstancecontrol.sx` calls
+`TriggerAnimatedInstance(reset, immediate)`, and `ai/driver_name` (matched to the attribute name,
+`Fall14`), `ai/driver_duration` (seconds), `ai/driver_start_value`/`ai/driver_end_value` and
+`ai/driver_type` (`oneshot`, `oneshotanddone`, `loop`) say what to play. In `a1_egypt` this drives the
+collapsing pillars, crumbling floors, shattering statues and rumbling rocks.
+
+Over all `.AP` files there are 177 `animatedinstancecontrol.sx` controllers. 153 set
+`ai/driver_start_end_times=True` and give start/end values. The other 24 set it to `False` and give
+no values; the viewer then plays the driver over its curves' whole key range (`a1_sciencefair`
+`HideBooks` 0→1, `a1_subbasement2` grates 0→49). Some name no driver (`a1_subbasement2`
+`FallingGrate_A`, `a1_robinson` `train`): every driver under `ai/instanceName` runs.
+`ai/driver2_enable=True` adds a second driver with the same keys under `ai/driver2_*`
+(`a2_altfuture_warehouse` cranes: the swing goes back to zero, then the platform drops).
+
+| Claim | Status | Evidence |
+|---|---|---|
+| Offset-table layout of all three chunks; 20-byte channels; 28-byte keys | ✅ | every record of all 8 levels ends exactly at the next offset (or its `0xEE` padding); 0 problems |
+| Channel indices point into `0x99` / `0x9A`; node and parent into `0x60` | ✅ | all in range; `a1_egypt` uses all 133 drivers and all 3,835 curves |
+| Local transform is `v · S · Rx · Ry · Rz · T`, then times the parent's level matrix | ✅ | rest pose × parent = the node's own `0x60` matrix for **1,231 / 1,242** records (other rotation orders: fewer). The 11 others mostly have flag bit `0x100` (a pivot? not decoded) |
+| Target 0 is visibility | ✅ | 0/1 step curves; shattered statue pieces go 1 → 0 at the end of their fall |
+| `.AP` `ai/driver_name` = attribute after the last `.` | ✅ | 132 of 140 `a1_egypt` controllers match; the other 8 are `return_to_zero` resets that name only an instance. `Fall22` names two drivers |
+| Curve shape = key flags `& 0xF0`: `0x20` straight line, `0x50` hold, else a 2D Hermite whose tangents bend time as well as value | ✅ | read in `Wilbur.exe` (`0x4e2d80`, `0x4e2ce0`) |
+| A level starts with every driver at 0, not in the `0x98` rest pose | ✅ | exe; in `a1_egypt` the rest pose left the sand room's sheets and slabs in mid-air |
+| `ai/driver_name` counts only among the drivers of `ai/instanceName`'s own pieces | ✅ | `0x4e3b60`; `Controller_Set68Rumble` asks a set-68 piece for `Rumble67`, and nothing happens |
+| `ResetAnimationDrivers` (message, `data` = a group in the driver's path) puts those drivers back to 0 | ✅ | 3 uses in the game; `DriverSets_SandRoom` is 76 drivers |
+| A pillar falls by eye | ✅ | `a1_egypt`, `--send-msg Go_Controller_Set1 --msg-time 9`: `PillarBig9Pcs_1` topples into pieces on the floor |
+| Bit `0x20` on some targets, `layer` 0/1 (summed), the `0x98` flags word, the curve flags word | ❓ | |
+| The `Time` driver (160 `a1_egypt` nodes) | ❓ | no controller names it; the viewer leaves it at 0 (the rest pose) |
+| `ai/driver_start_end_times=False` = play the driver's whole key range | 🔍 | those 24 controllers give no values, and the key ranges fit what the names say (`HideBooks` 0..1, grates 0..49, `DropSign` 1..75). By eye: `FallingGrate_A` swings down flat into a walkway (`--send-msg GO_FallingGrate_A --msg-time 3`) |
+| Driven pieces are solid and their collision moves with them | 🔍 | `a1_egypt` Room 1's breakable tiles (`Room_02BrokFloor*`, `Rm1Flr_BigChunk*`) sit at floor height over holes in `0x280`, with the kill plane `Death_Area1` underneath: the game must collide with the pieces. The viewer uses each animated node's mesh. Checked headless: Wilbur crosses the tiles, and dies when he rides `Rm1Flr_BigChunk7` down. Open: 3 never-animated tiles (`Room_02BrokFloor6`/`15`/`16`) over a hole have no collision yet; `0x281` (not decoded) may say what the game really uses |
+
 ## ❓ Binary formats still to decode
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
 - `.sc`/`.sc7`/`.sct`/`.sdt`. (`.dba`, `.dct` and `.fnt` now have sections.) (`.mdb`, `.var`, `.cut` now have sections above.)
+
+## ✅ Visibility regions: `.dbl` chunks `0x69`, `0x68`
+
+Reader: `crates/mtr-formats/src/visibility.rs` (byte layout in its `//!` header); `mtr vis list` / `scan`:
+27 levels, 422 regions, 17,525 of 24,692 nodes in one, **0 problems**.
+
+A level is cut into named, possibly turned boxes (`VIS_Music`, `VIS_mainFoyer`). `0x69` holds the boxes and,
+for each, the regions seen from it. `0x68` is a tree whose top branches are the regions and whose leaves are
+`0x60` nodes. The last region, `_REST_OF_WORLD_`, is always drawn and sees everything. Nodes outside the
+tree (actors, triggers, markers) have no region. Without this, scenery meant for one room shows in another:
+`a1_robinson`'s `Dinning_facade_view` (in `VIS_backyard`) blocked the stairs to Lazlo's lab.
+
+| Claim | Status | Evidence |
+|---|---|---|
+| Layout; one branch per region; no node twice; no region lists itself | ✅ | every level; turned boxes fill their level-space bounds within 5 cm |
+| Regions are picked by the camera's position, and overlapping boxes add up | 🔍 | not read in the exe. With it on, 68 of 74 sampled views in 10 levels are unchanged; the others lose only misplaced scenery |
+| A node a script has moved is drawn from everywhere | 🔍 | our own safety rule |
+| Record flags `0x20000000`, `0x40000000`, `0x2000000` | ❓ | |
+
+## Split nodes (`(Vis …)`)
+
+The exporter cuts a mesh at visibility-zone borders: several `0x60` nodes share one name and position,
+and their model names differ only in `(Vis …)`. A script that hides, moves or fades the name means all of
+them ✅ (`a1_egypt` sand sheets: moving only the first left the others floating).
 
 ## Level characters (viewer, `crates/mtr-viewer/src/cast.rs`)
 
@@ -617,11 +723,21 @@ cover them yet.
   render triangles to the collision world, turning their normals to face up, so the player
   bumps into furniture and can stand on it. (`0x284` chunks are the AI navmesh, not prop
   shapes; see the navmesh section.)
+- **Objects with settings** ✅ (`Wilbur.exe` `0x5add25`). An `.AP` object stops the player unless it has
+  `collideWithPlayers=False` (1,259 do); a missing key means yes. This, not the node kind, makes doors,
+  lifts and moving platforms solid: about 800 objects of class `compactor` / `compActor` with a mesh of
+  their own. 32 kind `0x27` nodes (food, gears, a train) are switched off by it. Sibling keys:
+  `collideWithActors`, `collideWithWeapons`, `collideWithCamera`, `collideWithTerrain`,
+  `collideTransparent` (not used by the viewer yet).
 - **Glass.** Node flag `0x04` marks windows, glass and reflection shells (`dr_window1`,
   `N_Foyer_glass`, `teletube_reflect*`). Their texture is often plain black (`black.tga`), and
   their vertex alpha is 0xFF. Drawing them additively makes them see-through, which matches the
   black texture: black means nothing is reflected. The dining room window then shows the
-  garden outside.
+  garden outside. The game adds `source × alpha` (`0x5653c3`), so light shafts fade out at their
+  edges.
+- **Tinted glass.** Windows without flag `0x04` have a texture that is half transparent all over.
+  They are blended; cut-outs such as leaves are only so along their edges (guess 🔍: over half of
+  the pixels).
 - **Decals.** Shadow decals (`shadow_diningtable`, `dimitri_shadow*`) also use `black.tga`. Their
   vertex alpha runs from 0 to 0x7C, so they are blended by texture alpha × vertex alpha. Any level
   draw with vertex alpha below 1 is treated this way, without writing depth.
@@ -644,8 +760,11 @@ a2_oldtown2, a3_industries) have only `LightBloom.var`. The syntax is
   - Linear fog runs from `fogNear` to `fogFar` (metres) towards `fogColorR/G/B`. `fogDensity`
     is always 1 in the files, which suggests linear rather than exponential fog.
   - `baseFOV` is the field of view (65 in every level). The viewer uses it as the vertical angle.
-  - `clipNear`/`clipFar`, `fadeSpan`, `defaultShutdownDistance`, `deathPlaneY` and
-    `fallToDeathDistance` are not used yet. `clipFar` (75) is shorter than `fogFar`, so the game
+  - `fallToDeathDistance` (8 in most levels, 12 in `a2_magma_interior`, 200 in
+    `a1_robinson_storage`) is the drop the viewer's edge guard won't let Wilbur walk off
+    (the exe's `GetFallToDeathDistance` reads a per-level global).
+  - `clipNear`/`clipFar`, `fadeSpan`, `defaultShutdownDistance` and `deathPlaneY` are not
+    used yet. `clipFar` (75) is shorter than `fogFar`, so the game
     presumably streams or fades distant geometry.
 - **Scene node flag `0x200`** marks the sky dome and far backdrops (`skydome_*`,
   `city_facade*`). The viewer leaves them out of the fog.
@@ -746,9 +865,16 @@ Header: `u16 count`, `u16 version` (`9` in every shipped file), followed by `cou
 | `0x38` | `f32[3]` | `direction` | Unit vector (`(0, 0, 1)` when unused) |
 | `0x44` | `f32[6]` | `reserved_44` | All `0.0` in all 162 records |
 | `0x5C` | `u32` | `kind` | `0` = point, `4` = directional, `5` = ambient |
-| `0x60` | `f32[9]` | `params` | `+0x68` typically `0.1`; `+0x70`/`+0x74` = `1.0`; `+0x78`/`+0x7C` non-zero only on point lights |
+| `0x60` | `f32[9]` | `params` | `+0x68` attenuation, `+0x70` intensity now, `+0x74` base intensity, `+0x78` intensity noise, `+0x7C` probably noise speed ❓ |
 | `0x84` | `u32` | `flags_84` | `0x70` in all 162 records |
 | `0x88` | `char[72]` | `name` | NUL-terminated ASCII name, NUL-padded |
+
+**Use.** Geometry without baked vertex colours is lit by these, from `Wilbur.exe`'s converter
+(`0x5659a0`) and vertex shader (`0x6fcc08`):
+`ambient + Σ colour × intensity × sat(N·L)`, a point light divided by `0.33 × [+0x68] × distance²`.
+`direction` points towards the light. Checked by eye in the first six levels.
+Guesses 🔍: ambient is the same from sky and ground, and the global scale on directional
+lights (`0x72536c`) is 1. Flicker is not implemented.
 
 ### Locators (`0x201`)
 
@@ -761,7 +887,7 @@ Header: `u16 count`, `u16 version` (`1` in every shipped file), followed by `cou
 
 **Still open:**
 * Why `0x200` stores duplicate `color2`/`position2` slots, and what `reserved_44` and `flags_84` (`0x70`) represent.
-* Exact meaning of the `params` floats at `0x60..0x84` (likely attenuation/range/intensity parameters, especially `+0x68`, `+0x78`, `+0x7C` on point lights).
+* The other `params` floats, and whether `+0x7C` is the noise speed.
 
 ## ✅ Per-model properties — `.dbl` chunk `0x209`
 
@@ -818,6 +944,8 @@ Evidence (`mtr sx scan` across all 247 `.sx` files):
 
 ### Tables `0x4C` (variables) and `0x54` (native imports)
 * **`0x4C` (`table_4c_count × 12 B`):** `u32 name_ptr` (self-relative), `u16 kind`, `u16 array_len`, `i32 scope`.
+  Arrays are flat: element `i` of variable `w` is slot `w + i` (exe `0x57f975`), and `array_len` counts
+  down over the array's consecutive entries ✅.
 * **`0x54` (`table_54_count × 16 B`):** `u32 name_ptr` (self-relative), `u32 name_hash`, `u32 reserved` (`0` in all 7,302 records), `i32 stack_delta` (`pushes - pops`, or `0x1000` for the 4 variadic natives `sprintf`, `BufferSize`, `PackBuffer`, `UnpackBuffer`, which pop `argc + 1` and push `1`).
 
 ### Line/debug table (`0x44`) finding
@@ -1009,6 +1137,7 @@ Surveyed across all 27 levels via `mtr camera survey`:
   curve from the start at `path_speed` m/s and finishes `path_end_delay` s after the end.
   ❓ How `path_accel` / `path_decel` shape the speed (ignored for now).
 - **Path references:** **243 / 317** `0x203`/`0x210` paths are referenced by name in `.AP` parameters (e.g. `ai/path_name`, `st1/path_name`, `st1/orien_path`).
+- 🔍 **Ladder paths:** **16** paths in 9 levels have names starting `ladder` (any case: `Ladder_room2`, `ladder_1`, `ladder_PipeClimbA_NoFlAsrt1`, …). Every one runs straight up (horizontal drift ≤ 0.02 m over 3.5–15 m) along the middle of a ladder model (`a1_egypt` `Ladder_room2`: x 160.82, z -128.96, y 1.31 → 6.47, inside `Sand_Ladder`'s box). None is named in any `.AP` and **0 / 16** stand on `SurfType` `ladder` collision, so the engine must find ladders by this name. The viewer climbs them (S1); checked in `a1_egypt` only. How the original picks which side Wilbur faces is unknown: the viewer uses the wall the ladder leans on, else the side he comes from.
 - **Camera & path natives:** **63+** distinct `Camera*`/`Cam*`/`Path*` natives in `.sx` scripts, including `SetMainCameraByName` (6 calls, `delta=-2`), `SetGeneralCamPositionAndTarget` (4 calls, `delta=-8`), `CameraSetBossCamTarget` / `CameraSetBossCamSourceDistance` (2 calls each, `delta=-2`), `CameraGetPosition` / `CameraGetFacingVector` (`delta=+3`), `CameraShake` (`delta=-6`), `CameraShakeSimple` (`delta=-3`), `SetPathCamTarget` / `SetPathCamProperties`, `Path_GetPathByName`, `Path_Length`, `Path_PointFromT`, `Path_PointFromDistance`, `Path_NearestDistance`, `Path_TangentFromT`, and `PathFollower_*`.
 
 ---
@@ -1030,6 +1159,22 @@ Decoded in `crates/mtr-formats/src/tables.rs` and verified across the whole inst
 | `data/playerdb.txt`, `data/trackdb.txt` | Text configs | — | Not used by the port; `trackdb.txt` is a leftover track list. Whether the game reads `playerdb.txt` is ❓ |
 
 * **Cross-reference (`mtr tables scan`):** `.AP` `inventoryName` resolves **0/11** against `inventoryInfo.sca` because `.AP` scripts use free-form progression tokens (`TP_wroom`, `TP_diningroom`, `TP_yard`, `*doorkey`, `skeleton_alloy`, etc.) rather than UI inventory definitions; `.sx` string tables match `inv=42`, `mission=13` table entries.
+* **`*.MISSION` task keys (S2):** the 77 task sections across 6 files use `owner`, `reportto`,
+  `requireditem` and `sayext` (77 each), `levelname` (64), `requireditemtocomplete` (61) with
+  `requireditemcount` (56), flags `inventoryupdate` (60) and `talkto` (22), `cutscene` (47),
+  `endcutscene` (34) and `earneditemaftertalk` (17). Item lists are comma-separated, and a count
+  lines up with the item at the same position. The exe's parser also reads
+  `side`, `missionitem`, `donttalkto`, `missionrequired`, `complete`, `graphic` and `avi`. How
+  the engine uses the tasks is read from `Wilbur.exe` (`docs/exe-notes.md` § R5): a sub task
+  starts when its `requireditem` is held. An `inventoryupdate` task completes when every
+  `requireditemtocomplete` is held; it then grants `earneditem` once, plays `endcutscene` and
+  broadcasts `<name>_go`. `talkto` tasks complete through the NPC talk code, which is behind
+  SecuROM (🔍 in the port). `levelname`, `sayext`, `missionx/y/z` and `encourage`/`greeting`
+  are parsed or kept but not used yet.
+* **`transmogrifierInfo.sca` costs:** all 44 blueprints have `metal`, `synth`, `org`, `rare`; 2
+  also have `item1`, 1 has `item2`. Reading `metal`/`synth`/`org` as costs in the
+  `metallic`/`synthetic`/`organic` pickups is 🔍 (it matches the Mission 0 "gather 10/10/10"
+  task). How `rare` is spent is ❓.
 * **`.sx` switch tables (`table_60`):** `0x002A` (`switch`) indexes into `table_60` (`align_up(s60, 4)`), stored as `(count, default_word)` followed by `count` `(case_val, target_word)` pairs. Checked (K7) on all **365** `0x2A` sites in **85** scripts: 2,372 cases, every target word inside the switch's own function, every record used exactly once, 0 bad. `default_word = 0xFFFF_FFFF` means no default (fall through to the next instruction, which the compiler makes a `jmp` past the case bodies). Case bodies come *before* the switch; the pattern is `cases…; load value; switch #n; jmp end`.
 
 ## ✅ Localisation — `data/lang/*.dct` (`DICT`) and `*.chars`
@@ -1145,6 +1290,7 @@ Reader: `crates/mtr-formats/src/varlib.rs`; CLI: `mtr varlib list|scan`. Checked
 - 🔍 **Tag & value types (`tag & 0x0FFF` = key index into key table; `tag >> 12` = value type):**
   - `0` → `u8` (1,754 fields: bools/small ints), `1` → `i16` (129 fields), `3` → `f32` (406 fields), `4` → NUL-terminated string (1,545 fields), `6` → `[u8; 3]` RGB (115 fields), `7` → `[u8; 4]` RGBA (62 fields), `8` → `[f32; 3]` Vec3 (16 fields).
 - ✅ **Key table (`0x8322..0x931A`):** 319 NUL-terminated ASCII/Latin-1 key names (`0..318`).
+- **Projectile `widget` records (S3):** `launchSpeed` is a vector whose third part is the forward speed, `lifetime` is in seconds, and `inAirModel` names a model in `data_dx/weapons/`. Read by the port; checked in play only on the meatball cannons 🔍.
 
 ## ✅ Navigation mesh — chunk `0x0284` (E24 K2)
 

@@ -356,7 +356,7 @@ still open.
 | `AnimFrame(layer)` | `ftol(layer.time × 30 + 0.5)`, i.e. 30 fps rounded to the nearest frame. Layers are `0x108` bytes apart, time at `+0x1fc`. |
 | `AipGetAtLeastOneStimulis()` | `AiPerception` (by name, `0x54a300`): 1 if one of the two stimulus times (`+0x12c`/`+0x130`) is set and perception is not deactivated (`+0x204`). See below. |
 
-### AiBodyControl ✅ (except the part of `AibTurnToPoint` behind SecuROM)
+### AiBodyControl ✅
 
 Component `"AiBodyControl"` (factory `0x549320`, `0x84` bytes, vtable `0x6c57a8`). Init
 (`0x5491c0`) caches the movement interface (`+0x10`), another interface (`+0x14`) and the
@@ -366,7 +366,7 @@ speed, param) and sets the auto flag `+0x1d`.
 
 | Native | Handler | What it does |
 |---|---|---|
-| `AibTurnToPoint(p)` | `0x5494b0(p, 0, 0, 0)` | Partly SecuROM (`jmpl *0xf871b0`); the readable end calls `0x5492b0`: unless `p` has the actor's own x/z, face `p` through the controller at full turn input (max turn speed). |
+| `AibTurnToPoint(p)` | `0x5494b0(p, 0, 0, 0)` | Channel 0: store target, mode 1, head-look at `p` (`0x549240`), then face `p` at full turn input (`0x5492b0`). The SecuROM part is only a stolen block. |
 | `AibTurnAtSpeed(v)` | `0x549590(v, 0, 0)` | Channel 0 mode 3. If max turn < `|v|`, saves it at `+0x80` and raises it to `|v|`. Sets the turn input to `v` (slot 7): **a continuous spin at v rad/s** until stopped. |
 | `AibStopTurning()` | `0x549130(0)` | Zeroes every controller input (slot 14), channel 0 mode 0. The saved max turn is not restored here. |
 
@@ -609,11 +609,11 @@ Wilbur's ground movement is split across four components plus `data/avatars/wilb
 ### 5. Action / animation layer ✅
 
 - **`StartAction` (`0x55ef40`) / `EndAction` (`0x55efa0`):** call `ActionHandler` (`0x5ee150`, vtable `0x6d1780`: `0x5eebe0` / `0x5eeca0`). `ActionHandler` only manages action-group priority, overrides (`GroupOverrides`), and blocking—it does **not** select or blend animation clips.
-- **Clip selection & blending:** done by `StartMotion(name, layer, interp_frames)` (`0x6762a0`, `3/0` → `0x5b2b20`) and `StartMotionByIndex(idx, layer, interp_frames)` (`0x676d30`, `3/0` → `0x5b0a10`), where `interp_frames` is blend duration in 30 fps frames.
+- **Clip selection & blending:** done by `StartMotion(name, layer, interp_frames)` (`0x6762a0`, `3/0` → `0x5b2b20`) and `StartMotionByIndex(idx, layer, interp_frames)` (`0x676d30`, `3/0` → `0x5b0a10`), where `interp_frames` is blend duration in 30 fps frames. The third argument also carries flag bits: bit 6 (`0x40`) loops the clip and bit 2 (`0x4`) plays it once and then blends out over 1/6 s.
 - **`MotionEnded(layer)` (`0x676e70` → `0x4d3010`):**
   - Returns `1` if `layer+0x18` (active clip) is null.
-  - Returns `0` if `layer.flags & 0x02` (paused, with `layer+0x04 > 0`) or `layer.flags & 0x0800` (looping).
-  - Otherwise computes `duration = frame_count / 30.0` (plus `1/30` if `layer.flags & 0x2000`), and returns `1` when `time >= duration` (forward, `rate >= 0`) or `time <= 0.0` (reverse, `rate < 0`).
+  - Returns `0` if `layer.flags & 0x02` (delayed switch, with `layer+0x04 > 0`) or `layer.flags & 0x0800` (time set from outside; not looping, which is bit 6 `0x40`).
+  - Otherwise computes `duration = frame_count / 30.0` (plus `1/30` if `layer.flags & 0x2000`), and returns `1` when `time > duration` (strict; forward, `rate >= 0`) or `time <= 0.0` (reverse, `rate < 0`). Checked in emulation. A looping (bit 6) clip wraps in the same update, so scripts never see it end.
 
 ### 6. File loaders ✅/🔍
 
@@ -684,3 +684,169 @@ Wilbur's ground movement is split across four components plus `data/avatars/wilb
     its reactions and the hoplight fight shift in time. Hits on Wilbur are 2 vs 1 and 5 vs 5,
     with the same respawn.
   - a1_robinson screenshot checked by eye: the closer, lower camera.
+
+## R5: Mission manager natives
+
+Read from the game code in `.text`. Five helpers jump through pointers into SecuROM's sections
+(`jmp *0xf…`) and were **not** read: AddTask `0x424f10`, task start `0x426910`, `0x427210`
+(probably "tell the parent task"), the `CEncounter` mission-state getter `0x42f040`, and the
+periodic entry `0x428ba0`. Two short spans of moved code inside the functions below
+(`0x4c6976`, `0x4971dc`) were treated the same way. Their effect is inferred from the code
+around them and marked 🔍.
+
+**Manager** (global `0x71b794`): `+0x9c` = current mission file (-1 = none), `+0xb8` = list of
+files, `+0xa8` = restoring flag, `+0xb4` = "first update done". **File:** tasks at `+0x730`,
+count at `+0x734`, 0x100 bytes per task.
+
+**Task fields** (named from their readers and the a1_robinson data):
+
+| Offset | Meaning | Evidence |
+|---|---|---|
+| `+0x0c` | `requireditem` | update reads it as the start condition |
+| `+0x10` / `+0x9c..` | `requireditemtocomplete` list / its counts (12 slots) | update and restore |
+| `+0x1c` | `earneditem` | granted on completion; `pd:ingredientfound` test |
+| `+0x20` | second granted item, 🔍 `earneditemaftertalk` | granted by `MissionTaskComplete` |
+| `+0x30` | `cutscene` | compared with `cutscene/lz_001.cut` (Lazlo's talk task) |
+| `+0x34` | `endcutscene` | played by the update; `mainzero` has `endcutscene=fy_004` and no script plays it |
+| `+0x5c` | parent task index | restore and update |
+| `+0x60` | `submissions` | `StartMission` only starts mains with `+0x60 ≠ 0` |
+| `+0x64` | type: 1 `main`, 2 `sub`, 3 `side` | the parser stores 1/2/3; readers compare them |
+| `+0x68` | state: 0 not started, 1 active, 13 done | written by complete / restore |
+| `+0x6c` | "show HUD message" for grants | passed to the grant helper |
+| `+0x70` | 🔍 `talkto`: blocks completion by items | update skips tasks with it set |
+| `+0x94` | 🔍 `inventoryupdate`: allows completion by items | update requires it |
+| `+0xcc` / `+0xd0` | HUD suppression while restoring / first update | |
+
+**Grant helper `0x4267c0(item, value, show)`:** a `pd:` item is set to `value` only if it is
+0; any other item is added only if none is held. A `HUDMissionMessage` (type 6) follows.
+
+**Update `0x428720`** (the manager tick runs it after 10 frames, then every 0.5 s 🔍). For each
+task not yet done:
+- **State 0:** a `sub` starts once its `requireditem` is held (or straight away if it has none).
+- **State 1:** the task completes when it has `+0x94`, all `requireditemtocomplete` items
+  are held, and `+0x70` is clear. It then:
+  - goes to state 13;
+  - grants `earneditem`;
+  - plays `endcutscene` if set;
+  - broadcasts `"<6 chars after cutscene\>_go"` (e.g. `fy_004_go`);
+  - if the earned item is `pd:ingredientfound`, also broadcasts `SwitchLevel
+    a2_altfuture_warehouse2`.
+
+**`MissionTaskComplete` `0x4293c0`:** takes the first task in file order with state 1 that is a
+`sub` or `side` task, or a `main` task with `submissions=0`. If there is none, it clears
+`0x71b780` and returns. Otherwise:
+1. The task goes to state 13, with `HUDMissionMessage` type 2 for a main or 5 for a sub.
+2. It grants `+0x1c` and `+0x20`.
+3. It runs these hard-coded steps, in order:
+   - `pd:zumzatStart > 0`: give the `chargeglove1` weapon (alt `chargeglove1alt`) unless held.
+   - `pd:getgloveStart == 1` and no `chargeglove1`: broadcast `chargeballglove_go`.
+   - The task's `cutscene` is `lz_001`: add 10 each of `organic`, `synthetic` and `metallic`.
+   - The task's `endcutscene` is `bl_002`: set `pd:auntbillyLeave = 1` (no a1 task has it;
+     the trainroom script sets the flag itself).
+   - Holding `bprint:housekey`: add organic 2, synthetic 10, metallic 8, and give
+     `disassembler1` (alt `disass1alt`) unless held.
+   - The inventory reports `pd:gathered10`: remove all organic, synthetic and metallic, and
+     give `scannerSweep` (alt `scannerPing`) unless held. 🔍 Whether the inventory ever holds
+     `pd:` items is unread.
+
+Only `a2_altfuture_warehouse3.sx`, `a2_sciencefair.sx` and `a2_sf_sewer.sx` call it, in
+`StartMissions` functions that set a run of `pd:` flags. The native is the method's only
+caller in `.text`. How talking to an NPC completes a `talkto` task is behind SecuROM
+(`CEncounter`).
+
+**`StartMission` `0x427150`:** the first `main` task with `submissions ≠ 0` and state 0 is
+started (`0x426910(1)`, behind SecuROM); one already at state 1 stops the search.
+`a1_robinson.sx` `Init` calls it while `pd:repairdoorstart == 0`.
+
+**`RestoreMissionStates` `0x427eb0`:**
+1. Sets `+0xa8`, then sets every task and parent task to state 0.
+2. For each task, recomputes its state from the items held: a task whose `+0x1c` or `+0x20` is
+   held is set to state 13, and its grants are re-applied.
+3. Restarts subs and mains whose `requireditem` is held.
+4. Clears `+0xcc`.
+
+Eleven sub-level scripts call it from `Init`/`Main`.
+
+**`GetMissionState(actor)` `0x41dd30`:** reads the actor's `CEncounter` component, then calls
+the protected getter. The only script use is `encounterNPC.sx` (Gaston): `== 1` broadcasts
+`cannonroom_go`, so 1 = active 🔍.
+
+**Applied in the port (branch `ai/R5-mission-natives`):**
+- Grants are add-once.
+- Item completion needs `inventoryupdate`, plays only `endcutscene`, and sends `<name>_go` and
+  the `ingredientfound` level switch.
+- `MissionTaskComplete` is real, including the hard-coded steps.
+- `StartMission` and `RestoreMissionStates` only re-check completion: the port has no stored
+  task states and works "started" and "done" out from held items, which matches what restore
+  rebuilds. 🔍 The update runs whenever a flag or item changes, not every 0.5 s.
+
+## S3: What Mission 1 needed (`a1_robinson`)
+
+Read from game code only, for branch `ai/S3-a1-mission-one`. ✅ = read in the code.
+
+**Messages** ✅
+- `0x59df40(name, value, target, sender)` messages one actor; `0x59de60(name, value, sender)`
+  messages everyone.
+- `ActorStartCutScene` (`0x527f84`) / `ActorEndCutScene` (`0x52b64b`): to each actor a cutscene
+  drives. `SweepScanned` (`0x486c8f`): to the target when a scan sweep ends. `ActorsCollided`
+  (`0x5ca7c3`): to both actors that touch.
+- `ActorDied` (`0x5b1720`) and `ManDown` (`0x5b2814`, `0x5d4e2a`) go to everyone, sent by the
+  dead actor; `spawner.sx` checks `sender == self`.
+- `TeleportComplete` (`0x5d9c2a`, `0x5d9c4a`): to the teleported actor and the requester.
+- `actorActivate` / `actorDeactivate` commands (`0x5b42e4`, `0x5b4341`) only send `Activate` /
+  `Deactivate` to their target.
+
+**Tutorial pages** ✅ (names `0x42e346`, page table `0x42ec5a`): closing the last one broadcasts
+`LevelDodgeTutorialDone` (`dodgeleft`), `TutorialDone` (`chargeball`, `hamsterball`),
+`QuickSwapTutorialDone` (`quickswap`) or `PismoTutorialDone` (`pizmodig2`).
+
+**Gaston's cannon challenge** ✅ (`0x42fe92`–`0x42fea4`, sent at `0x4307e6`): after a talk whose
+task has `pd:cannonstart`, everyone gets `cannonchallenge_go`. A task in state 13 skips only the
+cutscene, so talking to him again is how the player retries. The level's `cannon_temptrigger`
+sends the same message but can't be reached on foot.
+
+**Movement natives** ✅
+- `MoveRel` (`0x55feb0`) and the `moveRel` command (`0x5b4fd3`) turn the offset by the actor's own
+  matrix. `RotateTo*` / `RotateRel*` (`0x5609c0`–`0x560e20`) take radians and the shortest way;
+  the `rotRel` command takes degrees (`0x5b5384`).
+- `VelocityController` (`0x5edb50`): default gravity −22 (`0x547216`).
+- `ActorSetPositiveInclude` (`0x5beb20`): which categories may touch an actor.
+- `overrideOBB` (`0x5b63ea`, applied `0x5b7750`): type 1 multiplies the box, others replace it per
+  axis. 🔍 Sizes are taken as full extents.
+
+**Levels** ✅: `GetCurrentWorldID` `0x538f70`, `IsWorldName` `0x53b100`; `main` / `mainlevel` mean
+`MainLevelID`, `previous` / `previouslevel` the last level (`0x525b67`–`0x525c39`).
+
+**Magnet** ✅ (constructor `0x5ef2d0`, enter `0x5ef340`, pull `0x5ef4d0`): a magnetic pickup within
+15 m (`0x48e3ff`) of Wilbur reaches him in 3 s plus up to a quarter at random. 🔍 The port
+ignores walls.
+
+**Climb and jump surfaces** ✅: a walk-in climb (`0x43b0c0`–`0x43b142`) needs surface `climbable` or
+an actor with `propClimbable`, which confirms the port's E9a rule. The jump scan (`0x443990`) skips
+`nojump` and reaches 6.2 m (`0x443e69`). Applied in part: Space now climbs onto a ledge of any
+surface but `nojump` (up to 2.5 m) when there is nothing else to jump to; 🔍 the scan's exact
+height limits are not read. **Not applied:** the port still jumps up to 7 m and
+doesn't read `propClimbable` (53 actors in 11 levels, some in `a1_subbasement`).
+
+## V1: Visual check
+
+**Wilbur's gear** ✅ (`0x4220d0`): his model holds all of it, and eight bones start hidden:
+`disassembler`, `chargeglove`, `backpack!1`, `straps`, `glovewrist`, `shield`, `havocgloveleft`,
+`havocgloveright` (show/hide `0x4c6aa0`). Owning `scannerSweep` shows `backpack!1` and `straps`
+(`0x42216d`). The havoc gloves show only while in use (`0x48a885`). Other gadgets name their parts in
+`weapons.lib` (`model0_actorBone0/1`, `model0_name`, `model0_attachBone`; read at `0x4383c3`).
+
+**Drawing** ✅: blend modes are set at `0x565250` (additive is source alpha + one, `0x5653c3`).
+Helper bones: `0x4c71d0`. Light records to D3D lights: `0x5659a0`. Vertex shaders `0x6fcc08`,
+`0x6fbe58`, `0x6fd450`; pixel shaders `0x6c75b8`, `0x6c7600`. Act skies: `0x4228a1`–`0x42296a`.
+
+**Dying and checkpoints** ✅ (`0x5bc130`, `0x5bc460`, `0x5bc930`): each object's `cpName` decides: missing or
+`neverReset` keeps it, `alwaysReset` puts it back, a checkpoint name puts it back until that checkpoint
+is finished. Then `CheckpointResetComplete` goes out, and once Wilbur stands again `FinishedRespawn`
+(`0x5461d3`, from the avatar), which `a1_egypt`'s eight `R5_ResetAnimatedControl` controllers wait for.
+`ai/respawnHeading` is in degrees (`0x5b470f`).
+
+**Commands** ✅ (`0x5b40c0`, `0x5b4221`): `commandDelay` holds back only its own command; sub-commands start at
+once and count their own delays.
+
+**`InstanceSetAlpha`** ✅ (`0x6774c0`) fades a scene node (draw state `+0x74`).

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::commands::{self, CmdTarget, Command, EventBlock, Interactable};
 use crate::game_state::GameState;
@@ -65,9 +65,19 @@ pub struct ActorState {
     /// When the motion started by the last `StartAction` / `StartMotion` ends (`MotionEnded`).
     /// `None` until the script starts one: `MotionEnded` then reports "ended".
     pub motion_ends_at: Option<f32>,
-    /// `ActorSetVelocity` / `ActorGetVelocity` (Wilbur.exe `actor+0x94`). Stored only: the
-    /// exe's integrator for this field is unknown, so it doesn't move the actor.
+    /// The motion each channel (`MotionEnded`'s layer, see [`motion_channel`]) was last
+    /// started with by `StartMotion`. Channel 0 falls back to [`Self::motion_ends_at`] after
+    /// `StartAction`.
+    pub channel_motions: BTreeMap<u32, ChannelMotion>,
+    /// `ActorSetVelocity` / `ActorGetVelocity` (Wilbur.exe `actor+0x94`). The viewer moves the
+    /// actor by it (see [`ActorState::velocity_controller`]).
     pub script_vel: [f32; 3],
+    /// `VelocityController` is attached and active: it adds gravity while the actor is off the
+    /// ground and moves it by `script_vel` (`0x5edb50`).
+    pub velocity_controller: bool,
+    /// `GroundFollower` is attached and active: landing zeroes the vertical velocity and sets
+    /// the `onGround` property (`0x5eaea0`).
+    pub ground_follower: bool,
     /// `ActorScale` / `ActorGetScale` (Wilbur.exe `actor+0xb8`). Stored only; not rendered.
     pub scale: [f32; 3],
     /// `AiCbTargets` component (`AicbtAddTarget` / `AicbtRemoveTarget` / `AicbtReset`):
@@ -78,6 +88,52 @@ pub struct ActorState {
     pub hover_points: Vec<([f32; 3], f32)>,
     /// Hover point selected by `SniperAntMoveToId`.
     pub hover_index: i32,
+    /// Bounding-box change from an `overrideOBB` command.
+    pub obb_override: Option<ObbOverride>,
+}
+
+/// `overrideOBB` `.AP` command: per-axis box size (replaced, or multiplied) and box centre.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ObbOverride {
+    pub multiply: bool,
+    pub size: [Option<f32>; 3],
+    /// Centre relative to the actor.
+    pub center: Option<[f32; 3]>,
+}
+
+/// Guessed: where AI shots leave an actor, above its feet. The meatball cannon's `gun` bone is
+/// 0.614 m up.
+const AI_MUZZLE_HEIGHT: f32 = 0.6;
+
+/// What Wilbur.exe broadcasts once the player closes the last help page of a `Tutorial`
+/// (names at 0x42e346, pages at 0x42ec5a). The port shows no help pages, so they count as read
+/// at once; `a1_robinson.sx` only starts the cannon challenge on `LevelDodgeTutorialDone`.
+fn tutorial_done_message(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "dodgeleft" => Some("LevelDodgeTutorialDone"),
+        "chargeball" | "hamsterball" => Some("TutorialDone"),
+        "quickswap" => Some("QuickSwapTutorialDone"),
+        "pizmodig2" => Some("PismoTutorialDone"),
+        _ => None,
+    }
+}
+
+impl ObbOverride {
+    /// Applies the change to a box given relative to the actor.
+    pub fn apply(&self, min: [f32; 3], max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let (mut lo, mut hi) = (min, max);
+        for i in 0..3 {
+            let old = max[i] - min[i];
+            let size = match self.size[i] {
+                Some(v) if self.multiply => old * v,
+                Some(v) => v,
+                None => old,
+            };
+            let c = self.center.map_or((min[i] + max[i]) * 0.5, |c| c[i]);
+            (lo[i], hi[i]) = (c - size * 0.5, c + size * 0.5);
+        }
+        (lo, hi)
+    }
 }
 
 /// Stand-in for the game's action layer. In the game an action runs in the actor's
@@ -100,6 +156,71 @@ pub const AOE_FALLBACK_DAMAGE: f32 = 20.0;
 
 /// How long an action with no known clip stays in progress, in seconds. Guess.
 pub const DEFAULT_ACTION_SECONDS: f32 = 0.5;
+
+/// Bits of `StartMotion`'s flag word (third argument) that the per-frame motion update acts on
+/// (Wilbur.exe `0x4d2ae0` -> `0xf9a640`, `0x4d2ef0`, `0x4d3010`, `0x4d2fd0`).
+pub mod motion_flags {
+    /// Bit 2: at the end of the clip, fire its events and blend the channel out over 1/6 s.
+    pub const ONCE: u32 = 0x4;
+    /// Bit 6: at the end of the clip, wrap the time by one clip length (loop).
+    pub const LOOP: u32 = 0x40;
+    /// Bit 11: the time is not advanced (set from outside); `MotionEnded` stays 0.
+    pub const TIME_SET: u32 = 0x800;
+    /// Bit 13: hold at the end; the clip only counts as ended 1/30 s after its length.
+    pub const HOLD: u32 = 0x2000;
+    /// Blend-out time of [`ONCE`] (the `0x3e2aaaab` passed to `0x4d2a30`).
+    pub const BLEND_OUT_SECONDS: f32 = 1.0 / 6.0;
+}
+
+/// A motion started on one channel by `StartMotion`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelMotion {
+    pub start: f32,
+    pub flags: u32,
+    /// Clip length in seconds, once the viewer knows it (`DEFAULT_ACTION_SECONDS` until then).
+    pub length: Option<f32>,
+}
+
+impl ChannelMotion {
+    /// When it counts as ended (`f32::INFINITY` for never); see [`motion_end_time`].
+    pub fn end(&self) -> f32 {
+        let length = self.length.unwrap_or(DEFAULT_ACTION_SECONDS);
+        motion_end_time(self.start, length, self.flags).unwrap_or(f32::INFINITY)
+    }
+}
+
+/// Channel (layer) a `StartMotion` flag word selects: Wilbur.exe `0x4d2db0` -> `0x40e030`,
+/// an exact match on `flags & 0x1f830100` (two channel bits together select channel 0).
+pub fn motion_channel(flags: u32) -> u32 {
+    match flags & 0x1f83_0100 {
+        0x100 => 1,
+        0x1_0000 => 2,
+        0x2_0000 => 3,
+        0x80_0000 => 4,
+        0x100_0000 => 5,
+        0x200_0000 => 6,
+        0x400_0000 => 7,
+        0x800_0000 => 8,
+        0x1000_0000 => 9,
+        _ => 0,
+    }
+}
+
+/// When a motion of `length` seconds started at `start` with `flags` counts as ended
+/// (Wilbur.exe `0x4d3010`: `time > length`, plus 1/30 s with [`motion_flags::HOLD`]).
+/// `None` when it never ends: a looping clip wraps in the same update that would see the end,
+/// and a [`motion_flags::TIME_SET`] clip is never "ended".
+pub fn motion_end_time(start: f32, length: f32, flags: u32) -> Option<f32> {
+    if flags & (motion_flags::LOOP | motion_flags::TIME_SET) != 0 {
+        return None;
+    }
+    let hold = if flags & motion_flags::HOLD != 0 {
+        1.0 / 30.0
+    } else {
+        0.0
+    };
+    Some(start + length + hold)
+}
 
 /// Eye-point offsets of `AiPerception` (Wilbur.exe `0x54a640`): six per side, cycled by the
 /// sight scan so that a partly hidden target is found within a few scans.
@@ -254,8 +375,8 @@ impl Default for AiState {
             scan_timer: 0.0,
             eye_index: 0,
             forced_target: 0,
-            last_collision_time: -1.0,
-            last_enemy_collision_time: -1.0,
+            last_collision_time: 0.0,
+            last_enemy_collision_time: 0.0,
             touching_enemy: false,
             nav_mode: 0,
             nav_speed: 0.0,
@@ -305,6 +426,41 @@ pub struct MunitionImpact {
 }
 
 impl ActorState {
+    /// Moves an airborne actor, or one its `VelocityController` drives, for `dt`: gravity
+    /// (property `gravity`, default -22: `0x547216`), then position (`0x5edb50`,
+    /// `0x5d1a12`), then landing on `floor` (`0x5eaea0`). `SimpleGroundController` sets the
+    /// horizontal velocity from its own inputs, so only the vertical part counts without a
+    /// `VelocityController`. 🔍 Any upward velocity leaves the ground; the exe has an escape
+    /// speed (`GroundFollower_SetGroundEscapeVelocity`) whose default isn't read.
+    pub fn step_velocity(&mut self, dt: f32, floor: f32) {
+        const DEFAULT_GRAVITY: f32 = -22.0;
+        let mut grounded = self.on_ground() && self.script_vel[1] <= 0.0;
+        if !grounded {
+            let gravity = self.params.get("gravity").map(parse_param_float);
+            self.script_vel[1] += gravity.unwrap_or(DEFAULT_GRAVITY) * dt;
+        }
+        let v = self.script_vel;
+        if self.velocity_controller {
+            self.position[0] += v[0] * dt;
+            self.position[2] += v[2] * dt;
+        }
+        self.position[1] += v[1] * dt;
+        if v[1] <= 0.0 && self.position[1] <= floor {
+            self.position[1] = floor;
+            self.script_vel[1] = 0.0;
+            grounded = true;
+        }
+        self.params
+            .insert("onground".into(), Value::Int(i32::from(grounded)));
+    }
+
+    /// The `onGround` property (off until the first landing: `0x5e90c0`).
+    pub fn on_ground(&self) -> bool {
+        self.params
+            .get("onground")
+            .is_some_and(|v| parse_param_int(v) != 0)
+    }
+
     pub fn new(name: impl Into<String>, position: [f32; 3]) -> Self {
         Self {
             name: name.into(),
@@ -334,11 +490,15 @@ impl ActorState {
             running_actions: Vec::new(),
             action_anims: BTreeMap::new(),
             motion_ends_at: None,
+            channel_motions: BTreeMap::new(),
             script_vel: [0.0; 3],
+            velocity_controller: false,
+            ground_follower: false,
             scale: [1.0; 3],
             cb_targets: Vec::new(),
             hover_points: Vec::new(),
             hover_index: 0,
+            obb_override: None,
         }
     }
 }
@@ -374,8 +534,38 @@ pub enum HostAction {
         volume: f32,
     },
     StopAllSfx,
+    /// `EnableCollisionLayer` / `DisableCollisionLayer(layer)` (`collisiontoggle.sx`): turn a
+    /// `.dbl` `0x280` collision object (by slot, `ai/nLayer`) on or off.
+    CollisionLayer {
+        layer: u32,
+        on: bool,
+    },
     PlayCutScene {
         name: String,
+    },
+    /// `TriggerAnimatedInstance(reset, immediate)` from `animatedinstancecontrol.sx`: run a
+    /// driven-key driver (`.dbl` `0x9A`) using the caller's `ai/driver_*` parameters.
+    TriggerAnimatedInstance {
+        actor: u32,
+        /// `ai/instanceName`: the animated hierarchy's root node.
+        instance: String,
+        /// `ai/driver_name` (e.g. `fall1`); empty for the `return_to_zero` resets.
+        driver: String,
+        /// Seconds to go from `start` to `end`.
+        duration: f32,
+        start: f32,
+        end: f32,
+        /// `ai/driver_start_end_times`: use `start`/`end`. When false (24 controllers, which
+        /// give no values) the driver plays over its curves' whole key range.
+        start_end_times: bool,
+        /// `ai/driver_type`: `oneshot`, `oneshotanddone`, `loop`.
+        kind: String,
+        /// `ai/driver_action`: `start` or `return_to_zero`.
+        action: String,
+        /// First argument: put the instance back to its rest pose.
+        reset: bool,
+        /// Second argument: jump straight to the end (checkpoint restore).
+        immediate: bool,
     },
     ParticleEffectCreate {
         name: String,
@@ -411,6 +601,8 @@ pub enum HostAction {
     StartMotion {
         actor: u32,
         motion: String,
+        /// The flag word (third argument); see [`motion_flags`].
+        flags: u32,
     },
     LoadMotion {
         actor: u32,
@@ -452,12 +644,30 @@ pub enum HostAction {
     },
     SetCheckpoint {
         pos: [f32; 3],
+        /// World yaw to come back facing, when the checkpoint gives one.
+        yaw: Option<f32>,
+    },
+    /// `InstanceSetAlpha`: fades a placed level instance (1 = as drawn).
+    InstanceAlpha {
+        actor: u32,
+        alpha: f32,
+    },
+    /// The engine's own message `ResetAnimationDrivers`: every driven-key driver under this
+    /// scene node goes back to its start.
+    ResetAnimationDrivers {
+        node: String,
     },
     SpawnPickups {
         actor: u32,
         position: [f32; 3],
         model: String,
         pickup_type: String,
+        /// Inventory name, when the command gives one; else it follows from the model.
+        item: Option<String>,
+        /// How many each pickup is worth.
+        amount: i32,
+        /// They fly to Wilbur when he is near.
+        magnetize: bool,
         count: usize,
     },
     ChangeMusic {
@@ -547,6 +757,9 @@ impl std::fmt::Debug for LosChecker {
     }
 }
 
+/// Guess: how far (m, horizontal) a camera bot's spotlight catches Wilbur.
+const SPOTLIGHT_RANGE: f32 = 6.0;
+
 /// Real-world simulation host implementing time, RNG, sprintf, Vector3 math,
 /// persistent globals, parameters, actor positions/visibility, and message routing.
 #[derive(Debug)]
@@ -579,6 +792,12 @@ pub struct WorldHost {
     pub events: BTreeMap<u32, Vec<EventBlock>>,
     /// `.AP` commands waiting for their `commandDelay`: (seconds left, owner, triggering actor).
     pub delayed_commands: Vec<(f32, u32, u32, Command)>,
+    /// Name of the last checkpoint a `checkpointStart` command began, lower-case.
+    pub checkpoint: String,
+    /// Checkpoints left behind: their objects stay as they are when Wilbur dies.
+    pub checkpoints_finished: HashSet<String>,
+    /// Every actor as the level placed it, for [`WorldHost::reset_to_checkpoint`].
+    placed: BTreeMap<u32, ActorState>,
     /// How often each `.AP` command type ran (`sendMsg`, `kill`, ...) and how often a type had
     /// no implementation yet (`unhandled:<type>`).
     pub command_counts: BTreeMap<String, usize>,
@@ -596,6 +815,11 @@ pub struct WorldHost {
     pub camera_target: [f32; 3],
     pub camera_facing: [f32; 3],
     pub cutscene_playing: bool,
+    /// Messages for everyone, to be sent once no cutscene plays.
+    pub after_cutscene: Vec<String>,
+    /// The host plays cutscenes and clears `cutscene_playing` when they end (the viewer does,
+    /// `mtr vm scan` doesn't).
+    pub cutscene_player: bool,
     particle_emitters: BTreeMap<u32, (bool, f32)>,
     next_particle_handle: u32,
     pub target_locked: bool,
@@ -610,6 +834,8 @@ pub struct WorldHost {
     next_vector_list: i32,
     actor_lists: BTreeMap<u32, Vec<u32>>,
     next_spawn_handle: u32,
+    /// Copies made by `ActorGetParamaterSetCopy`, by the handle scripts hold.
+    param_sets: BTreeMap<u32, BTreeMap<String, Value>>,
 }
 
 pub fn four_cc_int(s: &str) -> i32 {
@@ -656,6 +882,9 @@ impl WorldHost {
             interactables: BTreeMap::new(),
             events: BTreeMap::new(),
             delayed_commands: Vec::new(),
+            checkpoint: String::new(),
+            checkpoints_finished: HashSet::new(),
+            placed: BTreeMap::new(),
             command_counts: BTreeMap::new(),
             seen_messages: BTreeMap::new(),
             message_serial: 0,
@@ -670,6 +899,8 @@ impl WorldHost {
             camera_target: [0.0, 1.0, 0.0],
             camera_facing: [0.0, 0.0, 1.0],
             cutscene_playing: false,
+            after_cutscene: Vec::new(),
+            cutscene_player: false,
             particle_emitters: BTreeMap::new(),
             next_particle_handle: 1,
             target_locked: false,
@@ -684,6 +915,7 @@ impl WorldHost {
             next_vector_list: 1,
             actor_lists: BTreeMap::new(),
             next_spawn_handle: 200_000,
+            param_sets: BTreeMap::new(),
         }
     }
 
@@ -692,6 +924,16 @@ impl WorldHost {
         F: Fn([f32; 3], [f32; 3]) -> bool + Send + Sync + 'static,
     {
         self.los_checker = Some(LosChecker(Box::new(f)));
+    }
+
+    fn spotlight_sees_avatar(&self, bot: u32) -> bool {
+        let (Some(bot), Some(av)) = (self.actors.get(&bot), self.actors.get(&self.avatar_handle))
+        else {
+            return false;
+        };
+        let (b, a) = (bot.position, av.position);
+        (a[0] - b[0]).hypot(a[2] - b[2]) <= SPOTLIGHT_RANGE
+            && self.check_los(b, [a[0], a[1] + 1.0, a[2]])
     }
 
     /// Sets the downward ray used by `GetGroundHeightBelowPointExclude` (the viewer passes
@@ -724,6 +966,27 @@ impl WorldHost {
                 child_params.insert(rest.to_string(), v.clone());
             }
         }
+        self.spawn_with_params(child_params, pos, yaw, inst_name)
+    }
+
+    /// Creates an actor from the parameter set `set` (0 or unknown set: no actor).
+    fn spawn_from_param_set(&mut self, args: &[Value], inst_name: &str) -> u32 {
+        let set = args.first().map(Value::as_handle).unwrap_or(0);
+        let Some(params) = self.param_sets.get(&set).cloned() else {
+            return 0;
+        };
+        let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
+        self.spawn_with_params(params, read_vec3(args, 2), yaw, inst_name)
+    }
+
+    /// Creates an actor with `child_params` and asks the viewer to start its `ai` script.
+    fn spawn_with_params(
+        &mut self,
+        child_params: BTreeMap<String, Value>,
+        pos: [f32; 3],
+        yaw: f32,
+        inst_name: &str,
+    ) -> u32 {
         let ai_script = child_params
             .get("ai")
             .map(Value::as_str)
@@ -758,6 +1021,16 @@ impl WorldHost {
             yaw,
         });
         h
+    }
+
+    fn set_component_active(&mut self, h: u32, component: &str, on: bool) {
+        if let Some(a) = self.actors.get_mut(&h) {
+            match component.to_ascii_lowercase().as_str() {
+                "velocitycontroller" => a.velocity_controller = on,
+                "groundfollower" => a.ground_follower = on,
+                _ => {}
+            }
+        }
     }
 
     // ---- AiPerception (Wilbur.exe, R1 K4b) ----
@@ -1174,10 +1447,13 @@ impl WorldHost {
         }
     }
 
-    /// Sets when the motion started by `StartMotion` on `actor` ends (the viewer's clip length).
-    pub fn set_motion_length(&mut self, actor: u32, seconds: f32) {
+    /// Sets the clip length of the motion `StartMotion` started on `actor` with `flags` (the
+    /// channel they select): the viewer's clip length.
+    pub fn set_motion_length(&mut self, actor: u32, flags: u32, seconds: f32) {
         if let Some(a) = self.actors.get_mut(&actor) {
-            a.motion_ends_at = Some(a.action_start_time + seconds.max(0.1));
+            if let Some(m) = a.channel_motions.get_mut(&motion_channel(flags)) {
+                m.length = Some(seconds.max(0.1));
+            }
         }
     }
 
@@ -1245,6 +1521,62 @@ impl WorldHost {
         }
     }
 
+    /// Keeps the actors' present state as the one checkpoints go back to.
+    pub fn remember_placed(&mut self) {
+        self.placed = self.actors.clone();
+    }
+
+    /// Where the level placed an actor.
+    pub fn placed(&self, handle: u32) -> Option<&ActorState> {
+        self.placed.get(&handle)
+    }
+
+    /// Whether dying puts this object back (Wilbur.exe `0x5bc130`): never without a `cpName` or
+    /// with `neverReset`, always with `alwaysReset`, else until its checkpoint is finished.
+    fn resets_at_checkpoint(&self, params: &BTreeMap<String, Value>) -> bool {
+        let Some(name) = params
+            .get("cpname")
+            .map(|v| v.as_str().trim().to_lowercase())
+        else {
+            return false;
+        };
+        match name.as_str() {
+            "" | "neverreset" => false,
+            "alwaysreset" => true,
+            name => !self.checkpoints_finished.contains(name),
+        }
+    }
+
+    /// Puts every object of the unfinished checkpoints back as the level placed it, as the
+    /// engine does by making them anew: state, `.AP` components and waiting commands. The
+    /// caller restarts their scripts. Returns their handles.
+    pub fn reset_to_checkpoint(&mut self) -> Vec<u32> {
+        let mut reset = Vec::new();
+        for (&h, a) in &self.placed {
+            let pickup = (a.params.get("ai"))
+                .is_some_and(|v| v.as_str().trim().eq_ignore_ascii_case("pickup.sx"));
+            // The port's pickups live outside the actor, so one taken stays taken.
+            if h != self.avatar_handle && !pickup && self.resets_at_checkpoint(&a.params) {
+                reset.push(h);
+            }
+        }
+        for h in &reset {
+            let a = self.placed[h].clone();
+            if let Some(i) = Interactable::from_params(&a.params) {
+                self.interactables.insert(*h, i);
+            }
+            let evs = commands::parse_event_blocks(&a.params);
+            if !evs.is_empty() {
+                self.events.insert(*h, evs);
+            }
+            self.trigger_occupants.remove(h);
+            self.actors.insert(*h, a);
+        }
+        self.delayed_commands
+            .retain(|(_, owner, _, _)| !reset.contains(owner));
+        reset
+    }
+
     /// Runs the `.AP` command block `prefix` of `owner` (as `ProcessCommand` does).
     /// Returns false if the owner has no such block.
     pub fn run_command_block(&mut self, owner: u32, prefix: &str, triggering: u32) -> bool {
@@ -1262,13 +1594,19 @@ impl WorldHost {
     /// Runs every `initialcmd` block whose object sets `initialCommandEnabled=True`.
     /// No script runs these, so the engine must do it when the level starts (inferred).
     pub fn run_initial_commands(&mut self) -> usize {
+        self.run_initial_commands_of(|_| true)
+    }
+
+    /// The same for the actors `which` picks.
+    pub fn run_initial_commands_of(&mut self, which: impl Fn(u32) -> bool) -> usize {
         let owners: Vec<u32> = self
             .actors
             .iter()
-            .filter(|(_, a)| {
-                a.params
-                    .get("initialcommandenabled")
-                    .is_some_and(|v| parse_param_int(v) != 0)
+            .filter(|(&h, a)| {
+                which(h)
+                    && a.params
+                        .get("initialcommandenabled")
+                        .is_some_and(|v| parse_param_int(v) != 0)
             })
             .map(|(&h, _)| h)
             .collect();
@@ -1335,6 +1673,96 @@ impl WorldHost {
         true
     }
 
+    /// Evaluates mission task conditions for the current world and queues any resulting cutscenes.
+    pub fn sync_missions(&mut self) -> Vec<crate::game_state::MissionEvent> {
+        let events = self.game_state.evaluate_missions(&self.world_name);
+        for ev in &events {
+            println!(
+                "mission: completed [{}] ({}) -> earned={:?}{}",
+                ev.section,
+                ev.name,
+                ev.earned_item,
+                ev.cutscene
+                    .as_deref()
+                    .map(|c| format!(" cutscene={c:?}"))
+                    .unwrap_or_default()
+            );
+            self.queue_mission_event_actions(ev);
+        }
+        events
+    }
+
+    /// Queues an event's cutscene and broadcasts (`SendMessageToAll` from the engine; a
+    /// `"SwitchLevel"` broadcast switches level, as a script's would).
+    fn queue_mission_event_actions(&mut self, ev: &crate::game_state::MissionEvent) {
+        if let Some(ref cut) = ev.cutscene {
+            self.pending_actions
+                .push(HostAction::PlayCutScene { name: cut.clone() });
+        }
+        for (msg, data) in &ev.broadcasts {
+            println!("mission: broadcast {msg} {data:?}");
+            if msg.eq_ignore_ascii_case("SwitchLevel") {
+                self.pending_actions.push(HostAction::SwitchLevel {
+                    level: data.clone().unwrap_or_default(),
+                });
+            }
+            self.pending_actions.push(HostAction::SendToAll {
+                sender: 0,
+                msg: msg.clone(),
+                data: data.clone().map_or(Value::Int(0), Value::Str),
+            });
+        }
+    }
+
+    /// Returns the `ai/missionName` parameter (or actor name) for `handle`.
+    pub fn actor_mission_name(&self, handle: u32) -> Option<String> {
+        let a = self.actors.get(&handle)?;
+        if let Some(v) = a.params.get("ai/missionname") {
+            let s = v.as_str();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        Some(a.name.clone())
+    }
+
+    /// Interacts with an encounter NPC to advance their active `talkto` mission task.
+    pub fn talk_to_npc(&mut self, handle: u32) -> bool {
+        let Some(mname) = self.actor_mission_name(handle) else {
+            return false;
+        };
+        let Some(ev) = self.game_state.talk_to_npc(&self.world_name, &mname) else {
+            return self.start_cannon_challenge(&mname);
+        };
+        println!(
+            "mission: talked to {mname} -> completed [{}] earned={:?}{}",
+            ev.section,
+            ev.earned_item,
+            ev.cutscene
+                .as_deref()
+                .map(|c| format!(" cutscene={c:?}"))
+                .unwrap_or_default()
+        );
+        if let Some(cut) = ev.cutscene {
+            self.pending_actions
+                .push(HostAction::PlayCutScene { name: cut });
+        }
+        self.start_cannon_challenge(&mname);
+        self.sync_missions();
+        true
+    }
+
+    /// Queues `cannonchallenge_go` if a talk with `mission_name` leads to it.
+    fn start_cannon_challenge(&mut self, mission_name: &str) -> bool {
+        let starts = self
+            .game_state
+            .starts_cannon_challenge(&self.world_name, mission_name);
+        if starts {
+            self.after_cutscene.push("cannonchallenge_go".to_owned());
+        }
+        starts
+    }
+
     fn resolve_targets(&self, owner: u32, triggering: u32, target: &CmdTarget) -> Vec<u32> {
         match target {
             CmdTarget::SelfActor => vec![owner],
@@ -1353,11 +1781,80 @@ impl WorldHost {
         *self.command_counts.entry(key).or_insert(0) += 1;
     }
 
+    /// Slides an actor to `end` in `dur` seconds, or puts it there at once.
+    fn move_actor_to(&mut self, h: u32, end: [f32; 3], dur: f32) {
+        let Some(a) = self.actors.get_mut(&h) else {
+            return;
+        };
+        if dur <= 1e-4 {
+            a.position = end;
+            a.move_target = None;
+            self.pending_actions.push(HostAction::ActorMoved {
+                actor: h,
+                position: end,
+            });
+        } else {
+            a.move_target = Some((a.position, end, 0.0, dur));
+        }
+    }
+
+    /// Wilbur.exe `MoveRel` (0x55feb0) and the `moveRel` command (0x5b4fd3): the offset is in
+    /// the actor's own axes. 🔍 Only its yaw is used here; a tilted actor's pitch and roll
+    /// are not.
+    fn move_actor_rel(&mut self, h: u32, by: [f32; 3], dur: f32) {
+        let Some(a) = self.actors.get(&h) else {
+            return;
+        };
+        let (sin, cos) = (a.base_yaw + a.rot[1]).sin_cos();
+        let end = [
+            a.position[0] + by[0] * cos + by[2] * sin,
+            a.position[1] + by[1],
+            a.position[2] - by[0] * sin + by[2] * cos,
+        ];
+        self.move_actor_to(h, end, dur);
+    }
+
+    /// Turns an actor by `by` (radians, about its own axes). The exe interpolates quaternions
+    /// the short way round (0x560680), so each angle is wrapped to half a turn. 🔍 Turns about
+    /// more than one axis at once are added per axis here, not composed.
+    fn rotate_actor_rel(&mut self, h: u32, by: [f32; 3], dur: f32) {
+        let Some(a) = self.actors.get_mut(&h) else {
+            return;
+        };
+        let pi = std::f32::consts::PI;
+        let end: [f32; 3] = std::array::from_fn(|i| {
+            // Just over half a turn stays as written: scripts ask for exact 180s.
+            let short = if by[i].abs() <= pi + 1e-3 {
+                by[i]
+            } else {
+                (by[i] + pi).rem_euclid(2.0 * pi) - pi
+            };
+            a.rot[i] + short
+        });
+        if dur <= 1e-4 {
+            a.rot = end;
+            a.rot_target = None;
+            let yaw = a.base_yaw + end[1];
+            a.facing = [yaw.sin(), 0.0, yaw.cos()];
+            self.pending_actions
+                .push(HostAction::ActorRotated { actor: h, rot: end });
+        } else {
+            a.rot_target = Some((a.rot, end, 0.0, dur));
+        }
+    }
+
     fn exec_command(&mut self, owner: u32, triggering: u32, mut cmd: Command) {
         if cmd.delay > 0.0 {
             let d = cmd.delay;
             cmd.delay = 0.0;
+            // Only the command itself waits: Wilbur.exe goes straight on to its sub-commands,
+            // each with its own delay (`0x5b4221`). `Sand_Trigger` in a1_egypt arms the death
+            // box at once and starts the sand 4 s later.
+            let subs = std::mem::take(&mut cmd.subs);
             self.delayed_commands.push((d, owner, triggering, cmd));
+            for sub in subs {
+                self.exec_command(owner, triggering, sub);
+            }
             return;
         }
         let kind = cmd.kind.to_ascii_lowercase();
@@ -1403,20 +1900,7 @@ impl WorldHost {
                     cmd.f32("duration").unwrap_or(0.0)
                 };
                 for t in targets {
-                    if let Some(a) = self.actors.get_mut(&t) {
-                        let start = a.position;
-                        let end = [start[0] + dx, start[1] + dy, start[2] + dz];
-                        if dur <= 1e-4 {
-                            a.position = end;
-                            a.move_target = None;
-                            self.pending_actions.push(HostAction::ActorMoved {
-                                actor: t,
-                                position: end,
-                            });
-                        } else {
-                            a.move_target = Some((start, end, 0.0, dur));
-                        }
-                    }
+                    self.move_actor_rel(t, [dx, dy, dz], dur);
                 }
                 true
             }
@@ -1425,20 +1909,10 @@ impl WorldHost {
                 let ry = cmd.f32("roty").unwrap_or(0.0);
                 let rz = cmd.f32("rotz").unwrap_or(0.0);
                 let dur = cmd.f32("duration").unwrap_or(0.0);
+                // Wilbur.exe 0x5b5384 scales all three by pi/180.
+                let by = [rx.to_radians(), ry.to_radians(), rz.to_radians()];
                 for t in targets {
-                    if let Some(a) = self.actors.get_mut(&t) {
-                        let start = a.rot;
-                        let end = [start[0] + rx, start[1] + ry, start[2] + rz];
-                        if dur <= 1e-4 {
-                            a.rot = end;
-                            a.rot_target = None;
-                            a.facing = [end[1].sin(), 0.0, end[1].cos()];
-                            self.pending_actions
-                                .push(HostAction::ActorRotated { actor: t, rot: end });
-                        } else {
-                            a.rot_target = Some((start, end, 0.0, dur));
-                        }
-                    }
+                    self.rotate_actor_rel(t, by, dur);
                 }
                 true
             }
@@ -1506,10 +1980,46 @@ impl WorldHost {
                     }
                     self.pending_actions
                         .push(HostAction::ActorActive { actor: t, active });
+                    // All the exe does is send this (0x5b42e4, 0x5b4341), from the triggering
+                    // actor or else the target itself. The flag above is the port's own.
+                    self.pending_actions.push(HostAction::SendToActor {
+                        target: t,
+                        sender: if triggering != 0 { triggering } else { t },
+                        msg: if active { "Activate" } else { "Deactivate" }.to_owned(),
+                        data: Value::Int(0),
+                    });
                 }
                 true
             }
-            "overrideobb" | "setsurfacetype" => true,
+            // Wilbur.exe 0x5b63ea -> 0x5b7750: type 1 multiplies the box size, any other type
+            // replaces it, axis by axis; `nAdjustCenter` moves the box centre to an offset
+            // from the actor. 🔍 The size is taken to be the full extent, not the half.
+            "overrideobb" => {
+                let flag = |k: &str| cmd.bool(k).unwrap_or(false);
+                let num = |k: &str| cmd.f32(k).unwrap_or(0.0);
+                let ov = ObbOverride {
+                    multiply: cmd.i32("ai/noverridetype") == Some(1),
+                    size: [
+                        flag("ai/noverridex").then(|| num("ai/fnewobbx")),
+                        flag("ai/noverridey").then(|| num("ai/fnewobby")),
+                        flag("ai/noverridez").then(|| num("ai/fnewobbz")),
+                    ],
+                    center: flag("ai/nadjustcenter").then(|| {
+                        [
+                            num("ai/fnewoffsetx"),
+                            num("ai/fnewoffsety"),
+                            num("ai/fnewoffsetz"),
+                        ]
+                    }),
+                };
+                for t in targets {
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.obb_override = Some(ov);
+                    }
+                }
+                true
+            }
+            "setsurfacetype" => true,
             "addinventory" => {
                 if let Some(item) = cmd.str("inventoryname") {
                     let amount = cmd.i32("inventoryamount").unwrap_or(1);
@@ -1527,6 +2037,16 @@ impl WorldHost {
                     .str("spawned/pickuptype")
                     .unwrap_or("battery")
                     .to_owned();
+                // What it adds to the inventory: `inventoryPickup`, or with `custom` the name in
+                // `inventoryName` (Lazlo's chest: `skeleton_alloy` in a transponder's model).
+                let item = match cmd.str("spawned/inventorypickup") {
+                    Some(i) if i.eq_ignore_ascii_case("custom") => cmd.str("spawned/inventoryname"),
+                    other => other,
+                }
+                .filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case("none"))
+                .map(str::to_owned);
+                let amount = cmd.i32("spawned/amount").unwrap_or(1).max(1);
+                let magnetize = cmd.bool("spawned/magnetize").unwrap_or(false);
                 let count = cmd.i32("ai/nnumpickups").unwrap_or(1).clamp(1, 16) as usize;
                 let has_offset = cmd.bool("hasoffset").unwrap_or(false);
                 let off = if has_offset {
@@ -1550,6 +2070,9 @@ impl WorldHost {
                         position: pos,
                         model: model.clone(),
                         pickup_type: pickup_type.clone(),
+                        item: item.clone(),
+                        amount,
+                        magnetize,
                         count,
                     });
                 }
@@ -1571,6 +2094,81 @@ impl WorldHost {
                 true
             }
             "none" => true,
+            // `.AP` checkpoints (a1_egypt `CP1`, `CP2_Start`, ...). Where the player comes back:
+            // `ai/nCurrentLoc` where he is now, `ai/nWorldLoc` `worldPosX/Y/Z`, `ai/nNamedPtLoc`
+            // the point `strNamedPtRespawn` (12 / 3 / 21 uses across the levels).
+            "checkpointstart" => {
+                let here = self.actors.get(&self.avatar_handle).map(|a| a.position);
+                let pos = match cmd
+                    .str("ai/nrespawnlocation")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "ai/nworldloc" => match (
+                        cmd.f32("worldposx"),
+                        cmd.f32("worldposy"),
+                        cmd.f32("worldposz"),
+                    ) {
+                        (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                        _ => here,
+                    },
+                    "ai/nnamedptloc" => cmd
+                        .str("strnamedptrespawn")
+                        .map(str::to_ascii_lowercase)
+                        .and_then(|n| {
+                            self.named_points.get(&n).copied().or_else(|| {
+                                self.name_to_handle
+                                    .get(&n)
+                                    .and_then(|h| self.actors.get(h))
+                                    .map(|a| a.position)
+                            })
+                        })
+                        .or(here),
+                    _ => here,
+                };
+                let name = cmd.str("checkpointname").unwrap_or_default();
+                let previous = std::mem::replace(&mut self.checkpoint, name.to_ascii_lowercase());
+                if cmd.bool("finishprevious").unwrap_or(false) && !previous.is_empty() {
+                    self.checkpoints_finished.insert(previous);
+                }
+                let yaw = cmd.f32("ai/respawnheading").map(f32::to_radians);
+                if let Some(pos) = pos {
+                    self.pending_actions
+                        .push(HostAction::SetCheckpoint { pos, yaw });
+                }
+                true
+            }
+            "checkpointfinish" => {
+                if let Some(name) = cmd.str("checkpointname") {
+                    self.checkpoints_finished.insert(name.to_ascii_lowercase());
+                }
+                true
+            }
+            // a1_egypt `R5_WalkinTrigger2`: puts the player at `R5_port1`, past the death
+            // trigger the chase then sends after him. No level gives it a `commandTarget` and
+            // every destination is a player port (`MR_PlayerPort1`, `LO_Avatarport3`), so it
+            // places the player (inferred).
+            "placeactorattarget" => {
+                let dest = cmd
+                    .str("nameofinstance")
+                    .and_then(|n| self.name_to_handle.get(&n.to_ascii_lowercase()))
+                    .and_then(|h| self.actors.get(h))
+                    .map(|a| (a.position, a.base_yaw + a.rot[1]));
+                if let Some((pos, yaw)) = dest {
+                    let t = self.avatar_handle;
+                    if let Some(a) = self.actors.get_mut(&t) {
+                        a.position = pos;
+                    }
+                    self.pending_actions.push(HostAction::ActorMoved {
+                        actor: t,
+                        position: pos,
+                    });
+                    self.pending_actions
+                        .push(HostAction::TeleportAvatar { pos, yaw });
+                }
+                dest.is_some()
+            }
             "sendmsg" => {
                 let msg = cmd.message.clone().unwrap_or_default();
                 let data = cmd.data.clone().map(Value::Str).unwrap_or(Value::Int(0));
@@ -1977,7 +2575,7 @@ impl WorldHost {
             }
             let origin = [
                 actor.position[0],
-                actor.position[1] + 0.6,
+                actor.position[1] + AI_MUZZLE_HEIGHT,
                 actor.position[2],
             ];
             let tgt_pos = actor
@@ -2172,8 +2770,31 @@ impl WorldHost {
                     self.component_message(None, msg);
                     self.perception_message(None, msg, data);
                 }
-                HostAction::ActorDied { actor } => self.perception_actor_died(*actor),
                 _ => {}
+            }
+            // No script handles a `PlayCutScene` message: the engine does, playing the `.cut`
+            // named by the command's `data` (5 `.AP` commands, e.g. `a1_egypt`
+            // `CutsceneTrigger2` → `cutscene/egy001.cut`).
+            if let HostAction::SendToAll { msg, data, .. } | HostAction::SendToActor { msg, data, .. } =
+                action
+            {
+                if let Value::Str(node) = data {
+                    if msg.eq_ignore_ascii_case("ResetAnimationDrivers") {
+                        external.push(HostAction::ResetAnimationDrivers {
+                            node: node.trim().to_owned(),
+                        });
+                    }
+                }
+                if let Value::Str(cut) = data {
+                    if msg.eq_ignore_ascii_case("PlayCutScene") && !cut.trim().is_empty() {
+                        external.push(HostAction::PlayCutScene {
+                            name: cut.trim().to_owned(),
+                        });
+                    }
+                }
+            }
+            if let HostAction::ActorDied { actor } = action {
+                self.perception_actor_died(*actor);
             }
         }
         for action in pending {
@@ -2217,7 +2838,15 @@ impl WorldHost {
                     world.send_to_actor(target, sender, msg, data);
                 }
                 HostAction::SendToAll { sender, msg, data } => {
+                    let done = if msg.eq_ignore_ascii_case("Tutorial") {
+                        tutorial_done_message(&data.as_str())
+                    } else {
+                        None
+                    };
                     world.send_to_all(sender, msg, data);
+                    if let Some(done) = done {
+                        world.send_to_all(sender, done.to_owned(), Value::Int(0));
+                    }
                 }
                 other => external.push(other),
             }
@@ -2752,18 +3381,34 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
                 let val = args.get(1).cloned().unwrap_or(Value::Int(0));
-                self.game_state.persistent_global.insert(key, val);
+                let existing = self
+                    .game_state
+                    .persistent_global
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&key))
+                    .cloned();
+                let k = existing.unwrap_or(key);
+                self.game_state.persistent_global.insert(k, val);
+                self.sync_missions();
                 Vec::new()
             }
             "GetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
                 let key = args.first().map(Value::as_str).unwrap_or_default();
-                vec![self
+                let val = self
                     .game_state
                     .persistent_global
                     .get(&key)
+                    .or_else(|| {
+                        self.game_state
+                            .persistent_global
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                            .map(|(_, v)| v)
+                    })
                     .cloned()
-                    .unwrap_or(Value::Int(0))]
+                    .unwrap_or(Value::Int(0));
+                vec![val]
             }
             "UnsetPersistentGlobalData" => {
                 self.record_call(name, ImplKind::Real);
@@ -2803,6 +3448,7 @@ impl Host for WorldHost {
                 let item = args.get(1).map(Value::as_str).unwrap_or_default();
                 let count = args.get(2).map(Value::as_i32).unwrap_or(1);
                 self.game_state.add_inventory(&item, count);
+                self.sync_missions();
                 Vec::new()
             }
             "GetInventory" => {
@@ -2810,19 +3456,46 @@ impl Host for WorldHost {
                 let item = args.get(1).map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(self.game_state.get_inventory(&item))]
             }
-            // ❓ All three take no arguments. Scripts call `MissionTaskComplete()` right after
-            // `SetPersistentGlobalData("pd:<task>", 1)`, so it looks like "re-check task
-            // conditions", not "complete task X". Until the mission tables are wired to the
-            // `pd:` flags these are logged stubs and record nothing.
-            "StartMission" | "MissionTaskComplete" | "RestoreMissionStates" => {
-                self.record_call(name, ImplKind::Stub);
+            // Wilbur.exe 0x4293c0: completes the first active sub/side task (or main task with
+            // no submissions) and runs the exe's hard-coded story steps; see GameState.
+            "MissionTaskComplete" => {
+                self.record_call(name, ImplKind::Real);
+                if let Some(ev) = self.game_state.mission_task_complete(&self.world_name) {
+                    println!(
+                        "mission: MissionTaskComplete -> [{}] earned={:?}",
+                        ev.section, ev.earned_item
+                    );
+                    self.queue_mission_event_actions(&ev);
+                }
+                self.sync_missions();
                 Vec::new()
             }
+            // StartMission (0x427150) starts the first not-started main task that has
+            // submissions; RestoreMissionStates (0x427eb0) resets every task and rebuilds the
+            // states from the items you hold. The port has no stored task state: it derives
+            // "started" and "done" from held items each time, so both only re-check
+            // completion. 🔍 The exe's task-start method itself is behind SecuROM.
+            "StartMission" | "RestoreMissionStates" => {
+                self.record_call(name, ImplKind::Real);
+                self.sync_missions();
+                Vec::new()
+            }
+            // ❓ Return values 1 = has an open task, 2 = all done, 0 = none are the port's
+            // choice; the exe's encoding is unread.
             "GetMissionState" => {
-                // Only `--mission-complete` can set a state until missions are decoded.
                 self.record_call(name, ImplKind::Stub);
-                let m = args.first().map(Value::as_str).unwrap_or_default();
-                vec![Value::Int(self.game_state.mission_state(&m))]
+                let state = match args.first() {
+                    Some(Value::Handle(h)) => {
+                        let m = self.actor_mission_name(*h).unwrap_or_default();
+                        self.game_state.npc_mission_state(&self.world_name, &m)
+                    }
+                    Some(v) => {
+                        let m = v.as_str();
+                        self.game_state.npc_mission_state(&self.world_name, &m)
+                    }
+                    None => 0,
+                };
+                vec![Value::Int(state)]
             }
             "GetMissionSayExt" => {
                 self.record_call(name, ImplKind::Stub);
@@ -2894,7 +3567,9 @@ impl Host for WorldHost {
                     let target = args[0].as_handle();
                     let key = normalize_param_key(&args[1].as_str());
                     let val = args[2].clone();
-                    if let Some(a) = self.actors.get_mut(&target) {
+                    if let Some(set) = self.param_sets.get_mut(&target) {
+                        set.insert(key, val);
+                    } else if let Some(a) = self.actors.get_mut(&target) {
                         a.params.insert(key, val);
                     } else {
                         self.params.insert(key, val);
@@ -3216,6 +3891,7 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let comp = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.set_component_active(h, &comp, true);
                 if comp.eq_ignore_ascii_case("PathFollower") {
                     let (pname, speed) = self
                         .actors
@@ -3484,6 +4160,67 @@ impl Host for WorldHost {
                 }
                 Vec::new()
             }
+            // Wilbur.exe 0x5beb20: which kinds of object may touch this one. The port only tells
+            // "nothing" (dead, decorative or switched-off objects) from the rest.
+            "ActorSetPositiveInclude" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let mask = args.get(1).map(Value::as_str).unwrap_or_default();
+                let enabled = !mask.trim().eq_ignore_ascii_case("NO_CATEGORY");
+                if let Some(a) = self.actors.get_mut(&h) {
+                    if a.collision_enabled != enabled {
+                        a.collision_enabled = enabled;
+                        self.pending_actions
+                            .push(HostAction::ActorCollision { actor: h, enabled });
+                    }
+                }
+                Vec::new()
+            }
+            // Wilbur.exe 0x55feb0..0x5601b0, 0x5609c0..0x560e20: angles in radians, durations in
+            // seconds.
+            "MoveRel" | "MoveRelX" | "MoveRelY" | "MoveRelZ" | "MoveRelWithSpeed" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (by, last) = match name {
+                    "MoveRelX" => ([f(1), 0.0, 0.0], f(2)),
+                    "MoveRelY" => ([0.0, f(1), 0.0], f(2)),
+                    "MoveRelZ" => ([0.0, 0.0, f(1)], f(2)),
+                    _ => (read_vec3(args, 1), f(4)),
+                };
+                let dur = if name == "MoveRelWithSpeed" && last > 1e-4 {
+                    by.iter().map(|v| v * v).sum::<f32>().sqrt() / last
+                } else {
+                    last
+                };
+                self.move_actor_rel(h, by, dur);
+                Vec::new()
+            }
+            "RotateRel" | "RotateRelX" | "RotateRelY" | "RotateRelZ" | "RotateTo" | "RotateToX"
+            | "RotateToY" | "RotateToZ" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = |i: usize| args.get(i).map(Value::as_f32).unwrap_or(0.0);
+                let (mut by, dur) = match name.as_bytes()[name.len() - 1] {
+                    b'X' => ([f(1), 0.0, 0.0], f(2)),
+                    b'Y' => ([0.0, f(1), 0.0], f(2)),
+                    b'Z' => ([0.0, 0.0, f(1)], f(2)),
+                    _ => (read_vec3(args, 1), f(4)),
+                };
+                // `RotateTo…` gives the whole world orientation. 🔍 The placed pose is taken to
+                // be a pure yaw.
+                if name.starts_with("RotateTo") {
+                    if let Some(a) = self.actors.get(&h) {
+                        let now = [a.rot[0], a.rot[1] + a.base_yaw, a.rot[2]];
+                        let pi = std::f32::consts::PI;
+                        by = std::array::from_fn(|i| {
+                            (by[i] - now[i] + pi).rem_euclid(2.0 * pi) - pi
+                        });
+                    }
+                }
+                self.rotate_actor_rel(h, by, dur);
+                Vec::new()
+            }
             "MoveTo" | "MoveToWithSpeed" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
@@ -3544,6 +4281,15 @@ impl Host for WorldHost {
                 }
                 self.pending_actions
                     .push(HostAction::ActorHidden { actor: h, hidden });
+                Vec::new()
+            }
+            // Writes the alpha of the instance's draw state (Wilbur.exe 0x6774c0).
+            "InstanceSetAlpha" => {
+                self.record_call(name, ImplKind::Real);
+                let actor = args.first().map(Value::as_handle).unwrap_or(0);
+                let alpha = args.get(1).map(Value::as_f32).unwrap_or(1.0);
+                self.pending_actions
+                    .push(HostAction::InstanceAlpha { actor, alpha });
                 Vec::new()
             }
             "ProcessCommand" => {
@@ -3686,6 +4432,17 @@ impl Host for WorldHost {
                 });
                 Vec::new()
             }
+            "EnableCollisionLayer" | "DisableCollisionLayer" => {
+                self.record_call(name, ImplKind::Real);
+                let layer = args.first().map(Value::as_i32).unwrap_or(-1);
+                if let Ok(layer) = u32::try_from(layer) {
+                    self.pending_actions.push(HostAction::CollisionLayer {
+                        layer,
+                        on: name == "EnableCollisionLayer",
+                    });
+                }
+                Vec::new()
+            }
             "AieSfxStopAll" => {
                 self.record_call(name, ImplKind::Real);
                 self.pending_actions.push(HostAction::StopAllSfx);
@@ -3704,8 +4461,61 @@ impl Host for WorldHost {
             "PlayCutScene" => {
                 self.record_call(name, ImplKind::Real);
                 let cs = args.first().map(Value::as_str).unwrap_or_default();
+                // Scripts test `IsCutScenePlaying()` right after this call, in the same step
+                // (frog.sx waits for FK_001 to end that way).
+                self.cutscene_playing |= self.cutscene_player;
                 self.pending_actions
                     .push(HostAction::PlayCutScene { name: cs });
+                Vec::new()
+            }
+            "TriggerAnimatedInstance" => {
+                self.record_call(name, ImplKind::Real);
+                let flag = |i: usize| args.get(i).map(Value::as_i32).unwrap_or(0) != 0;
+                let text = |host: &mut Self, k: &str| {
+                    host.lookup_param(caller, k)
+                        .map(|v| v.as_str().trim().to_owned())
+                        .unwrap_or_default()
+                };
+                let num = |host: &mut Self, k: &str, d: f32| {
+                    host.lookup_param(caller, k)
+                        .map(|v| parse_param_float(&v))
+                        .unwrap_or(d)
+                };
+                let truthy = |host: &mut Self, k: &str| {
+                    host.lookup_param(caller, k)
+                        .map(|v| v.as_str().trim().eq_ignore_ascii_case("true"))
+                };
+                let (reset, immediate) = (flag(0), flag(1));
+                let instance = text(self, "ai/instanceName");
+                // `ai/driver_*`, then the optional second driver `ai/driver2_*` on the same
+                // instance (the `a2_altfuture_warehouse` cranes: swing back, then drop).
+                for prefix in ["ai/driver", "ai/driver2"] {
+                    if prefix == "ai/driver2"
+                        && truthy(self, "ai/driver2_enable") != Some(true)
+                    {
+                        break;
+                    }
+                    let key = |k: &str| format!("{prefix}_{k}");
+                    let has_values = self
+                        .lookup_param(caller, &key("start_value"))
+                        .is_some()
+                        || self.lookup_param(caller, &key("end_value")).is_some();
+                    let action = HostAction::TriggerAnimatedInstance {
+                        actor: caller,
+                        instance: instance.clone(),
+                        driver: text(self, &key("name")),
+                        duration: num(self, &key("duration"), 1.0),
+                        start: num(self, &key("start_value"), 0.0),
+                        end: num(self, &key("end_value"), 0.0),
+                        start_end_times: truthy(self, &key("start_end_times"))
+                            .unwrap_or(has_values),
+                        kind: text(self, &key("type")),
+                        action: text(self, &key("action")),
+                        reset,
+                        immediate,
+                    };
+                    self.pending_actions.push(action);
+                }
                 Vec::new()
             }
             "IsCutScenePlaying" => {
@@ -3846,6 +4656,24 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 Vec::new()
             }
+            // Only the two components the port models have an effect.
+            "ActivateComponent" | "DeactivateComponent" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let comp = args.get(1).map(Value::as_str).unwrap_or_default();
+                self.set_component_active(h, &comp, name.starts_with('A'));
+                Vec::new()
+            }
+            "IsComponentActive"
+                if args
+                    .get(1)
+                    .is_some_and(|c| c.as_str().eq_ignore_ascii_case("VelocityController")) =>
+            {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let on = self.actors.get(&h).is_some_and(|a| a.velocity_controller);
+                vec![Value::Int(i32::from(on))]
+            }
             "IsMultiPlayer" | "IsComponentActive" => {
                 self.record_call(name, ImplKind::Stub);
                 vec![Value::Int(0)]
@@ -3869,6 +4697,22 @@ impl Host for WorldHost {
                     .unwrap_or(self.avatar_handle);
                 let hp = self.actors.get(&h).map(|a| a.health).unwrap_or(100.0);
                 vec![Value::Float(hp)]
+            }
+            // Wilbur.exe 0x539b70: hands the value to the health component. Scripts that call
+            // it poll `GetHealth` for 0 themselves, so no death is announced here.
+            "SetMyHealth" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let to = args.get(1).map(Value::as_f32).unwrap_or(0.0);
+                if let Some(a) = self.actors.get_mut(&h) {
+                    a.health = to.clamp(0.0, a.max_health);
+                    self.pending_actions.push(HostAction::HealthChanged {
+                        actor: h,
+                        health: a.health,
+                        max_health: a.max_health,
+                    });
+                }
+                Vec::new()
             }
             "GetMaxHealth" => {
                 self.record_call(name, ImplKind::Real);
@@ -3953,7 +4797,10 @@ impl Host for WorldHost {
                 // SetupCheckpoint(0, position xyz, facing xyz): checkpoint.sx pushes 0, then
                 // ActorGetPosition(self), then ActorGetFacingVector(self).
                 let pos = read_vec3(args, 1);
-                self.pending_actions.push(HostAction::SetCheckpoint { pos });
+                let f = read_vec3(args, 4);
+                let yaw = (f[0] != 0.0 || f[2] != 0.0).then(|| f[0].atan2(f[2]));
+                self.pending_actions
+                    .push(HostAction::SetCheckpoint { pos, yaw });
                 Vec::new()
             }
             "StartCheckpoint" => {
@@ -4102,7 +4949,7 @@ impl Host for WorldHost {
                     .actors
                     .get(&caller)
                     .map(|a| a.ai.last_enemy_collision_time)
-                    .unwrap_or(-1.0);
+                    .unwrap_or(0.0);
                 vec![Value::Float(t)]
             }
             "MoveForward" => {
@@ -4406,8 +5253,15 @@ impl Host for WorldHost {
             }
             "AiwSelectWeapon" => {
                 self.record_call(name, ImplKind::Real);
-                let w = args.first().map(Value::as_str).unwrap_or_default();
                 if let Some(a) = self.actors.get_mut(&caller) {
+                    // By name, or by place in the order they were added (meatballcannon2.sx).
+                    let w = match args.first() {
+                        Some(Value::Int(i)) => usize::try_from(*i)
+                            .ok()
+                            .and_then(|i| a.ai.weapons.get(i).cloned())
+                            .unwrap_or_default(),
+                        other => other.map(Value::as_str).unwrap_or_default(),
+                    };
                     if !w.is_empty() {
                         a.ai.selected_weapon = Some(w);
                     }
@@ -4748,24 +5602,52 @@ impl Host for WorldHost {
                 self.record_call(name, ImplKind::Real);
                 vec![Value::Int(1)]
             }
-            "StartStreamedActorCreation" | "EndStreamedActorCreation" | "ParamaterSet_Free" => {
+            "ActorGetParamaterSetCopy" => {
+                self.record_call(name, ImplKind::Real);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let Some(params) = self.actors.get(&h).map(|a| a.params.clone()) else {
+                    return Ok(vec![Value::Handle(0)]);
+                };
+                // Shares the spawned actors' numbers, so a set never looks like an actor.
+                let set = self.next_spawn_handle;
+                self.next_spawn_handle += 1;
+                self.param_sets.insert(set, params);
+                vec![Value::Handle(set)]
+            }
+            "ParamaterSet_Free" => {
+                self.record_call(name, ImplKind::Real);
+                let set = args.first().map(Value::as_handle).unwrap_or(0);
+                self.param_sets.remove(&set);
+                Vec::new()
+            }
+            "StartStreamedActorCreation" | "EndStreamedActorCreation" => {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
-            "RegisterSpawnedActor"
-            | "SpawnerGetRandomSpawnLocation"
-            | "ActorGetParamaterSetCopy" => {
+            "RegisterSpawnedActor" | "SpawnerGetRandomSpawnLocation" => {
                 self.record_call(name, ImplKind::Stub);
                 vec![Value::Int(0)]
             }
             "ActorMarkForDeath" | "ActorMarkForDeathForced" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
-                if let Some(a) = self.actors.get_mut(&h) {
-                    a.dead = true;
+                let already = self
+                    .actors
+                    .get_mut(&h)
+                    .is_some_and(|a| std::mem::replace(&mut a.dead, true));
+                if !already {
+                    self.pending_actions
+                        .push(HostAction::ActorDied { actor: h });
+                    // Wilbur.exe 0x5b1720 tells everyone just before deleting the actor;
+                    // spawners count their spawns down with it.
+                    if h != self.avatar_handle {
+                        self.pending_actions.push(HostAction::SendToAll {
+                            sender: h,
+                            msg: "ActorDied".to_owned(),
+                            data: Value::Int(0),
+                        });
+                    }
                 }
-                self.pending_actions
-                    .push(HostAction::ActorDied { actor: h });
                 Vec::new()
             }
             "ActorCreateFromParametersWithPrefixWithScale" => {
@@ -4782,21 +5664,11 @@ impl Host for WorldHost {
                 let h = self.spawn_from_prefix(spawner_h, &prefix, pos, yaw, &inst_name);
                 vec![Value::Handle(h)]
             }
-            "ActorCreateFromParameterSetWithScale" => {
+            "ActorCreateFromParameterSetWithScale" | "ActorCreateFromParameterSet" => {
                 self.record_call(name, ImplKind::Real);
-                let pos = read_vec3(args, 2);
-                let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
-                let inst_name = args.get(9).map(Value::as_str).unwrap_or_default();
-                let h = self.spawn_from_prefix(caller, "st1/", pos, yaw, &inst_name);
-                vec![Value::Handle(h)]
-            }
-            "ActorCreateFromParameterSet" => {
-                self.record_call(name, ImplKind::Real);
-                let pos = read_vec3(args, 2);
-                let yaw = args.get(5).map(Value::as_f32).unwrap_or(0.0);
-                let inst_name = args.get(6).map(Value::as_str).unwrap_or_default();
-                let h = self.spawn_from_prefix(caller, "st1/", pos, yaw, &inst_name);
-                vec![Value::Handle(h)]
+                let name_arg = if name.ends_with("WithScale") { 9 } else { 6 };
+                let inst_name = args.get(name_arg).map(Value::as_str).unwrap_or_default();
+                vec![Value::Handle(self.spawn_from_param_set(args, &inst_name))]
             }
             "ActorIsHidden" => {
                 self.record_call(name, ImplKind::Real);
@@ -5034,7 +5906,10 @@ impl Host for WorldHost {
                 let b = args.get(1).map(Value::as_str).unwrap_or_default();
                 vec![Value::Int(stricmp(&a, &b))]
             }
-            "ActorIsValid" => {
+            // `ActorValid` (exe handler 0x5be110) and `ActorIsValid` (0x5bff80) both take a
+            // handle and return an int (exe arity table); `walkintrigger.sx` `HandleD_Activate`
+            // needs it to fire for an actor already inside when the trigger turns on.
+            "ActorIsValid" | "ActorValid" => {
                 self.record_call(name, ImplKind::Real);
                 let h = args.first().map(Value::as_handle).unwrap_or(0);
                 vec![Value::Int(i32::from(self.actors.contains_key(&h)))]
@@ -5160,20 +6035,40 @@ impl Host for WorldHost {
                 ]
             }
             // Needs the skeleton: the actor's position stands in for the bone's.
-            "GetBonePosition" => {
+            "GetBonePosition" | "GetBoneEndPosition" => {
                 self.record_call(name, ImplKind::Stub);
                 let h = args.first().map(Value::as_handle).unwrap_or(caller);
                 let p = self.actors.get(&h).map_or([0.0; 3], |a| a.position);
-                vec![Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2])]
+                // A "gun" bone is where the port's AI shots leave from, so they fly level.
+                let gun = args
+                    .get(1)
+                    .is_some_and(|b| b.as_str().eq_ignore_ascii_case("gun"));
+                let lift = if gun { AI_MUZZLE_HEIGHT } else { 0.0 };
+                vec![
+                    Value::Float(p[0]),
+                    Value::Float(p[1] + lift),
+                    Value::Float(p[2]),
+                ]
+            }
+            // Likewise: the way the actor faces stands in for the bone's direction.
+            "GetBoneDirection" => {
+                self.record_call(name, ImplKind::Stub);
+                let h = args.first().map(Value::as_handle).unwrap_or(caller);
+                let f = self.actors.get(&h).map_or([0.0, 0.0, 1.0], |a| a.facing);
+                vec![Value::Float(f[0]), Value::Float(f[1]), Value::Float(f[2])]
             }
             // Positional audio stream update and the camera-bot spotlight: no effect here.
             "StreamUpdatePosition" => {
                 self.record_call(name, ImplKind::Stub);
                 Vec::new()
             }
+            // Returns 1 when the spotlight has caught Wilbur; camerabot2.sx then raises its
+            // alarm. The exe's test can't be read, so this is a stand-in (guessed range):
+            // within [`SPOTLIGHT_RANGE`] on the ground and in line of sight.
             "CameraBotUpdateSpotlight" => {
                 self.record_call(name, ImplKind::Stub);
-                vec![Value::Int(0)]
+                let seen = self.spotlight_sees_avatar(caller);
+                vec![Value::Int(i32::from(seen))]
             }
             "ActorSetVelocity" | "ActorScale" => {
                 self.record_call(name, ImplKind::Real);
@@ -5279,8 +6174,15 @@ impl Host for WorldHost {
                 ]
             }
             "GetCurrentWorldID" => {
-                self.record_call(name, ImplKind::Stub);
-                vec![Value::Int(0)]
+                self.record_call(name, ImplKind::Real);
+                vec![Value::Int(self.game_state.world_id(&self.world_name))]
+            }
+            // Wilbur.exe 0x53b100: is this the current world's name?
+            "IsWorldName" => {
+                self.record_call(name, ImplKind::Real);
+                let w = args.first().map(Value::as_str).unwrap_or_default();
+                let same = w.trim().eq_ignore_ascii_case(&self.world_name);
+                vec![Value::Int(i32::from(same))]
             }
             "ActorLoadMotion" => {
                 self.record_call(name, ImplKind::Real);
@@ -5387,6 +6289,16 @@ impl Host for WorldHost {
                     self.pending_actions
                         .push(HostAction::TeleportAvatar { pos, yaw: heading });
                 }
+                // Wilbur.exe 0x5d9c2a, 0x5d9c4a: both sides hear about it once he has arrived.
+                // `teleport.sx` runs its `arrivalCmd` on this.
+                for (to, from) in [(target, caller), (caller, target)] {
+                    self.pending_actions.push(HostAction::SendToActor {
+                        target: to,
+                        sender: from,
+                        msg: "TeleportComplete".to_owned(),
+                        data: Value::Int(0),
+                    });
+                }
                 Vec::new()
             }
             "TeleporterMenu_Clear" => {
@@ -5415,7 +6327,22 @@ impl Host for WorldHost {
             "FrontEnd_StartScreen" => {
                 self.record_call(name, ImplKind::Stub);
                 let screen = args.first().map(Value::as_str).unwrap_or_default();
-                if (screen.to_ascii_lowercase().contains("transport")
+                // ❓ Stand-in: `WilburInventoryPg2` is the screen transmogrofier.sx opens. Until
+                // the inventory UI exists (F12/E10) it crafts the first affordable blueprint.
+                if screen.eq_ignore_ascii_case("WilburInventoryPg2") {
+                    match self.game_state.craft_next_blueprint() {
+                        Ok((bp_id, item)) => {
+                            println!("transmogrifier: crafted {item} from {bp_id}");
+                            self.sync_missions();
+                        }
+                        Err(Some(shortage)) => {
+                            println!("transmogrifier: cannot craft yet ({shortage})");
+                        }
+                        Err(None) => {
+                            println!("transmogrifier: no uncrafted blueprints owned");
+                        }
+                    }
+                } else if (screen.to_ascii_lowercase().contains("transport")
                     || screen.to_ascii_lowercase().contains("teleport"))
                     && !self.teleporter_items.is_empty()
                 {
@@ -5485,6 +6412,7 @@ impl Host for WorldHost {
                     a.action_start_time = now;
                     if name == "StartAction" {
                         a.motion_ends_at = Some(now + DEFAULT_ACTION_SECONDS);
+                        a.channel_motions.remove(&0);
                         let key = action.to_ascii_lowercase();
                         let group = a
                             .action_anims
@@ -5527,15 +6455,25 @@ impl Host for WorldHost {
             }
             "StartMotion" => {
                 self.record_call(name, ImplKind::Real);
+                // `StartMotion(name, start_frame, flags)`: the third argument is a flag word
+                // (Wilbur.exe `0x5b0a10`), not blend frames. The start frame is not modelled.
                 let motion = args.first().map(Value::as_str).unwrap_or_default();
+                let flags = args.get(2).map_or(0, Value::as_i32) as u32;
+                let now = self.time;
                 if let Some(a) = self.actors.get_mut(&caller) {
                     a.current_motion = Some(motion.clone());
-                    a.action_start_time = self.time;
-                    a.motion_ends_at = Some(self.time + DEFAULT_ACTION_SECONDS);
+                    a.action_start_time = now;
+                    let m = ChannelMotion {
+                        start: now,
+                        flags,
+                        length: None,
+                    };
+                    a.channel_motions.insert(motion_channel(flags), m);
                 }
                 self.pending_actions.push(HostAction::StartMotion {
                     actor: caller,
                     motion,
+                    flags,
                 });
                 Vec::new()
             }
@@ -5595,16 +6533,25 @@ impl Host for WorldHost {
             }
             "MotionEnded" => {
                 // Ended once the clip of the caller's last `StartAction` / `StartMotion` has
-                // played (length set by the viewer, else `DEFAULT_ACTION_SECONDS`). Was a stub
+                // played (length set by the viewer, else `DEFAULT_ACTION_SECONDS`): strictly
+                // past the end, as Wilbur.exe `0x4d3010` (`time > length`). Was a stub
                 // that always said "ended": hoplight.sx restarted its swing every few frames
-                // and never reached the `AnimFrame() >= 10` hit frame.
+                // and never reached the `AnimFrame() >= 10` hit frame. The argument is the
+                // layer (motion channel, `0x676e70` -> `0x4d3010`); a layer with no motion
+                // has ended.
                 self.record_call(name, ImplKind::Real);
                 let now = self.time;
+                let layer = args.first().map_or(0, Value::as_i32) as u32;
                 let ended = self
                     .actors
                     .get(&caller)
-                    .and_then(|a| a.motion_ends_at)
-                    .is_none_or(|t| now >= t);
+                    .and_then(|a| {
+                        a.channel_motions
+                            .get(&layer)
+                            .map(ChannelMotion::end)
+                            .or(if layer == 0 { a.motion_ends_at } else { None })
+                    })
+                    .is_none_or(|t| now > t);
                 vec![Value::Int(i32::from(ended))]
             }
             _ => {
@@ -5860,6 +6807,83 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn delay_holds_back_only_the_command_itself() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "Sand", [0.0; 3]);
+        host.load_ap_section(
+            1,
+            &kv(&[
+                ("entrycmd/commandDelayed", "True"),
+                ("entrycmd/commandDelay", "4"),
+                ("entrycmd/commandType", "sendMsg"),
+                ("entrycmd/commandTarget", "all"),
+                ("entrycmd/message", "late"),
+                ("entrycmd/sub1", "True"),
+                ("entrycmd/sub1/commandType", "sendMsg"),
+                ("entrycmd/sub1/commandTarget", "all"),
+                ("entrycmd/sub1/message", "now"),
+            ]),
+        );
+        let sent = |host: &mut WorldHost| -> Vec<String> {
+            std::mem::take(&mut host.pending_actions)
+                .into_iter()
+                .filter_map(|a| match a {
+                    HostAction::SendToAll { msg, .. } => Some(msg),
+                    _ => None,
+                })
+                .collect()
+        };
+        host.run_command_block(1, "entrycmd", 0);
+        assert_eq!(sent(&mut host), ["now"]);
+        host.advance(3.9);
+        assert!(sent(&mut host).is_empty());
+        host.advance(0.2);
+        assert_eq!(sent(&mut host), ["late"]);
+    }
+
+    #[test]
+    fn dying_resets_the_objects_of_unfinished_checkpoints() {
+        let mut host = WorldHost::new("test");
+        for (h, cp) in [
+            (1, "CP1"),
+            (2, "CP2"),
+            (3, "alwaysReset"),
+            (4, "neverReset"),
+        ] {
+            host.register_actor(h, format!("a{h}"), [0.0; 3]);
+            host.load_ap_section(h, &kv(&[("cpName", cp)]));
+        }
+        host.register_actor(5, "Start", [0.0; 3]);
+        host.load_ap_section(
+            5,
+            &kv(&[
+                ("cmd/commandType", "checkpointFinish"),
+                ("cmd/checkpointName", "CP1"),
+                ("cmd/sub1", "True"),
+                ("cmd/sub1/commandType", "checkpointStart"),
+                ("cmd/sub1/checkpointName", "CP2"),
+                ("cmd/sub1/ai/nRespawnLocation", "ai/nWorldLoc"),
+                ("cmd/sub1/worldPosX", "1"),
+                ("cmd/sub1/worldPosY", "2"),
+                ("cmd/sub1/worldPosZ", "3"),
+                ("cmd/sub1/ai/respawnHeading", "90"),
+            ]),
+        );
+        host.remember_placed();
+        host.run_command_block(5, "cmd", 0);
+        assert!(host.pending_actions.contains(&HostAction::SetCheckpoint {
+            pos: [1.0, 2.0, 3.0],
+            yaw: Some(std::f32::consts::FRAC_PI_2),
+        }));
+        for a in host.actors.values_mut() {
+            a.position[1] = 25.0;
+        }
+        assert_eq!(host.reset_to_checkpoint(), [2, 3]);
+        let heights: Vec<f32> = host.actors.values().map(|a| a.position[1]).collect();
+        assert_eq!(heights, [25.0, 0.0, 0.0, 25.0, 25.0]);
     }
 
     #[test]
@@ -6373,7 +7397,8 @@ mod tests {
         )
         .unwrap();
         assert!(host.pending_actions.contains(&HostAction::SetCheckpoint {
-            pos: [1.0, 2.0, 3.0]
+            pos: [1.0, 2.0, 3.0],
+            yaw: Some(0.0),
         }));
     }
 
@@ -6570,6 +7595,64 @@ mod tests {
             .unwrap(),
             vec![Value::Int(1)]
         );
+    }
+
+    fn native(h: &mut WorldHost, caller: u32, name: &str, args: &[Value]) -> Vec<Value> {
+        let sig = signature(name, -(args.len() as i32));
+        h.call_native(caller, name, args, &sig).unwrap()
+    }
+
+    #[test]
+    fn a_weapon_is_selected_by_name_or_by_its_place() {
+        let mut h = WorldHost::new("test");
+        h.register_actor(1, "cannon", [0.0; 3]);
+        for w in ["slow", "fast"] {
+            let args = [Value::Handle(1), Value::Str(w.into())];
+            native(&mut h, 1, "AiwAddWeapon", &args);
+        }
+        let selected = |h: &WorldHost| h.actors[&1].ai.selected_weapon.clone();
+        native(&mut h, 1, "AiwSelectWeapon", &[Value::Int(1)]);
+        assert_eq!(selected(&h).as_deref(), Some("fast"));
+        native(&mut h, 1, "AiwSelectWeapon", &[Value::Int(7)]);
+        assert_eq!(selected(&h).as_deref(), Some("fast"));
+        native(&mut h, 1, "AiwSelectWeapon", &[Value::Str("slow".into())]);
+        assert_eq!(selected(&h).as_deref(), Some("slow"));
+    }
+
+    #[test]
+    fn closing_a_tutorial_reports_it_done() {
+        assert_eq!(
+            tutorial_done_message("DodgeLeft"),
+            Some("LevelDodgeTutorialDone")
+        );
+        assert_eq!(tutorial_done_message("map"), None);
+    }
+
+    #[test]
+    fn relative_moves_and_turns_use_the_actors_own_axes() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let mut h = WorldHost::new("test");
+        h.register_actor(1, "tube", [1.0, 2.0, 3.0]);
+        h.actors.get_mut(&1).unwrap().base_yaw = FRAC_PI_2;
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        let f = Value::Float;
+
+        // Facing +X, "4 forward, 2 up" goes along +X.
+        let args = [Value::Handle(1), f(0.0), f(2.0), f(4.0), f(2.0)];
+        native(&mut h, 1, "MoveRel", &args);
+        h.advance(1.0);
+        assert!(near(h.actors[&1].position, [3.0, 3.0, 3.0]));
+        h.advance(1.0);
+        assert!(near(h.actors[&1].position, [5.0, 4.0, 3.0]));
+
+        native(&mut h, 1, "RotateRelY", &[Value::Handle(1), f(PI), f(1.0)]);
+        h.advance(0.5);
+        assert!((h.actors[&1].rot[1] - FRAC_PI_2).abs() < 1e-3);
+        h.advance(0.5);
+        // `RotateToY` is a world yaw, reached the short way round (270 -> 0 degrees).
+        native(&mut h, 1, "RotateToY", &[Value::Handle(1), f(0.0), f(0.0)]);
+        assert!((h.actors[&1].rot[1] - 1.5 * PI).abs() < 1e-3);
+        assert!(near(h.actors[&1].facing, [0.0, 0.0, 1.0]));
     }
 
     #[test]
@@ -6780,6 +7863,82 @@ mod tests {
         assert!(host.pending_actions.iter().any(|a| matches!(
             a,
             HostAction::TeleportAvatar { pos, .. } if *pos == [12.0, 3.0, -4.0]
+        )));
+        let told: Vec<u32> = host
+            .pending_actions
+            .iter()
+            .filter_map(|a| match a {
+                HostAction::SendToActor { target, msg, .. } if msg == "TeleportComplete" => {
+                    Some(*target)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [1, 2]);
+    }
+
+    #[test]
+    fn checkpoint_start_sets_the_respawn_point() {
+        let mut host = WorldHost::new("a1_egypt");
+        host.register_actor(1, "avatar", [1.0, 2.0, 3.0]);
+        host.register_actor(2, "cp_world", [0.0, 0.0, 0.0]);
+        host.register_actor(3, "cp_here", [0.0, 0.0, 0.0]);
+        host.avatar_handle = 1;
+        let sec = |kv: &[(&str, &str)]| -> Vec<(String, String)> {
+            kv.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        host.load_ap_section(
+            2,
+            &sec(&[
+                ("entrycmd/commandType", "checkpointStart"),
+                ("entrycmd/ai/nRespawnLocation", "ai/nWorldLoc"),
+                ("entrycmd/worldPosX", "159.5"),
+                ("entrycmd/worldPosY", "7.25"),
+                ("entrycmd/worldPosZ", "-129.5"),
+            ]),
+        );
+        host.load_ap_section(
+            3,
+            &sec(&[
+                ("exitcmd/commandType", "checkpointStart"),
+                ("exitcmd/ai/nRespawnLocation", "ai/nCurrentLoc"),
+            ]),
+        );
+        assert!(host.run_command_block(2, "entrycmd", 1));
+        assert!(host.run_command_block(3, "exitcmd", 1));
+        let set: Vec<[f32; 3]> = host
+            .pending_actions
+            .iter()
+            .filter_map(|a| match a {
+                HostAction::SetCheckpoint { pos, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(set, vec![[159.5, 7.25, -129.5], [1.0, 2.0, 3.0]]);
+    }
+
+    #[test]
+    fn place_actor_at_target_moves_the_triggering_player() {
+        let mut host = WorldHost::new("a1_egypt");
+        host.register_actor(1, "avatar", [0.0, 0.0, 0.0]);
+        host.register_actor(2, "trigger", [0.0, 0.0, 0.0]);
+        host.register_actor(3, "port", [5.0, 2.0, 9.0]);
+        host.avatar_handle = 1;
+        let p: Vec<(String, String)> = [
+            ("entrycmd/commandType", "placeActorAtTarget"),
+            ("entrycmd/nameOfInstance", "port"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        host.load_ap_section(2, &p);
+        assert!(host.run_command_block(2, "entrycmd", 1));
+        assert_eq!(host.actors[&1].position, [5.0, 2.0, 9.0]);
+        assert!(host.pending_actions.iter().any(|a| matches!(
+            a,
+            HostAction::TeleportAvatar { pos, .. } if *pos == [5.0, 2.0, 9.0]
         )));
     }
 
@@ -7224,6 +8383,65 @@ mod tests {
         host.advance(0.5);
         assert_eq!(in_progress(&mut host), 0);
         assert_eq!(motion_ended(&mut host), 1);
+    }
+
+    #[test]
+    fn motion_ended_follows_the_start_motion_flags() {
+        // Wilbur.exe 0x4d3010 / 0xf9a640: strictly past the end; bit 6 loops (never ends);
+        // bit 13 holds and ends 1/30 s late; bit 2 ends like a plain clip.
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Rat", [0.0; 3]);
+        let mut ended_after = |flags: i32, length: f32, t: f32| {
+            let args = [Value::Str("WALK".into()), Value::Int(0), Value::Int(flags)];
+            host.call_native(2, "StartMotion", &args, &signature("StartMotion", -3))
+                .unwrap();
+            host.set_motion_length(2, flags as u32, length);
+            host.advance(t);
+            host.call_native(
+                2,
+                "MotionEnded",
+                &[Value::Int(0)],
+                &signature("MotionEnded", 0),
+            )
+            .unwrap()[0]
+                .as_i32()
+        };
+        assert_eq!(ended_after(0, 1.0, 0.9), 0);
+        assert_eq!(ended_after(0, 1.0, 1.05), 1);
+        assert_eq!(ended_after(0x4, 1.0, 1.05), 1);
+        assert_eq!(ended_after(0x40, 1.0, 50.0), 0);
+        assert_eq!(ended_after(0x800, 1.0, 50.0), 0);
+        assert_eq!(ended_after(0x2000, 1.0, 1.02), 0);
+        assert_eq!(ended_after(0x2000, 1.0, 1.05), 1);
+        assert_eq!(motion_end_time(2.0, 1.0, 0x40), None);
+        assert_eq!(motion_channel(0x80_0040), 4);
+        assert_eq!(motion_channel(0x100 | 0x1_0000), 0);
+        // A loop on channel 4 doesn't hold up channel 0 (MotionEnded's argument is the layer).
+        let mut host = WorldHost::new("test");
+        host.register_actor(2, "Lazlo", [0.0; 3]);
+        for flags in [0x4, 0x80_0040] {
+            let args = [Value::Str("A".into()), Value::Int(0), Value::Int(flags)];
+            host.call_native(2, "StartMotion", &args, &signature("StartMotion", -3))
+                .unwrap();
+        }
+        // Lengths arrive after both starts, as from the viewer.
+        host.set_motion_length(2, 0x4, 1.0);
+        host.set_motion_length(2, 0x80_0040, 1.0);
+        host.advance(1.5);
+        let ended = |host: &mut WorldHost, layer: i32| {
+            host.call_native(
+                2,
+                "MotionEnded",
+                &[Value::Int(layer)],
+                &signature("MotionEnded", 0),
+            )
+            .unwrap()[0]
+                .as_i32()
+        };
+        assert_eq!(ended(&mut host, 0), 1);
+        assert_eq!(ended(&mut host, 4), 0);
+        assert_eq!(ended(&mut host, 7), 1);
+        assert_eq!(motion_end_time(2.0, 1.0, 0x4), Some(3.0));
     }
 
     #[test]

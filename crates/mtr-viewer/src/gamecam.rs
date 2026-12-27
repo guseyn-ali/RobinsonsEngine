@@ -77,6 +77,10 @@ pub enum CameraEvent {
         target_point: Option<[f32; 3]>,
         /// Stationary cameras: `path_time` seconds, then back to the previous camera.
         time_active: Option<f32>,
+        /// The camera's actor: told `EndPathFollowerCam` when the shot ends.
+        owner: Option<u32>,
+        /// `ai/isCutscene`: Wilbur stands still while it plays.
+        cutscene: bool,
     },
     PathCamClear,
     SetMainCamera {
@@ -136,6 +140,8 @@ struct PathCamState {
     time_left: Option<f32>,
     distance: f32,
     end_timer: f32,
+    owner: Option<u32>,
+    cutscene: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +170,8 @@ pub struct GameCamera {
     smoothed_target: Option<Vec3>,
     smoothed_eye: Option<Vec3>,
     view: CamView,
+    /// Path cameras whose shot ended this step, for the scripts (`EndPathFollowerCam`).
+    ended_path_cams: Vec<u32>,
 }
 
 impl GameCamera {
@@ -194,6 +202,7 @@ impl GameCamera {
                 target: [0.0, 1.0, 0.0],
                 fov_deg,
             },
+            ended_path_cams: Vec::new(),
         }
     }
 
@@ -238,6 +247,8 @@ impl GameCamera {
                 rig,
                 target_point,
                 time_active,
+                owner,
+                cutscene,
             } => {
                 self.path_cam = Some(PathCamState {
                     rig,
@@ -245,6 +256,8 @@ impl GameCamera {
                     time_left: time_active,
                     distance: 0.0,
                     end_timer: 0.0,
+                    owner,
+                    cutscene,
                 });
             }
             CameraEvent::PathCamClear => {
@@ -322,6 +335,8 @@ impl GameCamera {
                 time_left: None,
                 distance: 0.0,
                 end_timer: 0.0,
+                owner: None,
+                cutscene: false,
             });
             true
         } else {
@@ -331,6 +346,23 @@ impl GameCamera {
 
     pub fn view(&self) -> CamView {
         self.view
+    }
+
+    /// A camera marked `ai/isCutscene` is playing: the player can't move.
+    pub fn in_cutscene(&self) -> bool {
+        self.path_cam.as_ref().is_some_and(|p| p.cutscene)
+    }
+
+    /// The path camera's shot is over: back to the follow camera, and remember whose it was.
+    fn end_path_cam(&mut self) {
+        if let Some(o) = self.path_cam.take().and_then(|pc| pc.owner) {
+            self.ended_path_cams.push(o);
+        }
+    }
+
+    /// Path cameras that finished since the last call.
+    pub fn take_ended_path_cams(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.ended_path_cams)
     }
 
     pub fn apply_manual_orbit(&mut self, dyaw: f32, dpitch: f32, hold_secs: f32) {
@@ -391,7 +423,7 @@ impl GameCamera {
                 finished |= *left <= 0.0;
             }
             if finished {
-                self.path_cam = None;
+                self.end_path_cam();
             }
             return;
         }
@@ -566,6 +598,35 @@ mod tests {
             node_pose: None,
         });
         assert!(matches!(gc.scripted, ScriptedMode::None));
+    }
+
+    #[test]
+    fn cutscene_path_cam_holds_the_player_and_reports_its_end() {
+        let mut gc = GameCamera::new(0.0, 0.3, 3.5, 65.0);
+        gc.handle_event(CameraEvent::PathCamStart {
+            rig: CamRig::Fixed([0.0, 2.0, 0.0]),
+            target_point: None,
+            time_active: Some(1.0),
+            owner: Some(42),
+            cutscene: true,
+        });
+        assert!(gc.in_cutscene());
+        assert!(gc.take_ended_path_cams().is_empty());
+        gc.end_path_cam();
+        assert!(!gc.in_cutscene());
+        assert_eq!(gc.take_ended_path_cams(), vec![42]);
+        assert!(gc.take_ended_path_cams().is_empty());
+        // A camera the scripts switch off themselves reports nothing.
+        gc.handle_event(CameraEvent::PathCamStart {
+            rig: CamRig::Fixed([0.0, 2.0, 0.0]),
+            target_point: None,
+            time_active: None,
+            owner: Some(7),
+            cutscene: false,
+        });
+        assert!(!gc.in_cutscene());
+        gc.handle_event(CameraEvent::PathCamClear);
+        assert!(gc.take_ended_path_cams().is_empty());
     }
 
     #[test]

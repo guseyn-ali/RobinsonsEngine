@@ -190,6 +190,16 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Touches:** `crates/mtr-formats/src/varlib.rs`, `crates/mtr-tool/src/varlib.rs`, `scripts/scan-all.sh`, `docs/formats.md`
 - **Inputs:** `data/var/weapons/weapons.lib` (`VLIB` v`0x100`, 210 records, 319 keys, 4027 fields, 37,658/37,658 bytes accounted). `mtr varlib scan` and `mtr varlib weapons` decode all 6 player weapon/upgrade definitions.
 
+### F17: Driven-key animation `0x98` / `0x99` / `0x9A` (and events `0x9B` / `0x9C`)
+- **Status:** mostly done (Claude, branch ai/S1-egypt-playable): `0x98`/`0x99`/`0x9A` decoded,
+  `mtr driven list/scan` (8 levels, 1,242 animated nodes, 5,964 curves, 0 problems), played in the
+  viewer through `TriggerAnimatedInstance` (also controllers with no start/end values or no driver
+  name, and the second driver `ai/driver2_*`). Open: `0x9B`/`0x9C` (particle and sound events keyed to
+  drivers, `~b(curve,driver)`), the `Time` driver, flag bits, whether collision follows (`0x281`).
+  · **Size:** M
+- **Touches:** `crates/mtr-formats/src/driven.rs`, `crates/mtr-tool/src/driven.rs`,
+  `crates/mtr-viewer/src/driven.rs`, `scripts/scan-all.sh`, `docs/formats.md`
+
 ---
 
 ## Engine (viewer → game)
@@ -214,10 +224,25 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Goal:** apply `texture_transform_uvel` (F5) and play `0x87` animated-texture frames.
 
 ### E5: Characters in every level
-- **Status:** open · **Size:** M (better after F1/F2)
-- **Touches:** `viewer/src/cast.rs`
+- **Status:** partial · **Size:** M (better after F1/F2)
+- **Touches:** `viewer/src/cast.rs`, `main.rs`
 - **Goal:** extend the name→model table beyond the 4 levels covered, or derive it from
   the scripts once F2 lands.
+- **Done:** the level's `.AP` is the game's own mapping: a placed actor's section gives
+  `model_name=characters/<model>.dbl` and `mdb1=characters\<anim>.mdb`. It agrees with the
+  hand-made table for every character in it (Franny, Carl, Lazlo, Grandpa Bud, Zumzats,
+  Spike, Frankie: same model, and `mdb1` is the file the bone match picked). The viewer now
+  also casts `.AP` sections run by `human.sx` or `bowlerhat.sx` with a `characters/` model,
+  playing `mdb1` first. That adds all 13 `human.sx` people (9 `a1_sciencefair` kids, 4
+  `a2_oldtown2` orphans) and the 4 `a1_sciencefair` Bowler Hat Guys, 0 load problems over
+  every level. The kids' `mdb1` covers only 30–39% of their skeleton (the rest are `ol …` /
+  `olxyz …` / `unscale …` helper bones no clip drives), so an `.AP`-named file is taken
+  whenever it animates any bone. Checked by eye with `--fly --at <node>` screenshots: the
+  kids and Bowler Hat Guy stand upright in their stance with feet on the floor; the owner
+  also checked the `a1_sciencefair` kids in the window with `--scripts` (walk, stop, idle).
+- **Open:** the other 203 `.AP` `characters/` models (enemies, turrets, cannons, pigeons,
+  magnifiers, …) need their AI, so they are left out; `a3_robinson` Lizzy still has no
+  fitting animation file (`no animation file fits lizzy_low`).
 
 ### E6: Load levels the way the game does
 - **Status:** open · **Size:** M
@@ -237,7 +262,7 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Done:** `PlayerState` state machine + `wilbur.mdb` clips (`Ground`, `Air`, `LedgeHang`, `LedgeShimmy`, `LedgePullup`, `Climb{Low,Medium,High}`, `Ladder`, `Sidle`, `PushPull`, `Landing`); headless `--input` & `--trace-player`; `--collision-tags` (`T` toggle); synthetic unit tests for every move.
 - **Review fixes (K11, Claude):** ledge grabs and climbs only on `climbable` (SurfType 7) walls, a **hypothesis** (`--grab-anywhere` turns it off), which stopped Wilbur escaping `a1_sciencefair` over its boundary wall; shimmy holds `LEDGEHANG` (no shimmy clip exists); thin ladders (the sciencefair gate) are climbed over when there is floor beyond, and a ladder jump-off only moves straight back; sidling ignores forward/jump and only steps off onto floor; landings after small and running drops no longer stop him (only `FallRecover` does); pushables move: their model, their collision (moving triangles in `CollisionWorld`; props without any collision get their node's bounding box, guessed), they stop at walls and can't be grabbed through walls; sidle zones and pushables survive the scripts' collision rebuilds.
 - **Verified in real levels (headless traces):** `a1_egypt` climbable ledge near `R1_PressurePlate_2` (ClimbLow onto the step, then LedgeHang → LedgePullup onto the 2.06 m dais; screenshot checked); `a2_oldtown` ClimbMedium; `a1_subbasement` PP_Vase9 pushed/pulled 1.77 m from `Blip2` (screenshot shows the vase moved), `a1_subbasement2` SodaPack1 pushed 2.0 m; `a1_robinson` `SIDLE_ENT2` sidle; sciencefair gate climb; walk-and-jump sweep over 5 levels × 8 headings with no fall out of a level that the level itself doesn't have.
-- **Open:** ladders that are objects (`Ladder1_*`, `Sand_Ladder`, `FireEscape_Ladder*`) aren't climbable yet; the only `ladder`-tagged surfaces are the sciencefair gate and fence strips; is `climbable` really the ledge marker; constants marked `// guessed` in `player.rs`; in-window feel.
+- **Open:** ladders that are objects (`Ladder1_*`, `FireEscape_Ladder*`) aren't climbable yet unless the level has a `ladder…` path (S1 added those; 16 in 9 levels); the only `ladder`-tagged surfaces are the sciencefair gate and fence strips; is `climbable` really the ledge marker; constants marked `// guessed` in `player.rs`; in-window feel.
 
 ### E9b: Wilbur's combat & gadgets (charge ball, Havoc gloves, hits, health)
 - **Status:** done (Antigravity + Claude K11/K12, branch ai/E9b-gadgets-combat; owner window-tested 2026-12-04) · **Size:** L · **Depends:** F16, E9a
@@ -370,6 +395,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - Interactive window playtest of enemy chase and combat.
   - Running the anim scripts themselves (follow-up card: root motion, `SG_StartMotion` helpers
     with variable motions, sounds and effects keyed to frames).
+  - `StartMotion` flags (branch `ai/R5-motion-flags`): the viewer loops on bit 6 (not on the
+    clip name) and blends out on bit 2. `MotionEnded(layer)` is per channel and strict, from
+    the recovered update `0xf9a640`. Still open: channels in
+    the renderer, start frames, and bit 18.
   - ~~Actor-actor collision~~: done in E25.
   - `sentry.sx` outside `SentryGlssCntr` (`LO_Spawners_go` / `LO_Sentryspawner2`).
   - End-to-end runs of `bug.sx`, `spike.sx`, `robotscrewball.sx`, `zumzat.sx`.
@@ -423,6 +452,224 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Check:** gate ant trace: y follows `path_grunt_gate`, no 1.6 m drop; a2_altfuture wall ants
   in a screenshot; scans, traces and enemy runs as usual.
 
+### S1: Story mode, level 1: `a1_egypt` playable start to exit
+- **Status:** in progress (Claude, branch ai/S1-egypt-playable) · **Size:** L · **Depends:** E9a, E18, F17
+- **Touches:** `crates/mtr-viewer/src/{scripts,player,driven,main,input_script,collide,play}.rs`,
+  `crates/mtr-vm/src/{world_host,natives}.rs`
+- **Done:** standing on `ActorOn`/`ActorOff` objects (pressure plates) sends those messages and makes
+  them solid; Wilbur's feet bridge small gaps (the plate sits 7 cm inside its pit); the play world
+  is rebuilt once play starts, so props made solid at load count from the first frame; the
+  headless `--input` loop syncs scripts every frame like the window; the collision overlay mesh is
+  only rebuilt while shown (a moving door cost ~25 ms a frame); driven animation (F17).
+  Verified headless: plate → `Door4` rises; running (Shift) gets through before it closes; the
+  Room 1 walk-in triggers start `Fall1`, `Fall1B`, `fall4`, `fall5`, `fall9`; a pillar falls by eye.
+  Animated pieces are solid (Room 1's breakable tiles have no level collision under them;
+  without this, walking on them dropped Wilbur into `Death_Area1`, found in the owner's window
+  test); a chunk that falls takes Wilbur with it. Collision layers (`0x280` slots switched by
+  `collisiontoggle.sx`): the rotunda's layer 2 starts off, which frees the way from the stairs to
+  `CP1b` (owner's test was walled in). Headless autopilot `--goto "x,z;..."` (jumps when stuck):
+  `--at Trigger_Set2 --goto "20,-12;30,-12;38,-12;40.5,-5.5;46,-5.5"` reaches `CP1b` and x 45.
+  Owner's window run then went through Room 3 to `CutsceneTrigger2`. A `sendMsg PlayCutScene`
+  command (no script handles it; 5 in the install) now plays the `.cut` in its `data`
+  (`egy001.cut`), and when a cutscene ends Wilbur is put where its `MainCharacter` track ends: for
+  `egy001` that is exactly `CP1b_Start` (182.58, 1.33, -129.84) in the sand room, 70 m from the
+  hole he falls through. Room 3's floor collapses as you go (`Trigger_Set14` drops the `Fall14`
+  pieces): the gap at x 70.5–71.5 and another at x 77 need a jump; running straight in falls to
+  `Death_Area1` and restarts at `CP1` (the next checkpoint, `CP1b_Start`, is in the sand room).
+  Checked headless: `--at R1_PressurePlate_1 --goto "55.6,-9,3;80,-8.5" --run --input Space@5.75`
+  clears the first gap (`x,z,wait` waypoints wait on the plate while `Door2` opens).
+  Ladders are `0x203` paths named `ladder…` (see `docs/formats.md`), so the sand room's
+  `Ladder_room2` now climbs to the `CP2_Start` ledge: `--at CP1b_Start --goto
+  "161.8,-126.3;161.2,-128.2;160.8,-129.0;159.3,-129.9,3" --walk 16 --screenshot …` climbs y 1.3 →
+  6.5, steps onto the ledge and enters `CP2_Start` (screenshot checked).
+  Controls as in the game (owner): Wilbur always runs (no run button), and jump only acts where
+  there is something to jump to. `wilbur.sx` `JumpTo` jumps at a target the engine picks (its
+  scanner is in the packed exe): forward 5 m/s (3.5 under 1.75 m), timed to land on it,
+  `JumpSmall`/`JumpBig`/`JumpLedge`; `biped.var` gravity -22 matches ours. The viewer's scanner
+  (guessed): a gap starting within 1.5 m with floor past it (up to 4 m), a raised floor up to
+  1 m, a climb, or a ledge to jump up and grab; else nothing. Room 3's gaps are real: the static
+  floor has 1 m holes at x 70.5 and 76.5 under `Egypt_Room2_BrokenFloor7`, whose `Fall14` keys
+  drop at 1.0–1.5 s, before Wilbur can get there; `R1_WalkinTrigger12` (x 69.7) sends
+  `Tutorial jump`. Checked headless: holding Space from x 65 jumps exactly at both gaps and
+  reaches x 99; Room 1's 0.75/0.85 m ledges are climbed (`ClimbLow`). A jump press counts for
+  0.5 s (guessed buffer): the owner fell into the second gap (x 77) because the jump only fired
+  in the last 1.5 m, 0.3 s at running speed; now one tap ~2–3 m early clears each of Room 3's
+  three gaps (x 70.5, 77, 95).
+  Edge guard (owner: invisible walls stop you at Room 3's gaps; nothing in `0x280`, `0x281` is
+  a spatial tree, no script or `biped.var` setting, so it is engine code): Wilbur won't walk
+  where there is no floor within the level's `scene.var` `fallToDeathDistance` (8 m in most
+  levels) and none 0.6 m on; he slides along the edge. Checked: without Space he stops at
+  x 69.97 by the first gap.
+  Rest of the route, checked headless in two runs (`--at CP2_Start`, then
+  `--at R3_WalkinTrigger5`, with `--goto` waypoints):
+  - Sand room: three jumps up the ledges, both sidle ledges (`SidleSteps1`/`2`), the crumbling
+    path (`Set68`–`78`), then the rope bridge. Sidle boxes sit only at each end of a ledge; between
+    them he keeps sidling while the floor is a narrow ledge, and the step hugs the wall (the
+    ledges are ~0.5 m wide and curve). The bridge's middle has no planks or collision: a 6 m
+    gap that `R3_WalkinTrigger3` marks `Tutorial bigjump`, so the jump scanner now reaches 7 m
+    (guessed). Behind him `COLL_trig_sandBridge` drops layer 30, the bridge end.
+  - Room 4: `R1_PressurePlate_3` opens `Door5`; pushing `PUSHPULL_STATUE` 4.6 m west puts it on
+    `R4_PressurePlate_1`, which now counts pushed props as well as Wilbur, so `R4_Door1` stays
+    open.
+  - Room 5: `R5_WalkinTrigger2` runs `placeActorAtTarget R5_port1` (new: no level gives it a
+    target, every destination is a player port, so it places the player). `R5_WalkinTrigger3`
+    sends `R5_DeathTrigger1` after him (+65 m in 12 s); running he stays ahead and reaches
+    `R5_LevelSwitch`, `SwitchLevel("A1_Robinson")`.
+  Camera cutscenes (owner: Room 5 is a chase from a rolling stone head): `pathfollowercam.sx`
+  cameras with `ai/isCutscene=True` now hold Wilbur still, and when the shot ends the camera is
+  sent `EndPathFollowerCam`, so its `ai/stopMsg` goes out. That chains the sand-room intro
+  (`R3_Camera1` -> `R3_Camera2_go`: the second shot, `Sand_Ladder` tips, layer 31 off) and
+  Room 5 (`R5_Camera1` -> `Go_Controller_Set43`: the `Head` rolls, `Fall43` over 23 s, and
+  `R5_WalkinTrigger3` turns on). That trigger fires for Wilbur already inside it only through
+  `walkintrigger.sx` `HandleD_Activate`, which needed the `ActorValid` native (exe handler
+  0x5be110, 1 arg, returns int; 49 calls in 21 scripts, was unknown and returned 0). Checked
+  headless: the chase runs, `R5_DeathTrigger1` follows, Wilbur outruns it; a shot looking back
+  shows the stone ball rolling behind him. `R3_Cam1target1`/`R3_Cam2target1` don't exist in the
+  level, so those shots look at Wilbur (guessed). vm scan: 0 faults; with `ActorValid`
+  a1_sciencefair runs 5 more messages.
+  Checkpoints: the level's `checkpointStart` `.AP` commands now set the respawn point (before,
+  every death went back to the level start). `CP2_Start` gives an exact spot by the ladder top;
+  the others use where Wilbur is, or a named point.
+  Headless runs no longer pile up GPU writes: moving pieces rewrote their vertex buffers every
+  frame with nothing submitted until the shot (~30 MB per simulated second; long runs ran the
+  owner's laptop out of memory). The loop now flushes once a second: peak 0.9–1.0 GB.
+- **Open:** the jump scanner's ranges are guesses (7 m for the bridge); the `Tutorial`
+  messages show no hint yet. Holding Space on `R1_PressurePlate_1` makes a small jump (it did
+  before the 7 m change too). Walk-in triggers marked `pushpull_included` still test only
+  Wilbur. Camera cutscenes can't be skipped yet (`ai/abortable`). Is the sand-room
+  ledge edge a stop (like Room 3) or a fall into the sand? (asked the owner).
+  `Room_02BrokFloor6`/`15`/`16` (never animated, no collision under them) in Room 1's north-west corner still drop Wilbur.
+  `Sand_Ladder` tips over (`event1` on `R3_Camera2_go`, which also drops layer 31) but nothing in
+  the `.AP` sends that message, and its ladder path stays climbable.
+- **Next:** owner play-test of the whole level in the window. Then the next story levels:
+  `a1_robinson` → `a1_subbasement` → … → `a2_robinson`.
+
+### S2: Story mode, level 2: `a1_robinson` hub & mission loop
+- **Status:** in progress (Antigravity, branch `ai/S2-a1-robinson`, off `ai/S1-egypt-playable`) · **Size:** L · **Depends:** S1, E22, E9b
+- **Touches:** `crates/mtr-formats/src/tables.rs`, `crates/mtr-vm/src/{game_state,lib,world_host}.rs`,
+  `crates/mtr-viewer/src/{scripts,combat,cutscene,main}.rs`
+- **Done:**
+  - Data-driven Mission Manager (`mission.hog` `*.MISSION`, `inventoryInfo.sca`, and `transmogrifierInfo.sca` loaded into `GameState`): parses `requireditem`, `requireditemtocomplete`/`count`, `cutscene`/`endcutscene`, `talkto`/`inventoryupdate`, and blueprint resource costs (`metal`, `synth`, `org`, `itemN`).
+  - Wired `StartMission`, `MissionTaskComplete`, `RestoreMissionStates`, `GetMissionState` (resolves actor `ai/missionName`), case-insensitive `pd:` persistent globals, and `ScriptWorld::call_actor_function` (`OnInteraction`).
+  - Interact (`I`) now talks to active mission NPCs (`franny`, `unclelazlo`, `grandpabud`, `unclegaston`, etc.) and invokes scripted `OnInteraction` (so `Transmogrifier` runs `Transmogrofier.sx` -> `FrontEnd_StartScreen("WilburInventoryPg2")` and crafts owned blueprints when resources are met).
+  - Collected pickups (`organic`, `metallic`, `synthetic`, gadgets) now update `GameState` inventory and re-evaluate missions.
+  - Scanner (`weapon:scannerSweep`) now scans `propScannable` actors (`s:<propScannableName>` + `ScanToggler` `"scanned"` message) and locks onto the aim-assist-selected target so `garage_panel` (priority 1) isn't blocked by `door_lobby` (priority 0).
+  - `cutscene::resolve_cut_path` resolves extensionless and mixed-case mission cutscene names (`fy_001` -> `fy_001.cut`, `lz_001.cut`, `fy_004.cut`, `gb_001.cut`).
+  - Verified headless in `a1_robinson`: Mission 0 (`mainzero`) end-to-end — talk to Franny (`fy_001.cut` + `pd:repairdoorstart`), talk to Uncle Lazlo (`lz_001.cut` + `bprint:scanner`), gather 10/10/10 (`pd:gathered10`), craft `weapon:scannerSweep` at `Transmogrifier` (`pd:builtScanner` -> `pd:scandoor`), scan `garage_panel` (`s:SO_keypad` -> `pd:scandoor_finished` -> `pd:fetchscannercomplete` + `fy_004.cut`, screenshot checked by eye); talk to Grandpa Bud (`gb_001.cut` + `pd:grandpastart`); `Switch_Level_Trigger3` after `garagedoor_go` -> `SwitchLevel("A1_subbasement")`.
+- **Review (Claude, K1):** E9b's open item "aim assist ignores propTargetablePriority" was
+  real: `.AP` values are strings and `Value::as_i32` read them all as 0, so `garage_panel`
+  (priority 1) lost to `door_lobby` from most angles. Fixed. Mission 0 re-run headless in
+  segments (Franny → Lazlo → craft at the Transmogrifier, walked to from Lazlo's lab →
+  scan from the side → `fy_004`; Grandpa Bud after). Lazlo and Grandpa Bud correctly refuse
+  before their gates. Egypt routes give the same results as S1. Mission natives,
+  `GetMissionState`'s 0/1/2 and the auto-craft stand-in are now marked ❓ (stubs in scans).
+- **S3 play-test fix (Claude, 2026-12-22):** the owner was stuck after Lazlo gave the scanner
+  blueprint. Two causes. Enter dropped the skipped part of a cutscene, including `lz_001.cut`'s
+  `tubetrigger` that raises the storage tube; skipping now runs the remaining events without
+  sound (`--input Enter@t` does it headless). In `a1_robinson_storage` the Disassembler sits on
+  a stand (steps of 0.9, 1.4, 1.6 m) and the way back to the tube is a 2.3 m step, none
+  `climbable`; Space now climbs any ledge but `nojump` (see `docs/exe-notes.md`). Checked
+  headless in segments: talk → skip → tube → climb → collect → disassembling yields all three
+  ingredients → tube back → Transmogrifier crafts `weapon:scannerSweep` (ingredients and
+  Disassembler given with `--give` for the last leg). Three documented `a1_egypt` jump routes
+  end where they did. 🔍 Not played in the window; Space may now reach ledges elsewhere that
+  the game would not allow.
+- **Open:**
+  - (Done in S3) Mission 1 (`mainone`) full walkthrough across hub sub-levels: Grandpa's teeth (`mission:grandpasteeth` in Music Room), Uncle Art (`a1_robinsonhouse_ext` + 5 Zumzats), Aunt Billie (`a1_robinson_trainroom`), Uncle Lazlo (`bprint:housekey` + `skeleton_alloy`), Uncle Gaston's Cannon Room challenge (`pd:ccComplete` -> `YoureDoneDell` -> `garagedoor_go`).
+  - Transmogrifier UI screen (`WilburInventoryPg2`) currently auto-crafts the highest-priority affordable owned blueprint until `F12`/`E10` UI screens land.
+  - Owner in-window play-test of `a1_robinson`.
+
+### S3: Story mode, Mission 1 in `a1_robinson` (`mainone`)
+- **Status:** done, merged 2026-12-27, full play-test still to do (Claude, branch `ai/S3-a1-mission-one`, off `ai/R5-mission-natives`) · **Size:** L · **Depends:** S2, R5
+- **Touches:** `crates/mtr-vm/src/*`, `crates/mtr-formats/src/varlib.rs`,
+  `crates/mtr-viewer/src/{scripts,main,combat,collide,pickups,cutscene,input_script,route}.rs`
+- **Done:** every step of the mission completes headless, in segments that start from flags set by
+  hand: Grandpa Bud → frog → Uncle Art → glove → zumzats → Billie's train puzzle → Lazlo →
+  storage-room alloy → key → cannon room → Gaston's challenge → garage door →
+  `SwitchLevel("A1_subbasement")`. What the exe does is in `docs/exe-notes.md` § S3.
+  - Cannons: actors with only an `anim1` script now run it (43 in the install), so
+    `MeatballCannon2.sx` fires. Speed, damage and model come from `weapons.lib` (10 m/s, 100,
+    `meatball`); balls are drawn. One hit kills; talking to Gaston again restarts the course.
+    A replay dodges to the end in 8.3 s; screenshot checked.
+  - The house train now runs. Moving objects carry Wilbur only when he stands on them (before,
+    anything within 3 m did, and the train swept him out of the level).
+  - Rerun on the final build: Mission 0 steps, Egypt routes, storage tube and lift, house to glove.
+  - Headless `--goto`: `@node` finds a route, `=node` turns to it, `!E` taps a key, `|` goes on in
+    the next level.
+- **Stand-ins ❓:** the hamster-ball ride and the ChargeBall match are skipped; help pages count as
+  read at once.
+- **Guesses 🔍:** enemy shots pass through the back of collision walls (the cannons stand behind
+  one); the disassembler's probe goes on along the beam (11 m reach); a bone's position and
+  direction are the actor's.
+- **Open:**
+  - Not played in the window, nor in one run from start to end.
+  - `a1_subbasement` `LO_Elevator1`: the ride up works; riding down, Wilbur drops ahead of the lift
+    and is taken up again (same before this branch).
+  - From the tube by Franny the train room is listed as locked; the tube in the yard gets there.
+  - Garage door: the level switch was seen, but not Gaston's exit message opening the door.
+  - The charge glove appears again when already owned; `pd:storageroomcomplete` isn't checked.
+  - `ActorPauseScripts`, pickup launch motion, climbable props.
+
+### S4: Story mode, level 3: `a1_subbasement`
+- **Status:** in progress (Claude, branch `ai/S4-a1-subbasement`, off `ai/S3-a1-mission-one`) · **Size:** L · **Depends:** S3
+- **Touches:** `crates/mtr-viewer/src/{collide,scripts}.rs`, `crates/mtr-vm/src/world_host.rs`
+- **Done:** objectives 1 and 2 of 4 complete headless in one run from the level start (given
+  `disassembler1` and `chargeglove1`): take apart the box in front of `CB_Trigger1`, charge it,
+  the clock runs, the receptionist wakes (`mainzerosubone`); past the flywheels (their collision
+  goes off 8 s after the shot) and the scanner beams; the CamBot raises its alarm, the vault door
+  shuts, the hand reader gives `mainzerosubtwo` (`pd:SBAlternateWay`).
+- **Guesses 🔍:**
+  - `damage1` triangles on collision layer 0 aren't solid (the two scanner sheets close the only
+    corridor and hold the alarm's walk-in triggers). No damage dealt. Also affects
+    `a1_subbasement2`, not checked there.
+  - Triggers test Wilbur's body (0.3 m radius), not two points: `Snd_AccessDTrig` is 0.5 m wide
+    and against a wall. Applies to every trigger.
+  - CamBot spotlight: the exe's test is unreadable, so it catches Wilbur within 6 m on the
+    ground with line of sight.
+- **Open:** objective 3 (`guardianfound`, in `a1_subbasement3`) and 4 (boss); the route from the
+  vault to `LevelSwitch` (`A1_SubBasement2`). Not played in the window.
+
+### V1: Visual check of the first six levels
+- **Status:** done, merged 2026-12-27 (Claude, branch `ai/V1-visual-check`, off `ai/S4-a1-subbasement`) · **Size:** M · **Depends:** S4
+- **Touches:** `crates/mtr-formats/src/{anim,skeleton}.rs`,
+  `crates/mtr-viewer/src/{scene,gpu,play,cast,cutscene,scripts,main}.rs`
+- **Done:** looked at frames from `a1_egypt`, `a1_robinson`, `a1_robinsonhouse_ext`,
+  `a1_robinson_trainroom`, `a1_robinson_storage` and `a1_subbasement`. Fixed:
+  - Wilbur wore every gadget at once; now only what he owns, in cutscenes too.
+  - The garden and train room drew both acts' skies over each other.
+  - Pieces that start hidden were drawn (white slabs in Egypt).
+  - Light shafts were solid white; tinted windows were a dot pattern.
+  - Sleeves, elbows and shoulders were bent; Lazlo, Carl and Gaston stood arms out.
+  - Characters and props use the level's own lights.
+  - Eight headless routes and cutscenes log exactly the same as before the change.
+- **Then, after the owner's look at `a1_egypt`:** the sand room was a mess, rocks shook, and rising sand
+  did nothing. Fixed:
+  - Sand, slabs and rock pieces were drawn in mid-air or never hidden (split nodes, start pose, arrays).
+  - Falling pieces follow the game's own curve shapes. The small rumble before a fall (≈3 cm) is the game's.
+  - Sand starts at the bottom, rises 0.83 m/s, kills Wilbur, and he restarts at the checkpoint with sand
+    and rocks put back. Same for Room 5's stone (caught, restarted, then won, headless).
+  - A jump still counts 0.25 s after a plank drops away (🔍 guessed), and he no longer hovers at an edge
+    whose floor has gone.
+  - Correction to S1: until now `R5_DeathTrigger1` never actually moved its kill box. It does now; a runner
+    who jumps the blocks finishes about 10 m ahead, one who climbs them is caught.
+  - Checked headless: the whole sand climb, 50 s of standing still (dies twice), Rooms 4 and 5, 18 spots
+    by eye, 7 other levels against the old build.
+- **Then a grey slab on the stairs to Lazlo's lab** (owner): the viewer drew every room at once. It now
+  follows the levels' visibility regions (chunks `0x68`/`0x69`, `mtr vis`).
+- **Then Wilbur walked through the closed foyer doors** (owner): only furniture and script-toggled
+  objects were solid. Objects now follow their `.AP` setting `collideWithPlayers`, as in the game.
+  Checked headless against the old build: 56 routes and starts in 21 levels; what changed is Wilbur
+  stopping at things he used to pass through. Later levels only at their start.
+- **Then Franny's teeth stuck out through her lips** (owner): animation keys moved bones along the parent's
+  axes instead of their own, and her two right lip-corner bones shared one track. The first also bent
+  Wilbur's mouth, the foreman's limbs, MiniSentry and the broken pieces of furniture (182 of the 201
+  animation files hold such keys). Checked by eye: Franny, Wilbur, Lazlo and Bud
+  talking, 8 robots and creatures, 4 objects. Later cutscenes not looked at.
+- **Guesses 🔍:** ambient light, directional scale, which clips are layers, which textures are
+  tinted glass (see `docs/formats.md`).
+- **Open:** heads don't turn to follow Wilbur (`FOLLOW`), lights don't flicker, later levels not
+  looked at, not checked in the window.
+
 ## Research (original executable)
 
 ### R1: Study Wilbur.exe (notes only)
@@ -472,6 +719,18 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   ant/hoplight combat logs byte-identical to main, baseline screenshot md5 unchanged.
 - **Left:** `Matrix3x3RotateAxisAngle` (stub), actor orientation matrices (yaw-only guess),
   the 141 natives that run through SecuROM, guarded-block cleanup, typed variables.
+
+### R5: Mission manager natives from `Wilbur.exe`
+- **Status:** done, merged 2026-12-27 (Claude, branch `ai/R5-mission-natives`, off `ai/S2-a1-robinson`) · **Size:** M
+- **Touches:** `crates/mtr-formats/src/tables.rs`, `crates/mtr-vm/src/{game_state,world_host}.rs`, `docs/exe-notes.md`
+- **Done:** read the mission update (`0x428720`), `MissionTaskComplete`, `StartMission`,
+  `RestoreMissionStates`, the grant helper and the task layout. The port now follows them:
+  add-once grants, item completion only for `inventoryupdate` tasks, `endcutscene` plus a
+  `<name>_go` broadcast, and `MissionTaskComplete` with its hard-coded story steps. See
+  `docs/exe-notes.md` § R5.
+- **Open:** five helpers sit behind SecuROM (task start, AddTask, parent notify, the
+  `CEncounter` state getter, the 0.5 s tick entry), so the NPC talk path and the exact
+  `GetMissionState` values stay 🔍. The port has no stored task state.
 
 ### R3: Study `Wilbur.exe` for behaviour & remaining systems (notes only)
 - **Status:** done (R3 branch `ai/R3-exe-behaviour`, Part A skipped by owner) · **Size:** L · **Depends:** R1, R2

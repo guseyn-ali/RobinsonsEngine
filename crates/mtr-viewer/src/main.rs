@@ -1,7 +1,8 @@
 //! Real-time viewer for Meet the Robinsons models, levels and animations.
 //!
 //! Levels open in play mode: Wilbur at the spawn point, W/A/S/D to walk (relative to the
-//! camera), Shift to run, Space to jump, mouse to orbit the camera (click to capture it),
+//! camera; he always runs, as in the game), Space to jump or climb where there is something to
+//! jump to or climb, mouse to orbit the camera (click to capture it),
 //! scroll to zoom, R to respawn, F to switch to a free-flying camera and back.
 //!
 //! Free camera: move the mouse to look · W/A/S/D move · E/Q up/down · Shift faster · scroll
@@ -14,6 +15,7 @@ mod cast;
 mod collide;
 mod combat;
 mod cutscene;
+mod driven;
 mod gamecam;
 mod gpu;
 mod input_script;
@@ -24,6 +26,7 @@ mod pickups;
 mod play;
 mod player;
 mod post;
+mod route;
 mod scene;
 mod scripts;
 mod sfx;
@@ -66,6 +69,9 @@ struct Cli {
     /// Render one frame off-screen to this PNG and exit
     #[arg(long)]
     screenshot: Option<PathBuf>,
+    /// With --screenshot: name the level geometry under pixel X,Y, nearest first
+    #[arg(long, value_name = "X,Y")]
+    pick: Option<String>,
     /// Image size for --screenshot, WIDTHxHEIGHT
     #[arg(long, default_value = "1280x720")]
     size: String,
@@ -104,7 +110,7 @@ struct Cli {
     /// Screenshots in play mode: hold W for this many seconds first
     #[arg(long, default_value_t = 0.0)]
     walk: f32,
-    /// Screenshots in play mode: run (hold Shift) while walking
+    /// Screenshots in play mode: run while walking (no effect now: Wilbur always runs)
     #[arg(long)]
     run: bool,
     /// Headless input script (e.g. "W:0-1.5,Shift:0-1.5,Space@0.6,E@2.0")
@@ -132,6 +138,16 @@ struct Cli {
     /// after the warm-up, before --fire-warp; the window sends it 1 s after loading.
     #[arg(long)]
     send_msg: Option<String>,
+    /// Screenshots: seconds of script time to run after --send-msg (e.g. to watch a driven
+    /// animation it started)
+    #[arg(long, default_value_t = 0.0)]
+    msg_time: f32,
+    /// Headless autopilot: level-space waypoints "x,z;x,z,wait;..." Wilbur walks through in order
+    /// (runs with --run; other --input keys such as Space still apply; time from --walk).
+    /// "@node" finds a way to a scene node, "=node" turns to it; "!E" taps a key there;
+    /// "|" goes on in the level the route so far switches to
+    #[arg(long)]
+    goto: Option<String>,
     /// Before --fire-warp: use the nearest enabled interactable (the I key)
     #[arg(long)]
     interact: bool,
@@ -191,7 +207,8 @@ fn intent_from_keys(keys: &HashSet<KeyCode>, cam: &Camera) -> player::Intent {
     }
     player::Intent {
         direction: dir.normalize_or_zero(),
-        run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
+        // The game has no run button: Wilbur always runs (owner, who knows the PC game).
+        run: true,
         jump: held(KeyCode::Space),
         interact: held(KeyCode::KeyE),
         fire: held(KeyCode::KeyJ),
@@ -466,6 +483,7 @@ fn drain_particles(sc: &mut scripts::ScriptRuntime, psys: &mut particles::Partic
 
 fn apply_cli_game_state(cli: &Cli, sc: &mut scripts::ScriptRuntime) {
     sc.host.teleporter_dest_override = cli.dest.clone();
+    sc.host.cutscene_player = true;
     for item in &cli.give {
         let (name, count) = match item.split_once('=') {
             Some((n, c)) => (n.trim(), c.trim().parse().unwrap_or(1)),
@@ -503,7 +521,8 @@ fn main() -> Result<()> {
         .map(std::fs::read)
         .transpose()
         .context("reading the .mdb")?;
-    let scene = Scene::load(&dbl, mdb.as_deref(), cli.filter.as_deref())?;
+    let mut scene = Scene::load(&dbl, mdb.as_deref(), cli.filter.as_deref())?;
+    play::apply_actor_collision(&cli.file, &mut scene);
     let clip = find_clip(&scene, &cli.clip);
     let verts: usize = scene.batches.iter().map(|b| b.vertices.len()).sum();
     println!(
@@ -598,7 +617,8 @@ fn main() -> Result<()> {
             if let Some(m) = &cli.send_msg {
                 println!("debug: sending {m:?} to all");
                 s.send_debug_message(m);
-                for _ in 0..5 {
+                let frames = ((cli.msg_time * 30.0).round() as usize).max(5);
+                for _ in 0..frames {
                     s.step(1.0 / 30.0, ppos, &mut cast);
                 }
             }
@@ -634,15 +654,7 @@ fn main() -> Result<()> {
                 let mut next_cli = cli.clone();
                 next_cli.file = next_dbl;
                 next_cli.at = warp_point;
-                let (ns, np, mut nc, npk, mut nsc) =
-                    load_level_bundle(&next_cli, scripts.as_ref())?;
-                if let Some(s) = nsc.as_mut() {
-                    let ppos = np.as_ref().map(|p| p.player.pos.to_array());
-                    for f in 0..=30 {
-                        s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut nc);
-                    }
-                }
-                return screenshot(&ns, &next_cli, None, out, np, &mut nc, &npk, nsc);
+                return screenshot_next_level(&next_cli, scripts.as_ref(), out);
             }
         }
         return screenshot(&scene, &cli, clip, out, play, &mut cast, &pickups, scripts);
@@ -701,7 +713,7 @@ fn main() -> Result<()> {
             .with_context(|| format!("cutscene {spec:?} not found"))?;
         let mut p = cutscene::CutscenePlayer::load(&path)?;
         let root = music::game_root(&cli.file);
-        p.attach_cast(root.as_deref(), &mut cast);
+        p.attach_cast(root.as_deref(), &mut cast, play.as_ref());
         println!(
             "cutscene: {} ({:.2} s, {} actors)",
             p.name,
@@ -752,7 +764,8 @@ fn load_level_bundle(
 )> {
     let bytes =
         std::fs::read(&cli.file).with_context(|| format!("reading {}", cli.file.display()))?;
-    let scene = Scene::load(&bytes, None, None)?;
+    let mut scene = Scene::load(&bytes, None, None)?;
+    play::apply_actor_collision(&cli.file, &mut scene);
     let mut play = if cli.fly {
         None
     } else {
@@ -800,7 +813,24 @@ fn load_level_cast(file: &Path, scene: &Scene) -> Vec<cast::CastMember> {
     let Some(root) = music::game_root(&file) else {
         return Vec::new();
     };
-    let (cast, notes) = cast::load_cast(&root, &scene.node_positions);
+    // The level's own `.AP` (next to the `.DBL`) names the models of the people the
+    // hand-made table lacks.
+    let ap = file
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_stem() == file.file_stem()
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ap"))
+        })
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| mtr_formats::ap::ApFile::parse(&String::from_utf8_lossy(&b)).ok())
+        .map(|ap| cast::ap_characters(&ap))
+        .unwrap_or_default();
+    let (cast, notes) = cast::load_cast(&root, &scene.node_positions, &ap);
     for m in &cast {
         println!(
             "cast: {} as {} (animations: {})",
@@ -827,6 +857,24 @@ fn upload_cast(r: &mut gpu::Renderer, cast: &[cast::CastMember]) {
     }
 }
 
+/// Where the scene node or script actor called `name` is now, for `--goto @name`.
+fn node_or_actor_pos(
+    name: &str,
+    scene: &Scene,
+    scripts: Option<&scripts::ScriptRuntime>,
+) -> Option<Vec3> {
+    let host = scripts.map(|s| &s.host);
+    let handle = host.and_then(|h| h.name_to_handle.get(&name.to_ascii_lowercase()));
+    if let Some(a) = handle.and_then(|h| host?.actors.get(h)) {
+        return Some(Vec3::from(a.position));
+    }
+    let node = scene
+        .node_positions
+        .iter()
+        .find(|n| n.0.eq_ignore_ascii_case(name))?;
+    Some(Vec3::from(node.1))
+}
+
 /// Uploads the cast, then the pickups, as one list of animated models.
 fn upload_movers(r: &mut gpu::Renderer, cast: &[cast::CastMember], pickups: &[pickups::Pickup]) {
     upload_cast(r, cast);
@@ -849,6 +897,7 @@ fn start_script_cutscene(
     scripts: Option<&mut scripts::ScriptRuntime>,
     r: &mut gpu::Renderer,
     pickups: &[pickups::Pickup],
+    wilbur: Option<&play::Play>,
 ) -> Option<cutscene::CutscenePlayer> {
     let Some(path) = cutscene::resolve_cut_path(level_file, spec) else {
         eprintln!("cutscene: {spec:?} not found on disk; skipping");
@@ -860,11 +909,12 @@ fn start_script_cutscene(
     match cutscene::CutscenePlayer::load(&path) {
         Ok(mut p) => {
             let root = music::game_root(level_file);
-            if p.attach_cast(root.as_deref(), cast) {
+            if p.attach_cast(root.as_deref(), cast, wilbur) {
                 upload_movers(r, cast, pickups);
             }
             if let Some(sc) = scripts {
                 sc.host.cutscene_playing = true;
+                sc.send_cutscene_actor_message(&p, "ActorStartCutScene");
             }
             println!(
                 "cutscene: started {} ({:.2} s, {} actors)",
@@ -888,19 +938,40 @@ fn start_script_cutscene(
 fn stop_active_cutscene(
     cs_opt: &mut Option<cutscene::CutscenePlayer>,
     cast: &mut Vec<cast::CastMember>,
-    scripts: Option<&mut scripts::ScriptRuntime>,
+    mut scripts: Option<&mut scripts::ScriptRuntime>,
     r: &mut gpu::Renderer,
     pickups: &[pickups::Pickup],
 ) {
+    let mut end = None;
     if let Some(mut cs) = cs_opt.take() {
         if cs.detach_cast(cast) {
             upload_movers(r, cast, pickups);
         }
         println!("cutscene: finished {}", cs.name);
+        end = cs.main_character_end();
+        if let Some(sc) = scripts.as_deref_mut() {
+            sc.send_cutscene_actor_message(&cs, "ActorEndCutScene");
+        }
     }
     if let Some(sc) = scripts {
         sc.host.cutscene_playing = false;
+        sc.cutscene_player_end = end;
     }
+}
+
+/// Puts Wilbur where the cutscene that just ended left him.
+fn place_after_cutscene(p: &mut play::Play, scripts: Option<&mut scripts::ScriptRuntime>) {
+    let Some((pos, yaw)) = scripts.and_then(|s| s.cutscene_player_end.take()) else {
+        return;
+    };
+    p.player.pos = Vec3::from(pos);
+    p.player.facing = yaw;
+    p.player.vel_y = 0.0;
+    p.player.settle(&p.world);
+    println!(
+        "cutscene: Wilbur placed at [{:.2}, {:.2}, {:.2}]",
+        p.player.pos.x, p.player.pos.y, p.player.pos.z
+    );
 }
 
 /// Advances the active cutscene by `dt`, dispatching sounds/messages and finishing at end.
@@ -925,10 +996,11 @@ fn step_active_cutscene(
             cs.apply_event(ev);
             match ev {
                 cutscene::CutEventKind::Sound(wav) => {
-                    let ok = host
-                        .sfx
-                        .as_deref_mut()
-                        .is_some_and(|e| e.play_cutscene_sound(wav));
+                    // No sound engine: the cutscene is being skipped.
+                    let Some(sfx) = host.sfx.as_deref_mut() else {
+                        continue;
+                    };
+                    let ok = sfx.play_cutscene_sound(wav);
                     println!(
                         "cutscene {}: sound {wav:?} ({})",
                         cs.name,
@@ -965,6 +1037,19 @@ fn step_active_cutscene(
     if finished {
         stop_active_cutscene(cs_opt, cast, host.scripts, r, pickups);
     }
+}
+
+/// Enter: runs the rest of the cutscene at once. Its script messages still have to arrive
+/// (`lz_001`'s `tubetrigger` raises the storage tube 24.6 s in); only its sounds are dropped.
+fn skip_active_cutscene(
+    cs_opt: &mut Option<cutscene::CutscenePlayer>,
+    cast: &mut Vec<cast::CastMember>,
+    mut host: CutHost<'_>,
+    r: &mut gpu::Renderer,
+    pickups: &[pickups::Pickup],
+) {
+    host.sfx = None;
+    step_active_cutscene(cs_opt, f32::MAX, cast, host, r, pickups);
 }
 
 /// Keeps Wilbur out of solid AI bodies (enemies), without pushing him into a wall.
@@ -1066,6 +1151,22 @@ fn start_music(cli: &Cli) -> Option<music::Music> {
     }
 }
 
+/// Loads the level a warp leads to, carrying the scripts' state over, and goes on there.
+fn screenshot_next_level(
+    cli: &Cli,
+    scripts: Option<&scripts::ScriptRuntime>,
+    out: &PathBuf,
+) -> Result<()> {
+    let (scene, play, mut cast, pickups, mut scripts) = load_level_bundle(cli, scripts)?;
+    if let Some(s) = scripts.as_mut() {
+        let ppos = play.as_ref().map(|p| p.player.pos.to_array());
+        for f in 0..=30 {
+            s.step(if f == 0 { 0.0 } else { 1.0 / 30.0 }, ppos, &mut cast);
+        }
+    }
+    screenshot(&scene, cli, None, out, play, &mut cast, &pickups, scripts)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn screenshot(
     scene: &Scene,
@@ -1134,7 +1235,7 @@ fn screenshot(
             .with_context(|| format!("cutscene {spec:?} not found"))?;
         let mut p = cutscene::CutscenePlayer::load(&path)?;
         let root = music::game_root(&cli.file);
-        if p.attach_cast(root.as_deref(), cast) {
+        if p.attach_cast(root.as_deref(), cast, play.as_ref()) {
             upload_movers(&mut r, cast, &pickups);
         }
         let evs = p.seek(cli.time);
@@ -1143,7 +1244,15 @@ fn screenshot(
         }
         Some(p)
     } else if let Some(spec) = scripts.as_mut().and_then(|s| s.pending_cutscene.take()) {
-        start_script_cutscene(&cli.file, &spec, cast, scripts.as_mut(), &mut r, &pickups)
+        start_script_cutscene(
+            &cli.file,
+            &spec,
+            cast,
+            scripts.as_mut(),
+            &mut r,
+            &pickups,
+            play.as_ref(),
+        )
     } else {
         None
     };
@@ -1177,6 +1286,15 @@ fn screenshot(
             .map(input_script::InputScript::parse)
             .transpose()
             .map_err(|e| anyhow::anyhow!("bad --input: {e}"))?;
+        let (goto_here, goto_next) = match cli.goto.as_deref().map(|g| g.split_once('|')) {
+            Some(Some((here, next))) => (Some(here), Some(next)),
+            _ => (cli.goto.as_deref(), None),
+        };
+        let mut goto_node: Option<String> = None;
+        let mut goto = goto_here
+            .map(input_script::Waypoints::parse)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("bad --goto: {e}"))?;
         let mut trace = cli
             .trace_player
             .as_ref()
@@ -1193,13 +1311,99 @@ fn screenshot(
         let steps = (duration * 60.0).round() as usize;
         let mut got = 0;
         let mut combat = combat::CombatSystem::default();
+        let auto_route = goto_here.is_some_and(|g| g.contains(['@', '!']));
+        // Where and when the route last got anywhere.
+        let mut progress = (start, 0.0);
         for step_idx in 0..steps {
             let t = step_idx as f32 * dt;
-            let keys = input_seq
+            let mut keys = input_seq
                 .as_ref()
                 .map(|s| s.keys_at(t, dt))
                 .unwrap_or_else(|| default_keys.clone());
-            if input_seq.is_some() && keys.contains(&KeyCode::KeyE) {
+            if let Some(next) = goto_next {
+                let warp = scripts.as_mut().and_then(|s| s.pending_warp.take());
+                if let Some((level, warp_point)) = warp {
+                    let file = scripts::ScriptRuntime::resolve_level_dbl(&cli.file, &level)
+                        .with_context(|| format!("no level {level}"))?;
+                    println!("level transition -> {level} at {t:.2}s");
+                    let mut next_cli = cli.clone();
+                    next_cli.file = file;
+                    next_cli.at = warp_point;
+                    next_cli.goto = Some(next.to_owned());
+                    // Already in the state that carries over.
+                    next_cli.give.clear();
+                    next_cli.set_global.clear();
+                    return screenshot_next_level(&next_cli, scripts.as_ref(), out);
+                }
+            }
+            let free = cut_player.is_none()
+                && !gc.as_ref().is_some_and(|g| g.in_cutscene())
+                && !scripts.as_ref().is_some_and(|s| s.arriving());
+            if !free {
+                progress.1 = t;
+            }
+            if let Some(w) = goto.as_mut().filter(|_| free) {
+                let at = p.player.pos;
+                // Runs with `@node` / `!K` steps end soon after the route does, or once it stalls.
+                if auto_route {
+                    if w.finished() || at.distance(progress.0) > 0.5 {
+                        progress.0 = at;
+                    }
+                    if !w.finished() && progress.0 == at {
+                        progress.1 = t;
+                    }
+                    let limit = if w.finished() { 3.0 } else { 6.0 };
+                    if t - progress.1 > limit {
+                        println!(
+                            "goto: {} at {t:.2}s",
+                            if w.finished() { "finished" } else { "STALLED" }
+                        );
+                        break;
+                    }
+                }
+                match w.take_action() {
+                    Some(input_script::RouteAction::Tap(k)) => {
+                        // Turn to the last `@node`, as a player would before using it.
+                        if let Some(to) = goto_node
+                            .as_deref()
+                            .and_then(|n| node_or_actor_pos(n, scene, scripts.as_ref()))
+                        {
+                            p.player.facing = (to.x - at.x).atan2(to.z - at.z);
+                        }
+                        let f = p.player.forward();
+                        println!(
+                            "goto: tap {k:?} at {t:.2}s [{:.2}, {:.2}, {:.2}] facing [{:.2}, {:.2}]",
+                            at.x, at.y, at.z, f.x, f.z
+                        );
+                        keys.insert(k);
+                        w.insert(&[[at.x, at.z, 0.5]]);
+                    }
+                    // The next tap turns Wilbur to it.
+                    Some(input_script::RouteAction::Face(name)) => goto_node = Some(name),
+                    Some(input_script::RouteAction::GoTo(name)) => {
+                        let to = node_or_actor_pos(&name, scene, scripts.as_ref())
+                            .with_context(|| format!("--goto: no node named {name}"))?;
+                        let (mut path, mut found) = route::find(&p.world, at, to);
+                        if !found {
+                            // Closed doors open on the way: plan as if they weren't there.
+                            (path, found) = route::find(&play::world_without_doors(scene), at, to);
+                        }
+                        println!(
+                            "goto: {} to {name} from [{:.2}, {:.2}, {:.2}] at {t:.2}s, ends {:.2?}",
+                            if found { "route" } else { "NO ROUTE" },
+                            at.x,
+                            at.y,
+                            at.z,
+                            path.last()
+                        );
+                        let points: Vec<_> = path.iter().map(|q| [q[0], q[1], 0.0]).collect();
+                        w.insert(&points);
+                        goto_node = Some(name);
+                    }
+                    None => {}
+                }
+            }
+            if keys.contains(&KeyCode::KeyE) {
                 if let Some(s) = scripts.as_mut() {
                     s.interact_nearest(p.player.pos.to_array());
                 }
@@ -1207,11 +1411,31 @@ fn screenshot(
             if let Some(s) = scripts.as_mut() {
                 s.sync_player_gadgets(&mut p.player);
             }
-            let intent = if cut_player.is_some() {
+            let cam_cutscene = gc.as_ref().is_some_and(|g| g.in_cutscene());
+            let mut intent = if cut_player.is_some() || cam_cutscene {
                 player::Intent::default()
             } else {
                 intent_from_keys(&keys, &cam)
             };
+            if let Some(w) = goto.as_mut() {
+                let (dir, reached) = w.steer(p.player.pos.to_array(), t);
+                for i in reached {
+                    let at = p.player.pos;
+                    println!(
+                        "goto: waypoint {}/{} reached at {t:.2}s [{:.2}, {:.2}, {:.2}]",
+                        i + 1,
+                        w.len(),
+                        at.x,
+                        at.y,
+                        at.z
+                    );
+                }
+                if cut_player.is_none() && !cam_cutscene {
+                    intent.direction = dir.map(Vec3::from).unwrap_or(Vec3::ZERO);
+                    intent.run |= cli.run;
+                    intent.jump |= w.stuck(p.player.pos.to_array(), t);
+                }
+            }
             p.step(dt, intent);
             block_player_by_bodies(p, scripts.as_ref());
             let targets = scripts
@@ -1232,6 +1456,7 @@ fn screenshot(
                 s.drain_ai_attacks(&mut combat);
             }
             let hits = combat.step(dt, &p.world, &targets);
+            pickups::show_shots(&mut pickups, combat.shots());
             if !hits.is_empty() {
                 if let Some(s) = scripts.as_mut() {
                     s.apply_combat_hits(&hits);
@@ -1251,15 +1476,25 @@ fn screenshot(
                     p.player.on_ground,
                 );
             }
+            pickups::attract(&mut pickups, p.player.pos, 1.0 / 60.0);
             let collected = pickups::collect(&mut pickups, p.player.pos);
-            for (kind, node) in &collected {
-                println!("collected pickup: {kind} ({node})");
+            for got in &collected {
+                println!("collected pickup: {got}");
+                if let Some(sc) = scripts.as_mut() {
+                    sc.on_pickup_collected(got);
+                }
             }
             got += collected.len();
             if cut_player.is_some() {
+                // `--input Enter@t` skips, as in the window.
+                let step_dt = if keys.contains(&KeyCode::Enter) {
+                    f32::MAX
+                } else {
+                    1.0 / 60.0
+                };
                 step_active_cutscene(
                     &mut cut_player,
-                    1.0 / 60.0,
+                    step_dt,
                     cast,
                     CutHost {
                         scripts: scripts.as_mut(),
@@ -1269,11 +1504,14 @@ fn screenshot(
                     &mut r,
                     &pickups,
                 );
+                place_after_cutscene(p, scripts.as_mut());
             }
             if let Some(s) = scripts.as_mut() {
                 s.step(1.0 / 60.0, Some(p.player.pos.to_array()), cast);
                 if let Some(root) = music::game_root(&cli.file) {
-                    if s.take_new_cast(&root, scene, cast) {
+                    let mut changed = s.take_new_cast(&root, scene, cast);
+                    changed |= s.take_spawned_pickups(&root, &mut pickups);
+                    if changed {
                         upload_movers(&mut r, cast, &pickups);
                     }
                 }
@@ -1286,6 +1524,7 @@ fn screenshot(
                             Some(s),
                             &mut r,
                             &pickups,
+                            Some(p),
                         );
                     }
                 }
@@ -1296,9 +1535,15 @@ fn screenshot(
                 }
                 if let Some(respawn) = s.pending_respawn.take() {
                     p.player.pos = glam::Vec3::from(respawn);
+                    if let Some(yaw) = s.pending_respawn_yaw.take() {
+                        p.player.facing = yaw;
+                    }
                     p.player.vel_y = 0.0;
                     p.player.settle(&p.world);
                 }
+                // As the windowed loop does every frame: moved doors, plates and hidden
+                // props change collision, and the player rides what moved under him.
+                s.sync_scene(&mut r, scene, Some(&mut *p));
                 if let Some(filter) = &cli.ai_trace {
                     if step_idx % 15 == 0 {
                         let fl = filter.to_ascii_lowercase();
@@ -1331,7 +1576,17 @@ fn screenshot(
                 if let Some(s) = scripts.as_mut() {
                     let v = g.view();
                     s.host.set_camera_pose(v.eye, v.target);
+                    for h in g.take_ended_path_cams() {
+                        s.end_path_cam(h);
+                    }
                 }
+            }
+            // Nothing is drawn until the end, so the moving pieces' buffer writes would pile
+            // up in wgpu's staging memory (~30 MB per simulated second; long runs ran the
+            // owner's laptop out of memory). Flush them once a second.
+            if step_idx % 60 == 59 {
+                r.queue.submit([]);
+                let _ = r.device.poll(wgpu::PollType::Wait);
             }
         }
         if let (Some(tr), Some(path)) = (trace, &cli.trace_player) {
@@ -1339,7 +1594,8 @@ fn screenshot(
             println!("wrote player trace {}", path.display());
         }
         if !pickups.is_empty() {
-            println!("collected {got} of {} pickups", pickups.len());
+            let all = pickups.iter().filter(|p| !p.is_shot()).count();
+            println!("collected {got} of {all} pickups");
         }
         // Let the animation settle into the current motion for a moment.
         let end_keys = if steps > 0 && cut_player.is_none() {
@@ -1489,6 +1745,16 @@ fn screenshot(
         let avg_ms = r.bench_draw(w, h, view_proj, cli.bench_frames);
         println!("bench ({} frames): {avg_ms:.3} ms/frame", cli.bench_frames);
     }
+    if let Some(pick) = &cli.pick {
+        let (x, y) = pick
+            .split_once(',')
+            .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))
+            .context("--pick wants X,Y")?;
+        let ndc = [x / w as f32 * 2.0 - 1.0, 1.0 - y / h as f32 * 2.0];
+        for hit in scene.under(view_proj, ndc).iter().take(6) {
+            println!("pick: {hit}");
+        }
+    }
     let rgba = r.screenshot(w, h, view_proj)?;
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
@@ -1602,7 +1868,7 @@ impl App {
                 format!(" — {}", got.join(", "))
             };
             return format!(
-                "{name}{got} — WASD walk, Shift run, Space jump, click + mouse to look, F free camera"
+                "{name}{got} — WASD run, Space jump/climb, click + mouse to look, F free camera"
             );
         }
         match self.clip {
@@ -1751,10 +2017,18 @@ impl ApplicationHandler for App {
                     }
                     KeyCode::KeyF if self.play.is_some() => self.fly = !self.fly,
                     KeyCode::Enter if self.cutscene.is_some() => {
-                        stop_active_cutscene(
+                        skip_active_cutscene(
                             &mut self.cutscene,
                             &mut self.cast,
-                            self.scripts.as_mut(),
+                            CutHost {
+                                scripts: self.scripts.as_mut(),
+                                sfx: None,
+                                particles: if self.cli.no_particles {
+                                    None
+                                } else {
+                                    Some(&mut self.particles)
+                                },
+                            },
                             &mut s.renderer,
                             &self.pickups,
                         );
@@ -1960,6 +2234,7 @@ impl ApplicationHandler for App {
                             self.scripts.as_mut(),
                             &mut s.renderer,
                             &self.pickups,
+                            self.play.as_ref(),
                         );
                     }
                 }
@@ -1979,6 +2254,9 @@ impl ApplicationHandler for App {
                     &mut s.renderer,
                     &self.pickups,
                 );
+                if let Some(p) = self.play.as_mut() {
+                    place_after_cutscene(p, self.scripts.as_mut());
+                }
                 if !self.cast.is_empty() || !self.pickups.is_empty() {
                     self.cast_time += dt;
                     s.renderer.update_cast_vertices(&posed_movers(
@@ -1993,7 +2271,7 @@ impl ApplicationHandler for App {
                         if let Some(sc) = self.scripts.as_mut() {
                             sc.sync_player_gadgets(&mut p.player);
                         }
-                        let intent = if self.cutscene.is_some() {
+                        let intent = if self.cutscene.is_some() || self.gamecam.in_cutscene() {
                             player::Intent::default()
                         } else {
                             intent_from_keys(&s.keys, &s.camera)
@@ -2030,6 +2308,7 @@ impl ApplicationHandler for App {
                             sc.drain_ai_attacks(&mut self.combat);
                         }
                         let hits = self.combat.step(dt, &p.world, &targets);
+                        pickups::show_shots(&mut self.pickups, self.combat.shots());
                         if !hits.is_empty() {
                             if let Some(sc) = self.scripts.as_mut() {
                                 sc.apply_combat_hits(&hits);
@@ -2039,10 +2318,15 @@ impl ApplicationHandler for App {
                             s.renderer
                                 .set_node_transform(ni, &self.scene, base, cur, [0.0; 3]);
                         }
-                        for (kind, node) in pickups::collect(&mut self.pickups, p.player.pos) {
-                            println!("collected pickup: {kind} ({node})");
+                        pickups::attract(&mut self.pickups, p.player.pos, dt);
+                        for got in pickups::collect(&mut self.pickups, p.player.pos) {
+                            println!("collected pickup: {got}");
+                            if let Some(sc) = self.scripts.as_mut() {
+                                sc.on_pickup_collected(&got);
+                            }
+                            let kind = got.kind;
                             let n = self.collected.entry(kind.clone()).or_default();
-                            *n += 1;
+                            *n += got.amount as u32;
                             let left = self
                                 .pickups
                                 .iter()
@@ -2084,6 +2368,9 @@ impl ApplicationHandler for App {
                         if let Some(sc) = &mut self.scripts {
                             let v = self.gamecam.view();
                             sc.host.set_camera_pose(v.eye, v.target);
+                            for h in self.gamecam.take_ended_path_cams() {
+                                sc.end_path_cam(h);
+                            }
                         }
                     }
                     _ => s.camera.fly(&s.keys, dt),

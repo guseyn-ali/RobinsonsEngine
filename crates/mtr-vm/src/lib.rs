@@ -68,7 +68,10 @@ pub struct ScriptInstance {
     func_names: BTreeMap<usize, String>,
     func_by_name: BTreeMap<String, usize>,
     pub routes: BTreeMap<String, String>,
-    vars: Vec<Vec<Value>>,
+    /// One slot per symbol-table entry. An array takes consecutive entries (`msg` at 1 with 5
+    /// elements is slots 1 to 5), so element `i` of variable `w` is slot `w + i`, as Wilbur.exe
+    /// reads it (`0x57f975`).
+    vars: Vec<Value>,
     neg_slots: [Value; 16],
     stack: Vec<Value>,
     frames: Vec<CallFrame>,
@@ -97,11 +100,7 @@ impl ScriptInstance {
             .iter()
             .map(|f| (f.name.clone(), f.code_start_word as usize))
             .collect();
-        let vars = script
-            .vars
-            .iter()
-            .map(|v| vec![Value::Int(0); (v.array_len as usize).max(1)])
-            .collect();
+        let vars = vec![Value::Int(0); script.vars.len()];
         Self {
             name: name.into(),
             self_handle,
@@ -143,6 +142,16 @@ impl ScriptInstance {
             .map(|&entry| (entry, name.clone()))
     }
 
+    /// The state a paused main thread is in: the function its base frame's code has reached.
+    /// A state can run on into the function after it with no jump (`messagecombiner.sx`
+    /// `Recount` ends in `SleepForever`), so the name it started under may be out of date.
+    fn base_function(&self, frames: &[CallFrame], pc: usize) -> Option<&str> {
+        let base_pc = frames.get(1).map_or(Some(pc), |f| f.return_pc)?;
+        frames.first()?;
+        let (_, name) = self.func_names.range(..=base_pc).next_back()?;
+        Some(name.as_str())
+    }
+
     /// A `jmp` from the main thread's base frame into another function is how compiled
     /// scripts move to another state (e.g. `damagetrigger.sx` `GoDamage` ends with
     /// `jmp Idle`). Relabel the base frame so a later "switch to `GoDamage`" is not mistaken
@@ -166,7 +175,7 @@ impl ScriptInstance {
     }
 
     pub fn var(&self, idx: usize) -> Option<&Value> {
-        self.vars.get(idx).and_then(|v| v.first())
+        self.vars.get(idx)
     }
 
     /// Starts execution at the script's top-level entry (`word 0`).
@@ -177,6 +186,18 @@ impl ScriptInstance {
             .cloned()
             .unwrap_or_else(|| "<entry_0>".to_owned());
         self.start_at(0, &name, &[]);
+    }
+
+    /// Runs the script again from the top, as if its actor had just been created.
+    pub fn restart(&mut self) {
+        self.vars.fill(Value::Int(0));
+        self.neg_slots = std::array::from_fn(|_| Value::Int(0));
+        self.routes.clear();
+        self.stack.clear();
+        self.frames.clear();
+        self.wait_remaining = 0.0;
+        self.in_handler = false;
+        self.start();
     }
 
     pub fn function_entry(&self, name: &str) -> Option<usize> {
@@ -230,7 +251,7 @@ impl ScriptInstance {
 
         if res.is_ok() && self.state == ExecState::Finished {
             if let Some((entry, name)) = self.state_target(self.stack.last()) {
-                let current = saved_frames.first().map(|f| f.function.as_str());
+                let current = self.base_function(&saved_frames, saved_pc);
                 if current != Some(name.as_str()) {
                     // Switch the main thread to the returned state instead of resuming it.
                     self.state_changes += 1;
@@ -239,6 +260,39 @@ impl ScriptInstance {
                 }
             }
         }
+
+        self.pc = saved_pc;
+        self.state = saved_state;
+        self.wait_remaining = saved_wait;
+        self.stack = saved_stack;
+        self.frames = saved_frames;
+
+        res?;
+        Ok(true)
+    }
+
+    /// Invokes a named function (e.g. `OnInteraction`) synchronously on this instance without
+    /// disturbing its main coroutine state. Returns `Ok(true)` if the function existed and ran.
+    pub fn call_function(
+        &mut self,
+        fname: &str,
+        args: &[Value],
+        max_steps: usize,
+        host: &mut dyn Host,
+    ) -> Result<bool, VmFault> {
+        let Some(&entry) = self.func_by_name.get(fname) else {
+            return Ok(false);
+        };
+        let saved_pc = self.pc;
+        let saved_state = self.state;
+        let saved_wait = self.wait_remaining;
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_frames = std::mem::take(&mut self.frames);
+
+        self.start_at(entry, fname, args);
+        self.in_handler = true;
+        let res = self.step(0.0, max_steps, host);
+        self.in_handler = false;
 
         self.pc = saved_pc;
         self.state = saved_state;
@@ -303,10 +357,10 @@ impl ScriptInstance {
                 .cloned()
                 .ok_or_else(|| self.fault(pc, FaultKind::InvalidVar { index: w }));
         }
-        let Some(arr) = self.vars.get(w as usize) else {
+        if w as usize >= self.vars.len() {
             return Err(self.fault(pc, FaultKind::InvalidVar { index: w }));
-        };
-        arr.get(arr_idx).cloned().ok_or_else(|| {
+        }
+        self.vars.get(w as usize + arr_idx).cloned().ok_or_else(|| {
             self.fault(
                 pc,
                 FaultKind::InvalidArrayIndex {
@@ -327,10 +381,10 @@ impl ScriptInstance {
             *slot_ref = val;
             return Ok(());
         }
-        let Some(arr) = self.vars.get_mut(w as usize) else {
+        if w as usize >= self.vars.len() {
             return Err(self.fault(pc, FaultKind::InvalidVar { index: w }));
-        };
-        let Some(slot_ref) = arr.get_mut(arr_idx) else {
+        }
+        let Some(slot_ref) = self.vars.get_mut(w as usize + arr_idx) else {
             return Err(self.fault(
                 pc,
                 FaultKind::InvalidArrayIndex {
@@ -755,6 +809,15 @@ impl ScriptWorld {
         self.instances.push(inst);
     }
 
+    /// Runs an actor's script again from the top.
+    pub fn restart(&mut self, handle: u32) {
+        for inst in &mut self.instances {
+            if inst.self_handle == handle {
+                inst.restart();
+            }
+        }
+    }
+
     pub fn send_to_actor(&mut self, target: u32, sender: u32, msg: String, data: Value) {
         self.queue.push_back(QueuedMessage {
             target: Some(target),
@@ -771,6 +834,21 @@ impl ScriptWorld {
             msg,
             data,
         });
+    }
+
+    /// Synchronously invokes `fname` on the script instance belonging to `target`, if any.
+    pub fn call_actor_function(
+        &mut self,
+        target: u32,
+        fname: &str,
+        args: &[Value],
+        max_steps: usize,
+        host: &mut dyn Host,
+    ) -> Result<bool, VmFault> {
+        let Some(inst) = self.instances.iter_mut().find(|i| i.self_handle == target) else {
+            return Ok(false);
+        };
+        inst.call_function(fname, args, max_steps, host)
     }
 
     /// Steps all instances by `dt` and delivers any queued messages.
@@ -905,6 +983,31 @@ mod tests {
             array_len: 1,
             scope: 1,
         }
+    }
+
+    #[test]
+    fn array_elements_are_consecutive_variables() {
+        // a[0..3] are entries 0, 1 and 2, whose lengths count down. The script fills a[2]
+        // through the array and a[1] by its own slot, then copies both out.
+        let array = |len| VarSymbol {
+            array_len: len,
+            ..var("a")
+        };
+        let words = [
+            0x0002, 0, 7, 0x0002, 0, 2, 0x0008, 0, 0x0005, // a[2] = 7
+            0x0002, 0, 5, 0x0006, 1, // slot 1 = 5
+            0x0002, 0, 1, 0x0001, 0, 0x0006, 3, // x = a[1]
+            0x002E,
+        ];
+        let sx = make_script(&words, vec![array(3), array(2), array(1), var("x")]);
+        let mut vm = ScriptInstance::new("array.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+        assert_eq!(vm.var(2), Some(&Value::Int(7)));
+        assert_eq!(vm.var(3), Some(&Value::Int(5)));
+        vm.restart();
+        assert_eq!(vm.var(2), Some(&Value::Int(0)));
     }
 
     #[test]
@@ -1043,6 +1146,39 @@ mod tests {
         // The main thread now runs Busy instead of resuming Main.
         vm.step(0.0, 1000, &mut host).unwrap();
         assert_eq!(vm.var(0), Some(&Value::Int(7)));
+    }
+
+    #[test]
+    fn state_that_ran_on_into_the_next_one_can_be_entered_again() {
+        // Like messagecombiner.sx: Go does v0 += 1 and runs on into Sleep with no jump.
+        let words = [
+            0x0002, 0, 100, 0x002F, 0x0032, 0x0026, 0, 0, // w0 Main: wait(100); yield; jmp w0
+            0x0004, 0, 0x0029, // w8 Handle_Go: push_str "Go"; return
+            0x0000, 0, 0x0002, 0, 1, 0x0012, 0x0006, 0, // w11 Go: v0 = v0 + 1
+            0x0002, 0, 100, 0x002F, 0x0032, 0x0029, // w19 Sleep: wait(100); yield; return
+        ];
+        let mut sx = make_script(&words, vec![var("v0")]);
+        sx.strings = vec!["Go".to_owned()];
+        sx.functions = ["Main", "Handle_Go", "Go", "Sleep"]
+            .iter()
+            .zip([0u32, 8, 11, 19])
+            .map(|(n, w)| SxFunction {
+                name: (*n).to_owned(),
+                hash: 0,
+                code_start_word: w,
+                code_end_word: w + 1,
+            })
+            .collect();
+        let mut vm = ScriptInstance::new("runon.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        vm.step(0.0, 1000, &mut host).unwrap();
+        for expected in 1..=2 {
+            vm.dispatch_message("Go", Value::Int(0), Value::Int(0), 1000, &mut host)
+                .unwrap();
+            vm.step(0.0, 1000, &mut host).unwrap();
+            assert_eq!(vm.var(0), Some(&Value::Int(expected)));
+        }
     }
 
     #[test]

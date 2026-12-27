@@ -22,9 +22,15 @@ const CB2_BOUNCES: i32 = 4; // data: weapons.lib proj58.var maxBounces=4
 const HAVOC_RADIUS: f32 = 1.6; // data: weapons.lib proj6.var damageRadius=1.6
 const HAVOC_DAMAGE: f32 = 0.01; // data: weapons.lib proj6.var damage=0.01
 const HAVOC_HIT_REACTION: i32 = 1000; // data: weapons.lib proj6.var hitReaction=1000
-                                      // weapon2 `disassembler1` fires proj42 `disbeam1`, whose spawnProjectile is proj76
-                                      // `disassembler1` (msgprobe, message=Disassemble).
-const DISA_RANGE: f32 = 2.0; // data: weapons.lib proj76.var maxRange=2
+
+// weapon2 `disassembler1` fires proj42 `disbeam1`, which flies this fast for this long (9 m) and
+// spawns proj76 (msgprobe, message=Disassemble, maxRange 2) where it ends; the storage room's
+// `Mechanism` is meant to be hit from 6.4 m. 🔍 The probe is taken to go on
+// 2 m along the beam: the storage room's `DisChest2` hangs about 11 m from the crates it can be
+// shot from.
+const DISA_SPEED: f32 = 15.0; // data: weapons.lib proj42.var speed=15
+const DISA_FUSE: f32 = 0.6; // data: weapons.lib proj42.var fuse=0.6
+const DISA_PROBE: f32 = 2.0; // data: weapons.lib proj76.var maxRange=2
 const SCAN_RANGE: f32 = 40.0; // data: weapons.lib proj80.var range=40
 const DEFAULT_ACTOR_RADIUS: f32 = 0.75; // guessed fallback when node_bounds is absent
 
@@ -51,6 +57,8 @@ pub struct Projectile {
     pub owner: u32,
     pub aoe_radius: f32,
     pub target_filter: Option<u32>,
+    /// The model it flies as (enemy shots only), or empty.
+    pub model: String,
 }
 
 #[derive(Clone, Debug)]
@@ -97,12 +105,14 @@ impl CombatSystem {
         world: &CollisionWorld,
         target_locked: bool,
     ) {
+        let mut scan_lock = None;
         if fire.kind != GadgetKind::HavocGlove {
             let fwd_xz = Vec3::new(fire.dir.x, 0.0, fire.dir.z).normalize_or_zero();
             let min_dot = if target_locked { 0.5 } else { 0.85 };
             let mut best_prio = i32::MIN;
             let mut best_score = 0.0f32;
             let mut best_center = None;
+            let mut best_handle = None;
             for tgt in targets {
                 if tgt.handle == owner {
                     continue;
@@ -132,13 +142,22 @@ impl CombatSystem {
                     best_prio = tgt.priority;
                     best_score = score;
                     best_center = Some(center);
+                    best_handle = Some(tgt.handle);
                 }
             }
             if let Some(center) = best_center {
                 fire.dir = (center - fire.origin).normalize_or_zero();
+                if fire.kind == GadgetKind::Scanner {
+                    scan_lock = best_handle;
+                }
             }
         }
         self.fire(fire, owner, upgraded);
+        if let Some(h) = scan_lock {
+            if let Some(p) = self.projectiles.last_mut() {
+                p.target_filter = Some(h);
+            }
+        }
     }
 
     pub fn fire(&mut self, fire: GadgetFire, owner: u32, upgraded: bool) {
@@ -163,6 +182,7 @@ impl CombatSystem {
                     owner,
                     aoe_radius: 0.0,
                     target_filter: None,
+                    model: String::new(),
                 });
             }
             GadgetKind::HavocGlove => {
@@ -186,13 +206,14 @@ impl CombatSystem {
                     owner,
                     aoe_radius: HAVOC_RADIUS,
                     target_filter: None,
+                    model: String::new(),
                 });
             }
             GadgetKind::Disassembler => {
                 self.projectiles.push(Projectile {
                     pos: fire.origin,
-                    vel: dir * (DISA_RANGE / 0.05),
-                    fuse: 0.05,
+                    vel: dir * DISA_SPEED,
+                    fuse: DISA_FUSE + DISA_PROBE / DISA_SPEED,
                     bounces_left: 0,
                     damage: 0.0,
                     four_cc: "disa",
@@ -202,6 +223,7 @@ impl CombatSystem {
                     owner,
                     aoe_radius: 0.0,
                     target_filter: None,
+                    model: String::new(),
                 });
             }
             GadgetKind::Scanner => {
@@ -218,6 +240,7 @@ impl CombatSystem {
                     owner,
                     aoe_radius: 0.0,
                     target_filter: None,
+                    model: String::new(),
                 });
             }
         }
@@ -237,6 +260,7 @@ impl CombatSystem {
         hit_reaction: i32,
         particle: String,
         sound: String,
+        model: String,
     ) {
         self.projectiles.push(Projectile {
             pos: origin,
@@ -251,6 +275,7 @@ impl CombatSystem {
             owner,
             aoe_radius: 0.0,
             target_filter,
+            model,
         });
     }
 
@@ -280,7 +305,13 @@ impl CombatSystem {
             owner,
             aoe_radius: radius.max(0.5),
             target_filter,
+            model: String::new(),
         });
+    }
+
+    /// Every shot in flight: its model's name (or empty) and where it is.
+    pub fn shots(&self) -> impl Iterator<Item = (&str, Vec3)> {
+        self.projectiles.iter().map(|p| (p.model.as_str(), p.pos))
     }
 
     pub fn step(
@@ -324,7 +355,13 @@ impl CombatSystem {
 
             let step_dt = dt.min(p.fuse.max(0.0));
             let next = p.pos + p.vel * step_dt;
-            let wall_hit = world.ray_hit(p.pos, next);
+            // Guess: AI shots leave through the back of a collision wall. Gaston's cannons in
+            // a1_robinson stand 1.5 m behind one that faces the course.
+            let wall_hit = if p.four_cc == "ai" {
+                world.ray_hit_where(p.pos, next, |tri| tri.n.dot(p.vel) < 0.0)
+            } else {
+                world.ray_hit(p.pos, next)
+            };
             let wall_t = wall_hit.map(|(t, _)| t);
 
             let mut best_actor: Option<(f32, &HitTarget)> = None;
@@ -600,35 +637,89 @@ mod tests {
     }
 
     #[test]
-    fn disassembler_sends_disassemble_message_within_range() {
-        let world = CollisionWorld::from_tris(floor(0.0));
-        let mut sys = CombatSystem::default();
-        sys.fire(
-            GadgetFire {
-                kind: GadgetKind::Disassembler,
-                origin: Vec3::new(0.0, 1.0, 0.0),
-                dir: Vec3::X,
-                charged: false,
-            },
-            1,
-            false,
-        );
-        let targets = vec![HitTarget {
-            handle: 77,
-            pos: Vec3::new(1.5, 0.3, 0.0),
+    fn enemy_shots_pass_walls_from_behind_only() {
+        let wall = |n: Vec3| {
+            let (a, b, c) = (
+                Vec3::new(-5.0, -5.0, 2.0),
+                Vec3::new(5.0, -5.0, 2.0),
+                Vec3::new(0.0, 8.0, 2.0),
+            );
+            crate::collide::CollisionWorld::from_tris(vec![crate::collide::Tri {
+                a,
+                b,
+                c,
+                n,
+                surface_type: 0,
+            }])
+        };
+        let target = HitTarget {
+            handle: 2,
+            pos: Vec3::new(0.0, -0.7, 5.0),
             radius: 0.75,
             bounds: None,
             priority: 0,
-        }];
-        let hits = sys.step(0.05, &world, &targets);
-        assert!(matches!(
-            hits.as_slice(),
-            [CombatHit::Message {
-                target: 77,
-                msg: "Disassemble",
-                ..
-            }]
-        ));
+        };
+        let hits_target = |world: &CollisionWorld| {
+            let mut sys = CombatSystem::default();
+            sys.fire_enemy_projectile(
+                1,
+                Some(2),
+                Vec3::ZERO,
+                Vec3::Z,
+                10.0,
+                30.0,
+                100.0,
+                0,
+                String::new(),
+                String::new(),
+                "meatball".into(),
+            );
+            assert_eq!(sys.shots().next(), Some(("meatball", Vec3::ZERO)));
+            (0..60)
+                .flat_map(|_| sys.step(1.0 / 60.0, world, std::slice::from_ref(&target)))
+                .any(|h| matches!(h, CombatHit::Actor { target: 2, .. }))
+        };
+        assert!(hits_target(&wall(Vec3::Z)));
+        assert!(!hits_target(&wall(-Vec3::Z)));
+    }
+
+    #[test]
+    fn disassembler_reaches_eleven_metres() {
+        let world = CollisionWorld::from_tris(floor(0.0));
+        for (x, reached) in [(6.4, true), (11.0, true), (13.0, false)] {
+            let mut sys = CombatSystem::default();
+            sys.fire(
+                GadgetFire {
+                    kind: GadgetKind::Disassembler,
+                    origin: Vec3::new(0.0, 1.0, 0.0),
+                    dir: Vec3::X,
+                    charged: false,
+                },
+                1,
+                false,
+            );
+            let targets = vec![HitTarget {
+                handle: 77,
+                pos: Vec3::new(x, 0.3, 0.0),
+                radius: 0.75,
+                bounds: None,
+                priority: 0,
+            }];
+            let hits: Vec<_> = (0..20)
+                .flat_map(|_| sys.step(0.05, &world, &targets))
+                .filter(|h| {
+                    matches!(
+                        h,
+                        CombatHit::Message {
+                            target: 77,
+                            msg: "Disassemble",
+                            ..
+                        }
+                    )
+                })
+                .collect();
+            assert_eq!(hits.len(), usize::from(reached), "target at {x} m");
+        }
     }
 
     #[test]
@@ -697,6 +788,7 @@ mod tests {
             2.0,
             25.0,
             0,
+            String::new(),
             String::new(),
             String::new(),
         );

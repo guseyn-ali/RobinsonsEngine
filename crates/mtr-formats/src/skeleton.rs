@@ -19,7 +19,10 @@
 //!   0xC4 u32 parent              index of the parent bone (record 0 is the root)
 //!   0xC8 u8  group               body-part group: 2 spine, 3 head, 23 face, 31 helpers…
 //!   0xC9 u8  index               this bone's index; in record 0 it is the bone count
-//!   0xCB u8  percent             on "ol <bone>-NN" helper bones, NN
+//!   0xCA u8  per_axis            1 on "olxyz" helpers: the percents are for x, y, z
+//!   0xCB u8[3] percent           how much of the followed bone's turn a helper takes
+//!   0xCE u8  follows             the bone a helper follows
+//!   0xCF u8  follows_too         a second followed bone (its percent is percent[1]), 0 = none
 //! ```
 //!
 //! Parents do not always come before their children.
@@ -44,6 +47,12 @@ pub enum SkeletonError {
         parent: u32,
         count: usize,
     },
+    #[error("bone {bone} follows bone {follows} of {count}")]
+    Follows {
+        bone: usize,
+        follows: u8,
+        count: usize,
+    },
 }
 
 pub type Mat4 = [[f32; 4]; 4];
@@ -56,7 +65,13 @@ pub struct Bone {
     pub first_child: u32,
     pub parent: u32,
     pub group: u8,
-    pub percent: u8,
+    /// Helper bones only: how much of the followed bone's rotation this one takes. One
+    /// number (`percent[0]`), or x, y, z when `per_axis` is set.
+    pub percent: [u8; 3],
+    pub per_axis: bool,
+    pub follows: u8,
+    /// A second bone to follow, by `percent[1]`; 0 = none.
+    pub follows_too: u8,
     pub sphere: [f32; 4],
     pub unknown_84: u32,
     pub unknown_8a: u16,
@@ -64,6 +79,11 @@ pub struct Bone {
 }
 
 impl Bone {
+    /// A helper bone that follows part of another bone's rotation (`ol calfleft-40`).
+    pub fn is_follower(&self) -> bool {
+        self.per_axis || self.percent[0] > 0
+    }
+
     /// Bind-pose position in model space (translation row of `bind`).
     pub fn position(&self) -> [f32; 3] {
         [self.bind[3][0], self.bind[3][1], self.bind[3][2]]
@@ -145,6 +165,14 @@ pub fn parse_skeleton(data: &[u8]) -> Result<Option<Vec<Bone>>, SkeletonError> {
                 count,
             });
         }
+        let (follows, follows_too) = (rec[0xCE], rec[0xCF]);
+        if follows.max(follows_too) as usize >= count {
+            return Err(SkeletonError::Follows {
+                bone: b,
+                follows: follows.max(follows_too),
+                count,
+            });
+        }
         let mut sphere = [0.0; 4];
         for (k, v) in sphere.iter_mut().enumerate() {
             *v = f32::from_bits(u32_at(data, r + 0xA0 + k * 4)?);
@@ -156,7 +184,10 @@ pub fn parse_skeleton(data: &[u8]) -> Result<Option<Vec<Bone>>, SkeletonError> {
             first_child: u32_at(data, r + 0x80)?,
             parent,
             group: rec[0xC8],
-            percent: rec[0xCB],
+            percent: [rec[0xCB], rec[0xCC], rec[0xCD]],
+            per_axis: rec[0xCA] != 0,
+            follows,
+            follows_too,
             sphere,
             unknown_84: u32_at(data, r + 0x84)?,
             unknown_8a: u16::from_le_bytes([rec[0x8A], rec[0x8B]]),

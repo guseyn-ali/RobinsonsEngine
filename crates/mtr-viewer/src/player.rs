@@ -20,6 +20,21 @@ const GRAVITY: f32 = -22.0;
 const MAX_FALL_SPEED: f32 = -20.0;
 /// Guessed: the game's jump speed comes from Wilbur's jump clips.
 const JUMP_SPEED: f32 = 6.5;
+/// `JumpTo` in `wilbur.sx`: forward speed 5 m/s, times 0.7 for jumps under 1.75 m.
+const JUMP_TO_SPEED: f32 = 5.0;
+const JUMP_TO_SHORT: f32 = 1.75;
+/// The jump scanner (in the packed exe) is guessed: it looks this far ahead for a landing
+/// spot past a gap, or a raised floor up to `JUMP_UP_MAX` above the feet.
+const JUMP_SCAN_MAX: f32 = 7.0; // guessed: the sand-room bridge gap (`bigjump` hint) is 6 m
+const JUMP_GAP_START_MAX: f32 = 1.5; // guessed: how near the edge he must be
+const JUMP_UP_MAX: f32 = 1.0; // guessed
+const JUMP_DROP_MAX: f32 = 1.0; // guessed: a drop deeper than this is a gap
+/// A jump press is remembered this long, so pressing a little before the edge still jumps
+/// (guessed; without it the owner had a 0.3 s window at a1_egypt Room 3's second gap).
+const JUMP_BUFFER: f32 = 0.5;
+/// A jump still counts this long after the floor is gone (guessed). a1_egypt's sand-room planks
+/// drop 0.35 s after he steps on them, often before he has got near enough to the end to jump.
+const LATE_JUMP: f32 = 0.25;
 /// How fast he turns to face where he walks (radians per second).
 const TURN_RATE: f32 = 12.0;
 /// Heights above the feet of the two wall-collision spheres (body and chest).
@@ -52,6 +67,9 @@ const SURF_LADDER: u8 = 4; // data: SurfType.tbl line index 4 (ladder:static)
 /// this tag. **Hypothesis**: the tag sits on ~19k triangles in 15 levels, but nothing in the
 /// scripts names it; `Player::grab_any` (`--grab-anywhere`) switches the check off.
 const SURF_CLIMBABLE: u8 = 7;
+/// `nojump:dynamic`. The game's jump scanner skips these and, unlike a walk-in climb, asks
+/// for no `climbable` tag (Wilbur.exe `0x443e82`, `0x44458d`).
+const SURF_NOJUMP: u8 = 59; // data: SurfType.tbl line index
 const LADDER_REACH: f32 = RADIUS + 0.45; // guessed
 const LADDER_SPEED: f32 = 2.0; // data: wilbur.mdb clips 41-44 MotionRate=2.0
 const LADDER_STEP_TIME: f32 = 90.0 / 300.0; // data: wilbur.mdb clip 41 end=90 @ 300 ticks/s
@@ -65,7 +83,9 @@ const PUSHPULL_REACH: f32 = RADIUS + 0.55; // guessed
 // --- Landing & fall damage constants ---
 const FALL_LAND_MIN: f32 = 1.2; // guessed
 const FALL_RECOVER_DISTANCE: f32 = 4.5; // guessed
-const FALL_DEATH_DISTANCE: f32 = 12.0; // guessed (GetFallToDeathDistance is native in wilbur.sx)
+/// Default for `Player::fall_death`: each level's `scene.var` sets `fallToDeathDistance`
+/// (8 in most; read by the native `GetFallToDeathDistance`).
+const FALL_DEATH_DISTANCE: f32 = 8.0;
 const LAND_SMALL_TIME: f32 = 160.0 / 300.0; // data: wilbur.mdb clip 18 otion_landsmall end=160 @ 300 ticks/s
 const LAND_RUN_TIME: f32 = 130.0 / 300.0; // data: wilbur.mdb clip 19 _motion_landrun end=130 @ 300 ticks/s
 const LAND_RECOVER_TIME: f32 = 250.0 / 300.0; // data: wilbur.mdb clip 17 _motion_landbig end=250 @ 300 ticks/s
@@ -424,6 +444,15 @@ pub struct Player {
     fall_start_y: f32,
     landing_kind: LandingKind,
     spawn: Vec3,
+    /// Horizontal velocity of a `JumpTo` jump, kept until he lands.
+    jump_vel: Option<Vec3>,
+    /// Seconds left of the last jump press (`JUMP_BUFFER`).
+    jump_buffer: f32,
+    /// Seconds since he last stood on something.
+    off_ground: f32,
+    /// A fall this long kills him, and he won't walk over a drop this deep (the level's
+    /// `scene.var` `fallToDeathDistance`).
+    pub fall_death: f32,
 }
 
 impl Player {
@@ -470,6 +499,10 @@ impl Player {
             fall_start_y: spawn.y,
             landing_kind: LandingKind::Small,
             spawn,
+            jump_vel: None,
+            jump_buffer: 0.0,
+            off_ground: 0.0,
+            fall_death: FALL_DEATH_DISTANCE,
         }
     }
 
@@ -575,6 +608,14 @@ impl Player {
             self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
         }
         self.update_gadgets(dt, intent);
+        self.jump_buffer = if intent.jump {
+            JUMP_BUFFER
+        } else {
+            (self.jump_buffer - dt).max(0.0)
+        };
+        if self.on_ground || !matches!(self.state, PlayerState::Ground | PlayerState::Air) {
+            self.jump_vel = None;
+        }
         match self.state {
             PlayerState::LedgeHang | PlayerState::LedgeShimmy => {
                 self.update_ledge_hang(dt, intent, world);
@@ -645,7 +686,8 @@ impl Player {
                 ) {
                     Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero()
                 } else {
-                    Vec3::ZERO
+                    // a1_egypt's sidle boxes sit at the ends of the ledge, beside the wall.
+                    nearest_wall(self.pos, world).unwrap_or(Vec3::ZERO)
                 };
                 if wn.length_squared() > 0.5 {
                     self.state = PlayerState::Sidle;
@@ -671,10 +713,35 @@ impl Player {
         }
         let speed = if intent.run { RUN_SPEED } else { WALK_SPEED } * dir.length();
         let before = self.pos;
-        let total = dir.normalize_or_zero() * speed * dt;
+        let mut total = dir.normalize_or_zero() * speed * dt;
+        if let Some(v) = self.jump_vel {
+            // A `JumpTo` arc keeps its own heading and speed (`MoveForwardNormalized`).
+            total = v * dt;
+            dir = v.normalize_or_zero();
+        }
         let steps = (total.length() / MAX_STEP_MOVE).ceil().max(1.0) as usize;
+        let walking = self.on_ground && self.jump_vel.is_none();
         for _ in 0..steps {
-            self.pos += total / steps as f32;
+            let step = total / steps as f32;
+            if walking {
+                // Edge guard (owner: in a1_egypt Room 3 invisible walls stop you at the
+                // gaps and you must jump): he won't walk over a drop that would kill him.
+                // Try the step, then each axis alone to slide along the edge.
+                let ok = [
+                    step,
+                    Vec3::new(step.x, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, step.z),
+                ]
+                .into_iter()
+                .find(|&s| !deadly_drop(self.pos + s, s, self.fall_death, world));
+                match ok {
+                    Some(s) => self.pos += s,
+                    // Held at the edge, but still falling if the floor under him has gone.
+                    None => {}
+                }
+            } else {
+                self.pos += step;
+            }
             self.resolve_walls(world);
             if self.on_ground {
                 self.follow_ground(world);
@@ -711,7 +778,28 @@ impl Player {
         }
 
         // Vertical: jump, climb obstacle, fall, land.
-        if self.on_ground && intent.jump {
+        self.off_ground = if self.on_ground {
+            0.0
+        } else {
+            self.off_ground + dt
+        };
+        let slipped = !self.on_ground
+            && self.off_ground < LATE_JUMP
+            && self.vel_y <= 0.0
+            && self.jump_vel.is_none();
+        if slipped && self.jump_buffer > 0.0 {
+            let fwd = if dir.length() > 0.1 {
+                dir.normalize()
+            } else {
+                self.forward()
+            };
+            // Look from where he stood, not from where he has dropped to.
+            let stood = Vec3::new(self.pos.x, self.fall_start_y, self.pos.z);
+            if let Some(target) = scan_jump_target(stood, fwd, world) {
+                self.start_jump_to(target);
+            }
+        }
+        if self.on_ground && self.jump_buffer > 0.0 {
             if dir.length() > 0.1 {
                 if let Some((_, wall_n, top_pt)) = probe_ledge_range(
                     self.pos,
@@ -723,20 +811,57 @@ impl Player {
                     &[0.5, 1.0, 1.6],
                 ) {
                     if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y) {
-                        self.state = PlayerState::Climb(band);
-                        self.state_timer = band.duration();
-                        self.pullup_start = self.pos;
-                        self.pullup_end = top_pt;
-                        self.facing = (-wall_n.x).atan2(-wall_n.z);
-                        self.vel_y = 0.0;
-                        self.speed = 0.0;
-                        self.on_ground = false;
+                        self.jump_buffer = 0.0;
+                        self.start_climb(band, wall_n, top_pt);
                         return;
                     }
                 }
             }
-            self.vel_y = JUMP_SPEED;
-            self.on_ground = false;
+            // No free jump: the game's jump button sends `JumpTo` only when its scanner
+            // finds somewhere to jump to (owner: pressing jump in the open does nothing).
+            let fwd = if dir.length() > 0.1 {
+                dir.normalize()
+            } else {
+                self.forward()
+            };
+            // `JumpToLedge`: a grabbable ledge above climbing height gets a jump straight up,
+            // caught by the in-air ledge grab below.
+            let ledge = probe_ledge_range(
+                self.pos,
+                fwd,
+                world,
+                self.grab_any,
+                CLIMB_HIGH_MAX_H,
+                LEDGE_MAX_GRAB_HEIGHT + 1.0, // guessed: about the jump's peak
+                &[1.0, 1.6, 2.2],
+            );
+            if ledge.is_some() {
+                self.jump_buffer = 0.0;
+                self.vel_y = JUMP_SPEED;
+                self.on_ground = false;
+                self.fall_start_y = self.pos.y;
+            } else if let Some(target) = scan_jump_target(self.pos, fwd, world) {
+                self.start_jump_to(target);
+            } else if let Some((_, wall_n, top_pt)) = probe_ledge_range(
+                // Nothing else to jump to: up onto a ledge of any surface but `nojump`
+                // (the storage room's Disassembler stand and the step back to its tube).
+                self.pos,
+                fwd,
+                world,
+                true,
+                STEP + 0.05,
+                CLIMB_HIGH_MAX_H,
+                &[0.5, 1.0, 1.6],
+            ) {
+                // Only onto something to stand on: the hub's stair rail led to the drop
+                // beyond it (owner). Guessed: 0.4 m further in must still be floor.
+                let deep = world.floor(top_pt - wall_n * 0.4, 0.15, 0.15).is_some();
+                if let Some(band) = ClimbBand::from_height(top_pt.y - self.pos.y).filter(|_| deep) {
+                    self.jump_buffer = 0.0;
+                    self.start_climb(band, wall_n, top_pt);
+                    return;
+                }
+            }
         }
         if !self.on_ground {
             self.fall_start_y = self.fall_start_y.max(self.pos.y);
@@ -752,7 +877,7 @@ impl Player {
                     self.on_ground = true;
                     let fall_dist = self.fall_start_y - y;
                     self.fall_start_y = y;
-                    if fall_dist >= FALL_DEATH_DISTANCE {
+                    if fall_dist >= self.fall_death {
                         self.respawn();
                         self.settle(world);
                         return;
@@ -777,7 +902,9 @@ impl Player {
             }
             // Fell out of the level: start again at the spawn point.
             if self.pos.y < world.min.y - 20.0 {
+                let fall_death = self.fall_death;
                 *self = Player::new(self.spawn, self.facing);
+                self.fall_death = fall_death;
             }
         } else {
             self.fall_start_y = self.pos.y;
@@ -813,6 +940,17 @@ impl Player {
         } else {
             PlayerState::Ground
         };
+    }
+
+    fn start_climb(&mut self, band: ClimbBand, wall_n: Vec3, top: Vec3) {
+        self.state = PlayerState::Climb(band);
+        self.state_timer = band.duration();
+        self.pullup_start = self.pos;
+        self.pullup_end = top;
+        self.facing = (-wall_n.x).atan2(-wall_n.z);
+        self.vel_y = 0.0;
+        self.speed = 0.0;
+        self.on_ground = false;
     }
 
     fn update_ledge_hang(&mut self, dt: f32, intent: Intent, world: &CollisionWorld) {
@@ -925,8 +1063,14 @@ impl Player {
             // Exit at top if ladder surface ends above chest and there is walkable floor behind it.
             let still_on_ladder = probe_ladder(self.pos, into_ladder, world).is_some();
             if !still_on_ladder {
-                let top_probe = self.pos + into_ladder * (RADIUS + 0.45) + Vec3::Y * 0.5;
-                if let Some((top_y, _)) = world.floor(top_probe, 0.5, 1.0) {
+                // Farther reaches for path ladders, which Wilbur can hang on up to
+                // LADDER_REACH out (a1_egypt `Ladder_room2`: 0.66 m, its ledge starts 0.2 m
+                // past the path).
+                let top = [RADIUS + 0.45, RADIUS + 0.8, RADIUS + 1.15]
+                    .into_iter()
+                    .map(|r| self.pos + into_ladder * r + Vec3::Y * 0.5)
+                    .find_map(|p| world.floor(p, 0.5, 1.0).map(|(y, _)| (p, y)));
+                if let Some((top_probe, top_y)) = top {
                     self.pos = Vec3::new(top_probe.x, top_y, top_probe.z);
                     self.vel_y = 0.0;
                     self.on_ground = true;
@@ -998,8 +1142,26 @@ impl Player {
         let side = dir.dot(right);
         if side.abs() > 0.2 {
             let sign = side.signum();
-            let cand = self.pos + right * (sign * SIDLE_SPEED * dt);
-            if world.sidle_zones.iter().any(|z| z.contains(cand)) {
+            let step = self.pos + right * (sign * SIDLE_SPEED * dt);
+            // Between a1_egypt's sidle boxes (one at each end of the ledge) he keeps sidling
+            // while the floor is a narrow ledge, turning with the wall round its bends. The
+            // ledges are ~0.5 m wide and curve, so the step hugs inward to stay on them.
+            let cand = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+                .into_iter()
+                .map(|k| step + into_wall * k)
+                .find(|&c| world.floor(c, STEP, STEP).is_some())
+                .unwrap_or(step);
+            let on_ledge = world.floor(cand, STEP, STEP).is_some()
+                && world
+                    .floor(cand + wall_n * (RADIUS + 0.6), STEP, STEP)
+                    .is_none();
+            if world.sidle_zones.iter().any(|z| z.contains(cand)) || on_ledge {
+                if let Some(n) = nearest_wall(cand, world) {
+                    if n.dot(wall_n) > 0.5 {
+                        self.ledge_normal = n;
+                        self.facing = (-n.x).atan2(-n.z);
+                    }
+                }
                 self.pos = cand;
                 self.resolve_walls(world);
                 if self.on_ground {
@@ -1074,7 +1236,10 @@ impl Player {
     /// Keeps the feet on the floor when walking (stairs, ramps, small drops); starts a
     /// fall when the floor drops away by more than a step.
     fn follow_ground(&mut self, world: &CollisionWorld) {
-        match world.floor(self.pos, STEP, STEP) {
+        match world
+            .floor(self.pos, STEP, STEP)
+            .or_else(|| feet_floor(world, self.pos))
+        {
             Some((y, _)) => {
                 self.pos.y = y;
                 self.vel_y = 0.0;
@@ -1094,8 +1259,21 @@ impl Player {
 
     /// Back to the spawn point, standing still.
     pub fn respawn(&mut self) {
+        let fall_death = self.fall_death;
         *self = Player::new(self.spawn, self.facing);
+        self.fall_death = fall_death;
         self.vel_y = 0.0;
+    }
+
+    /// Leaves the ground for `target`, a landing point from [`scan_jump_target`].
+    fn start_jump_to(&mut self, target: Vec3) {
+        let (vel, vy) = jump_to_velocity(self.pos, target);
+        self.jump_buffer = 0.0;
+        self.jump_vel = Some(vel);
+        self.vel_y = vy;
+        self.on_ground = false;
+        self.facing = vel.x.atan2(vel.z);
+        self.fall_start_y = self.pos.y;
     }
 
     /// Drops onto the floor below the spawn point (spawn markers sit a little above it).
@@ -1303,7 +1481,10 @@ fn probe_ledge_range(
         let from = pos + Vec3::Y * probe_y;
         let to = from + fwd * LEDGE_REACH_FWD;
         if let Some((t, tri)) = world.ray_hit(from, to) {
-            if tri.n.y.abs() < 0.3 && (any_surface || tri.surface_type == SURF_CLIMBABLE) {
+            if tri.n.y.abs() < 0.3
+                && tri.surface_type != SURF_NOJUMP
+                && (any_surface || tri.surface_type == SURF_CLIMBABLE)
+            {
                 let wn = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
                 if wn.dot(fwd) < -0.5 && best.as_ref().is_none_or(|b| t < b.0) {
                     best = Some((t, from + fwd * t, wn));
@@ -1346,11 +1527,164 @@ fn probe_ledge_range(
     Some((wall_pt, wall_n, Vec3::new(top_x, top_y, top_z)))
 }
 
-/// Probes for a climbable ladder wall (`surface_type == SURF_LADDER`) in front of `pos`.
+/// Wilbur's feet cover more than one point: with nothing right under him, he still stands
+/// on floor within [`FEET_REACH`] of his centre. Small gaps don't drop him (`a1_egypt`
+/// `R1_PressurePlate_2` sits in a pit 7 cm wider than the plate), and he leaves a ledge only
+/// once his feet are past it. Takes the highest floor found.
+const FEET_REACH: f32 = RADIUS * 0.5;
+
+fn feet_floor(world: &CollisionWorld, pos: Vec3) -> Option<(f32, Vec3)> {
+    const DIRS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.707, 0.707),
+        (0.707, -0.707),
+        (-0.707, 0.707),
+        (-0.707, -0.707),
+    ];
+    DIRS.iter()
+        .filter_map(|&(x, z)| world.floor(pos + Vec3::new(x, 0.0, z) * FEET_REACH, STEP, STEP))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// True when there is no floor under `pos` within `fall_death` (and none a step
+/// up), nor 0.6 m further along `step`: walking there would mean a fatal or bottomless fall.
+/// Guessed rule for the engine's edge guard; shorter drops (Room 1's ledges, stairs) and
+/// cracks under 0.6 m stay walkable. Room 3's gaps are 1-2 m wide.
+fn deadly_drop(pos: Vec3, step: Vec3, fall_death: f32, world: &CollisionWorld) -> bool {
+    let ahead = pos + step.normalize_or_zero() * 0.6;
+    [pos, ahead]
+        .iter()
+        .all(|&p| world.floor(p, STEP, fall_death).is_none())
+}
+
+/// Outward normal of the nearest wall within `SIDLE_WALL_REACH` around `pos` (rays at
+/// chest height in 16 directions).
+fn nearest_wall(pos: Vec3, world: &CollisionWorld) -> Option<Vec3> {
+    let from = pos + Vec3::Y * 0.8;
+    (0..16)
+        .filter_map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 16.0;
+            let d = Vec3::new(a.sin(), 0.0, a.cos());
+            let (t, tri) = world.ray_hit(from, from + d * SIDLE_WALL_REACH)?;
+            let n = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
+            let n = if n.dot(d) > 0.0 { -n } else { n };
+            (tri.n.y.abs() < 0.3 && n.length_squared() > 0.5).then_some((t, n))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, n)| n)
+}
+
+/// Stand-in for the engine's jump scanner: the landing point ahead along `fwd`, past a gap
+/// (no floor within `JUMP_DROP_MAX` below the feet) that starts within `JUMP_GAP_START_MAX`,
+/// or on a raised floor (more than a step, up to `JUMP_UP_MAX`) that close. The landing must
+/// stay solid for 0.4 m and nothing may block the way at chest height. Guessed throughout.
+fn scan_jump_target(pos: Vec3, fwd: Vec3, world: &CollisionWorld) -> Option<Vec3> {
+    let fwd = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or_zero();
+    if fwd.length_squared() < 0.5 {
+        return None;
+    }
+    let floor_at = |s: f32| {
+        let p = pos + fwd * s + Vec3::Y * JUMP_UP_MAX;
+        world
+            .floor(p, 0.0, JUMP_UP_MAX + JUMP_DROP_MAX)
+            .map(|(y, _)| y)
+    };
+    let mut gap = false;
+    let mut s = 0.3;
+    while s <= JUMP_SCAN_MAX {
+        match floor_at(s) {
+            None => {
+                if !gap && s > JUMP_GAP_START_MAX {
+                    return None;
+                }
+                gap = true;
+            }
+            Some(y) => {
+                let raised = y > pos.y + STEP;
+                // Jumping up onto something must start close to it; past a gap the far
+                // side may be up to `JUMP_UP_MAX` higher (a1_egypt sand room ledges).
+                if raised && !gap && s > JUMP_GAP_START_MAX {
+                    return None;
+                }
+                if gap || raised {
+                    let solid = floor_at(s + 0.4).is_some_and(|y2| (y2 - y).abs() < 0.3);
+                    if !solid {
+                        return None;
+                    }
+                    let target = Vec3::new(pos.x, y, pos.z) + fwd * (s + 0.3);
+                    let chest = Vec3::Y * 1.0;
+                    let from = pos + chest + Vec3::Y * (y - pos.y).max(0.0);
+                    if world.ray(from, target + chest).is_some() {
+                        return None;
+                    }
+                    return Some(target);
+                }
+                if s > JUMP_GAP_START_MAX {
+                    return None;
+                }
+            }
+        }
+        s += 0.1;
+    }
+    None
+}
+
+/// `JumpTo` in `wilbur.sx`: forward at 5 m/s (3.5 under 1.75 m), timed to reach the target,
+/// with the upward speed that lands at the same height (`0.5 * time * gravity`). The height
+/// change term and the minimum time (still rising at the target misses a raised floor) are
+/// ours: the script's arc assumes level ground.
+fn jump_to_velocity(pos: Vec3, target: Vec3) -> (Vec3, f32) {
+    let flat = Vec3::new(target.x - pos.x, 0.0, target.z - pos.z);
+    let d = flat.length();
+    let speed = JUMP_TO_SPEED * if d < JUMP_TO_SHORT { 0.7 } else { 1.0 };
+    let dy = target.y - pos.y;
+    let t_min = (2.0 * dy.max(0.0) / -GRAVITY).sqrt() + 0.05;
+    let t = (d / speed).max(t_min);
+    let vy = dy / t - 0.5 * GRAVITY * t;
+    (flat / t, vy)
+}
+
+/// Probes for a climbable ladder in front of `pos`: a ladder path (`world.ladders`) or a
+/// ladder wall (`surface_type == SURF_LADDER`). Returns the point on the ladder and its
+/// outward normal.
 fn probe_ladder(pos: Vec3, forward: Vec3, world: &CollisionWorld) -> Option<(Vec3, Vec3)> {
     let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
     if fwd.length_squared() < 0.5 {
         return None;
+    }
+    for l in &world.ladders {
+        // Same height window as the wall rays below: grab from the foot, and let go once
+        // the chest ray (feet + 0.6) would pass over the top.
+        if pos.y < l.bottom.y - 0.5 || pos.y + 0.6 > l.top.y {
+            continue;
+        }
+        let off = Vec3::new(pos.x - l.bottom.x, 0.0, pos.z - l.bottom.z);
+        let dist = off.length();
+        if dist > LADDER_REACH {
+            continue;
+        }
+        let mut n = if dist > 0.05 { off / dist } else { -fwd };
+        // A path has no facing. Take it from the wall the ladder leans on when there is one
+        // (a1_egypt layer 31 runs through `Ladder_room2`, so the ray goes a little past the
+        // path), else from where Wilbur stands.
+        let line = Vec3::new(l.bottom.x, pos.y, l.bottom.z);
+        let chest = Vec3::Y * 1.0;
+        if let Some((_, tri)) = world.ray_hit(pos + chest, line + chest - n * 0.3) {
+            let wn = Vec3::new(tri.n.x, 0.0, tri.n.z).normalize_or_zero();
+            let wn = if wn.dot(n) < 0.0 { -wn } else { wn };
+            if tri.n.y.abs() < 0.3 && wn.dot(n) > 0.3 {
+                n = wn;
+            }
+        }
+        if n.dot(fwd) < -0.5 {
+            // Centred on the ladder, but never pulled closer than he stands: the path runs
+            // through the ladder's middle, which can have collision in front of it.
+            let back = off.dot(n).max(0.0) - (RADIUS + 0.05);
+            return Some((line + n * back, n));
+        }
     }
     for probe_y in [0.6, 1.2] {
         let from = pos + Vec3::Y * probe_y;
@@ -1566,26 +1900,200 @@ mod tests {
     }
 
     #[test]
-    fn jumps_and_comes_back_down() {
+    fn jump_in_the_open_does_nothing() {
         let w = CollisionWorld::from_tris(floor(0.0));
         let mut p = Player::new(Vec3::ZERO, 0.0);
         p.settle(&w);
-        p.update(
-            DT,
-            Intent {
-                jump: true,
-                ..Default::default()
-            },
-            &w,
-        );
-        assert_eq!(p.motion(), Motion::Air);
-        let mut peak = 0.0f32;
-        for _ in 0..120 {
-            p.update(DT, Intent::default(), &w);
-            peak = peak.max(p.pos.y);
+        let jump = Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump: true,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            p.update(DT, jump, &w);
+            assert!(p.on_ground && p.pos.y == 0.0, "left the floor at {}", p.pos);
         }
-        assert!(peak > 0.9 && peak < 1.2, "jump height {peak}");
-        assert!(p.on_ground && p.pos.y == 0.0);
+    }
+
+    #[test]
+    fn a_jump_still_counts_just_after_the_floor_drops_away() {
+        // One slab each side of a gap; the near one is gone the moment he is on it.
+        let slab = |z0: f32, z1: f32| {
+            let v = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            let tri = |a, b, c| Tri {
+                a,
+                b,
+                c,
+                n: Vec3::Y,
+                surface_type: 0,
+            };
+            [
+                tri(v(-5.0, z0), v(-5.0, z1), v(5.0, z0)),
+                tri(v(5.0, z0), v(-5.0, z1), v(5.0, z1)),
+            ]
+        };
+        let before = CollisionWorld::from_tris([slab(-5.0, 2.0), slab(3.0, 9.0)].concat());
+        let mut tris = slab(3.0, 9.0).to_vec();
+        tris.extend(floor(-10.0));
+        let after = CollisionWorld::from_tris(tris);
+        let walk = |jump| Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump,
+            ..Default::default()
+        };
+        for (wait, makes_it) in [(0.1, true), (0.4, false)] {
+            let mut p = Player::new(Vec3::new(0.0, 0.0, -0.5), 0.0);
+            p.settle(&before);
+            run_for(&mut p, &after, wait, walk(false));
+            p.update(DT, walk(true), &after);
+            // Short enough that he hasn't hit the bottom, which would put him back.
+            run_for(&mut p, &after, 0.5, walk(false));
+            let across = p.pos.y > -0.5;
+            assert_eq!(across, makes_it, "after {wait} s: {}", p.pos);
+        }
+    }
+
+    #[test]
+    fn a_jump_pressed_just_before_the_edge_still_jumps() {
+        let mut tris: Vec<Tri> = Vec::new();
+        for (z0, z1) in [(-5.0f32, 2.0f32), (3.2, 9.0)] {
+            let (a, b, c, d) = (
+                Vec3::new(-5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z1),
+                Vec3::new(-5.0, 0.0, z1),
+            );
+            tris.push(Tri {
+                a,
+                b: d,
+                c: b,
+                n: Vec3::Y,
+                surface_type: 0,
+            });
+            tris.push(Tri {
+                a: b,
+                b: d,
+                c,
+                n: Vec3::Y,
+                surface_type: 0,
+            });
+        }
+        tris.extend(floor(-10.0));
+        let w = CollisionWorld::from_tris(tris);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, -1.5), 0.0);
+        p.settle(&w);
+        let run = |jump| Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump,
+            ..Default::default()
+        };
+        // One frame of Space 2.0 m before the edge (too far to jump yet), then just running.
+        run_for(&mut p, &w, 0.3, run(false));
+        p.update(DT, run(true), &w);
+        assert!(p.on_ground, "jumped too early at z {}", p.pos.z);
+        run_for(&mut p, &w, 1.0, run(false));
+        assert!(
+            p.pos.y == 0.0 && p.pos.z > 3.2,
+            "fell in: ended at {}",
+            p.pos
+        );
+    }
+
+    #[test]
+    fn stops_at_a_bottomless_edge_and_slides_along_it() {
+        // Floor only for z < 2: beyond it nothing at all.
+        let (a, b, c, d) = (
+            Vec3::new(-5.0, 0.0, -5.0),
+            Vec3::new(5.0, 0.0, -5.0),
+            Vec3::new(5.0, 0.0, 2.0),
+            Vec3::new(-5.0, 0.0, 2.0),
+        );
+        let w = CollisionWorld::from_tris(vec![
+            Tri {
+                a,
+                b: d,
+                c: b,
+                n: Vec3::Y,
+                surface_type: 0,
+            },
+            Tri {
+                a: b,
+                b: d,
+                c,
+                n: Vec3::Y,
+                surface_type: 0,
+            },
+        ]);
+        let mut p = Player::new(Vec3::ZERO, 0.0);
+        p.settle(&w);
+        run_for(&mut p, &w, 2.0, walk(Vec3::Z));
+        assert!(
+            p.on_ground && p.pos.y == 0.0 && p.pos.z <= 2.0,
+            "walked off: {}",
+            p.pos
+        );
+        // Pushing diagonally into the edge still moves him along it.
+        let x0 = p.pos.x;
+        run_for(&mut p, &w, 0.5, walk(Vec3::new(1.0, 0.0, 1.0).normalize()));
+        assert!(
+            p.on_ground && p.pos.x > x0 + 0.5,
+            "stuck at the edge: {}",
+            p.pos
+        );
+    }
+
+    #[test]
+    fn jumps_a_gap_and_lands_on_the_far_side() {
+        // Floor for z < 2 and z > 3.2: a 1.2 m gap with a deep drop.
+        let slab = |z0: f32, z1: f32| {
+            let (a, b, c, d) = (
+                Vec3::new(-5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z0),
+                Vec3::new(5.0, 0.0, z1),
+                Vec3::new(-5.0, 0.0, z1),
+            );
+            [
+                Tri {
+                    a,
+                    b: d,
+                    c: b,
+                    n: Vec3::Y,
+                    surface_type: 0,
+                },
+                Tri {
+                    a: b,
+                    b: d,
+                    c,
+                    n: Vec3::Y,
+                    surface_type: 0,
+                },
+            ]
+        };
+        let mut tris: Vec<Tri> = slab(-5.0, 2.0).into();
+        tris.extend(slab(3.2, 9.0));
+        tris.extend(floor(-10.0));
+        let w = CollisionWorld::from_tris(tris);
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 0.0), 0.0);
+        p.settle(&w);
+        let jump = Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump: true,
+            ..Default::default()
+        };
+        let mut jumped_at = None;
+        for _ in 0..70 {
+            p.update(DT, jump, &w);
+            if !p.on_ground && jumped_at.is_none() {
+                jumped_at = Some(p.pos.z);
+            }
+        }
+        let z = jumped_at.expect("never jumped");
+        assert!(z > 0.4 && z < 2.0, "jumped from z {z}, not near the edge");
+        assert!(p.pos.y == 0.0 && p.pos.z > 3.5, "ended at {}", p.pos);
     }
 
     #[test]
@@ -1830,6 +2338,34 @@ mod tests {
     }
 
     #[test]
+    fn climbs_a_ladder_path_onto_the_ledge_above() {
+        // A 4 m block (walls untagged) with its front face at z = 2.0, and a ladder path
+        // standing just in front of it, like a1_egypt `Ladder_room2`.
+        let mut w = ledge_world_tagged(-2.0, 2.0, 2.0, 4.0, None, 0);
+        w.ladders.push(crate::collide::LadderPath {
+            name: "ladder_test".into(),
+            bottom: Vec3::new(0.0, 0.0, 1.9),
+            top: Vec3::new(0.0, 4.0, 1.9),
+        });
+        let mut p = Player::new(Vec3::new(0.4, 0.0, 1.0), 0.0);
+        p.settle(&w);
+        run_for(&mut p, &w, 0.6, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Ladder);
+        run_for(&mut p, &w, 2.0, walk(Vec3::Z));
+        assert_eq!(p.state, PlayerState::Ground);
+        assert!(
+            (p.pos.y - 4.0).abs() < 1e-3 && p.pos.z > 2.0,
+            "ended at {}",
+            p.pos
+        );
+        // Walking past a path without facing it never grabs it.
+        let mut q = Player::new(Vec3::new(-1.5, 0.0, 1.2), 0.0);
+        q.settle(&w);
+        run_for(&mut q, &w, 1.2, walk(Vec3::X));
+        assert_eq!(q.state, PlayerState::Ground);
+    }
+
+    #[test]
     fn climbs_ladder_up_down_and_exits_top_and_jump_off() {
         let mut tris = floor(0.0);
         // Top platform at y = 4.0, z in [2.0, 6.0].
@@ -1975,10 +2511,9 @@ mod tests {
     }
 
     #[test]
-    fn ignores_walls_not_tagged_climbable_unless_grab_any() {
-        // Same 2.7 m ledge and 1.85 m obstacle, but the wall carries the default surface tag.
-        for h in [2.7, 1.85] {
-            let w = ledge_world_tagged(-4.0, 4.0, 2.0, h, None, 0);
+    fn jump_press_climbs_an_untagged_ledge_but_not_a_nojump_one() {
+        for (tag, up) in [(0, true), (SURF_NOJUMP, false)] {
+            let w = ledge_world_tagged(-4.0, 4.0, 2.0, 1.85, None, tag);
             let mut p = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
             p.settle(&w);
             p.update(
@@ -1986,6 +2521,51 @@ mod tests {
                 Intent {
                     direction: Vec3::Z,
                     jump: true,
+                    ..Default::default()
+                },
+                &w,
+            );
+            run_for(&mut p, &w, 3.0, Intent::default());
+            assert_eq!(p.pos.y > 1.8, up, "tag {tag}: y={}", p.pos.y);
+        }
+    }
+
+    #[test]
+    fn jump_press_does_not_climb_onto_a_thin_rail() {
+        let mut w = ledge_world_tagged(-4.0, 4.0, 2.0, 1.3, None, 0);
+        // Cut the platform down to a 0.5 m rail.
+        for t in &mut w.tris {
+            for v in [&mut t.a, &mut t.b, &mut t.c] {
+                if v.z > 2.0 && v.y > 1.0 {
+                    v.z = 2.5;
+                }
+            }
+        }
+        let mut p = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
+        p.settle(&w);
+        let jump = Intent {
+            direction: Vec3::Z,
+            jump: true,
+            ..Default::default()
+        };
+        p.update(DT, jump, &w);
+        run_for(&mut p, &w, 2.0, Intent::default());
+        assert!(p.pos.y < 0.5, "y={}", p.pos.y);
+    }
+
+    #[test]
+    fn ignores_walls_not_tagged_climbable_unless_grab_any() {
+        // Same 2.7 m ledge, and a 1.85 m obstacle walked into without jumping: the wall
+        // carries the default surface tag.
+        for (h, jump) in [(2.7, true), (1.85, false)] {
+            let w = ledge_world_tagged(-4.0, 4.0, 2.0, h, None, 0);
+            let mut p = Player::new(Vec3::new(0.0, 0.0, 1.4), 0.0);
+            p.settle(&w);
+            p.update(
+                DT,
+                Intent {
+                    direction: Vec3::Z,
+                    jump,
                     ..Default::default()
                 },
                 &w,

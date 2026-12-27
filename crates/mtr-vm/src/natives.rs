@@ -173,6 +173,7 @@ fn exe_signature(name: &str) -> Option<NativeSig> {
         "ActorScale" => (4, &[], "Wilbur.exe handler 0x5be200"),
         "ActorGetScale" => (1, &[F, F, F], "Wilbur.exe handler 0x5bf500"),
         "ActorIsValid" => (1, &[I], "Wilbur.exe handler 0x5bff80"),
+        "ActorValid" => (1, &[I], "Wilbur.exe handler 0x5be110"),
         "ActorGetInstanceName" => (1, &[RetType::Str], "Wilbur.exe handler 0x5bf200"),
         "FindActorByInstanceNameNoAssert" => (1, &[H], "Wilbur.exe handler 0x5be9a0"),
         "sin" | "asin" | "cos" | "acos" | "sqrt" | "exp" | "floor" | "ceil" | "round" | "frac"
@@ -188,6 +189,8 @@ fn exe_signature(name: &str) -> Option<NativeSig> {
         "GetGroundHeightBelowPointExclude" => (4, &[F], "Wilbur.exe handler 0x53fc10"),
         "StreamUpdatePosition" => (2, &[], "Wilbur.exe handler 0x57e2f0"),
         "GetBonePosition" => (2, &[F, F, F], "Wilbur.exe handler 0x53a520"),
+        "GetBoneEndPosition" => (2, &[F, F, F], "Wilbur.exe handler 0x53a590"),
+        "GetBoneDirection" => (2, &[F, F, F], "Wilbur.exe handler 0x53e920"),
         "SniperAntHoverPoint" => (8, &[], "Wilbur.exe handler 0x41d1c0"),
         "SniperAntMoveToId" => (1, &[], "Wilbur.exe handler 0x41d250"),
         "SniperAntIsAtHoverPoint" => (0, &[I], "Wilbur.exe handler 0x41d280"),
@@ -1112,6 +1115,20 @@ pub fn signature(name: &str, stack_delta: i32) -> NativeSig {
             RET_NONE,
             Confidence::High,
             "transform setter",
+        )),
+        "EnableCollisionLayer" | "DisableCollisionLayer" => Some((
+            Some(1),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void(layer): collisiontoggle.sx pushes ai/nLayer (a .dbl 0x280 object slot) and pops nothing after",
+        )),
+        "TriggerAnimatedInstance" => Some((
+            Some(2),
+            0,
+            RET_NONE,
+            Confidence::High,
+            "void(reset, immediate): animatedinstancecontrol.sx pushes two ints and pops nothing after",
         )),
         "PlayCutScene" => Some((
             Some(2),

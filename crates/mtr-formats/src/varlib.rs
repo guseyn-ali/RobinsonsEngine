@@ -448,10 +448,11 @@ impl VarLib {
         // Defaults for missing keys (fuse 2 s, damage 25, rate of fire 0.75 s) are guesses.
         Some(AiWeaponSpec {
             name: name.to_owned(),
-            speed: proj.get_f32("launchSpeed").unwrap_or(0.0),
+            speed: proj.get("launchSpeed").map_or(0.0, launch_speed),
             fuse: proj
                 .get_f32("fuse")
                 .or_else(|| proj.get_f32("duration"))
+                .or_else(|| proj.get_f32("lifetime"))
                 .unwrap_or(2.0),
             damage: proj.get_f32("damage").unwrap_or(25.0),
             radius: proj.get_f32("damageRadius").unwrap_or(0.0),
@@ -467,7 +468,18 @@ impl VarLib {
                 .or_else(|| proj.get_str("liveParticleEmitter"))
                 .unwrap_or("")
                 .to_owned(),
+            model: proj.get_str("inAirModel").unwrap_or("").to_owned(),
         })
+    }
+}
+
+/// `launchSpeed` is one number, or for `widget` projectiles (Gaston's meatballs) a vector whose
+/// third part is the forward speed; the compiler packs small whole vectors into three bytes.
+fn launch_speed(v: &VarValue) -> f32 {
+    match *v {
+        VarValue::Vec3([_, _, z]) => z,
+        VarValue::Rgb([_, _, z]) => f32::from(z),
+        ref other => other.as_f32().unwrap_or(0.0),
     }
 }
 
@@ -483,6 +495,8 @@ pub struct AiWeaponSpec {
     pub hit_reaction: i32,
     pub sound: String,
     pub particle: String,
+    /// The model a shot flies as (`inAirModel`, in `data_dx/weapons`), or empty.
+    pub model: String,
 }
 
 /// Typed player gadget/weapon definition extracted from `weapons.lib`.
@@ -558,6 +572,13 @@ mod tests {
         assert_eq!(r.get_f32("speed"), Some(12.5));
         assert_eq!(r.get("color"), Some(&VarValue::Rgb([10, 20, 30])));
         assert_eq!(r.get("vel"), Some(&VarValue::Vec3([1.0, 2.0, 3.0])));
+    }
+
+    #[test]
+    fn widget_launch_speed_is_the_forward_part() {
+        assert_eq!(launch_speed(&VarValue::Rgb([0, 0, 10])), 10.0);
+        assert_eq!(launch_speed(&VarValue::Vec3([0.0, 1.0, 17.5])), 17.5);
+        assert_eq!(launch_speed(&VarValue::F32(8.0)), 8.0);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use mtr_formats::cut::{
 use crate::cast::{self, CastMember};
 use crate::gamecam::CamView;
 use crate::music;
+use crate::play::{gear_shown, GEAR_BONES};
 use crate::scene::{GpuVertex, Scene};
 
 /// Resolves a cutscene argument or `PlayCutScene` path (e.g. `lz_fly.cut` or
@@ -26,13 +27,35 @@ pub fn resolve_cut_path(level_file: &Path, spec: &str) -> Option<PathBuf> {
     }
     let rel = spec.replace('\\', "/");
     let root = music::game_root(level_file)?;
-    [
+    let mut candidates = vec![
         root.join("data").join(&rel),
         root.join("data/cutscene").join(&rel),
         root.join(&rel),
-    ]
-    .into_iter()
-    .find(|c| c.is_file())
+    ];
+    if !rel.to_ascii_lowercase().ends_with(".cut") {
+        let with_ext = format!("{rel}.cut");
+        candidates.push(root.join("data").join(&with_ext));
+        candidates.push(root.join("data/cutscene").join(&with_ext));
+        candidates.push(root.join(&with_ext));
+    }
+    if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+        return Some(found);
+    }
+    // Case-insensitive fallback in data/cutscene for mixed-case mission cutscene names.
+    let base = Path::new(&rel)
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let want = if base.ends_with(".cut") {
+        base
+    } else {
+        format!("{base}.cut")
+    };
+    let dir = root.join("data/cutscene");
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        (name == want && e.path().is_file()).then(|| e.path())
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +155,13 @@ pub struct ActorTrack {
 }
 
 impl ActorTrack {
+    /// The level instance this track drives (some tracks carry a "Shortcut to " prefix).
+    pub fn instance_name(&self) -> &str {
+        self.instance
+            .strip_prefix("Shortcut to ")
+            .unwrap_or(&self.instance)
+    }
+
     pub fn eval_pose(&self, t: f32) -> ([f32; 3], Quat, [f32; 3]) {
         let pos = [
             self.pos_curves[0]
@@ -468,15 +498,18 @@ impl CutscenePlayer {
         })
     }
 
-    pub fn attach_cast(&mut self, root: Option<&Path>, cast: &mut Vec<CastMember>) -> bool {
+    /// `wilbur` is the level's player, whose model and gear the cutscene's Wilbur takes.
+    pub fn attach_cast(
+        &mut self,
+        root: Option<&Path>,
+        cast: &mut Vec<CastMember>,
+        wilbur: Option<&crate::play::Play>,
+    ) -> bool {
         self.bindings.clear();
         let mut spawned_any = false;
 
         for (actor_idx, track) in self.actors.iter().enumerate() {
-            let clean_inst = track
-                .instance
-                .strip_prefix("Shortcut to ")
-                .unwrap_or(&track.instance);
+            let clean_inst = track.instance_name();
             let existing = if track.track_type == "MainCharacter" {
                 None
             } else {
@@ -491,7 +524,15 @@ impl CutscenePlayer {
                 (idx, was_hidden, false)
             } else {
                 let loaded = if track.track_type == "MainCharacter" {
-                    root.and_then(|r| cast::load_model_scene(r, "avatars/wilbur_low"))
+                    let model = wilbur.map_or("avatars/wilbur_low", |w| &w.model_name);
+                    root.and_then(|r| cast::load_model_scene(r, model))
+                        .map(|(name, mut scene)| {
+                            if let Some(s) = std::rc::Rc::get_mut(&mut scene) {
+                                let shown = wilbur.map_or_else(Vec::new, |w| gear_shown(&w.player));
+                                s.show_only(&GEAR_BONES, &shown);
+                            }
+                            (name, scene)
+                        })
                 } else {
                     let model_spec = track
                         .model_name
@@ -654,6 +695,19 @@ impl CutscenePlayer {
             return self.step(0.0).events;
         }
         self.step(clamped).events
+    }
+
+    /// Where the `MainCharacter` track leaves Wilbur (level position, facing yaw), so play
+    /// can carry on from there: `a1_egypt` `egy001.cut` drops him from Room 3's collapsing
+    /// floor into the sand room, 70 m away (where `CP1b_Start` sits).
+    pub fn main_character_end(&self) -> Option<([f32; 3], f32)> {
+        let track = self
+            .actors
+            .iter()
+            .find(|a| a.track_type == "MainCharacter")?;
+        let (pos, rot, _) = track.eval_pose(self.duration);
+        let fwd = rot * Vec3::Z;
+        Some((pos, fwd.x.atan2(fwd.z)))
     }
 
     pub fn view(&self) -> Option<CamView> {
