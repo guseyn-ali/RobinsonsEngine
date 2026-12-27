@@ -813,7 +813,24 @@ fn load_level_cast(file: &Path, scene: &Scene) -> Vec<cast::CastMember> {
     let Some(root) = music::game_root(&file) else {
         return Vec::new();
     };
-    let (cast, notes) = cast::load_cast(&root, &scene.node_positions);
+    // The level's own `.AP` (next to the `.DBL`) names the models of the people the
+    // hand-made table lacks.
+    let ap = file
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_stem() == file.file_stem()
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ap"))
+        })
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| mtr_formats::ap::ApFile::parse(&String::from_utf8_lossy(&b)).ok())
+        .map(|ap| cast::ap_characters(&ap))
+        .unwrap_or_default();
+    let (cast, notes) = cast::load_cast(&root, &scene.node_positions, &ap);
     for m in &cast {
         println!(
             "cast: {} as {} (animations: {})",

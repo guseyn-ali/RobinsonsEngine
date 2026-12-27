@@ -65,7 +65,7 @@ geometry, textures and poses without a GPU.
 | `player.rs` | Traversal state machine (`PlayerState`: Ground, Air, LedgeHang/Shimmy/Pullup, Climb{Low,Medium,High}, Ladder, Sidle, PushPull, Landing) against `CollisionWorld` |
 | `input_script.rs` | Headless `--input` timed key script and `--trace-player` per-frame plain-text recorder |
 | `collide.rs` | `CollisionWorld`: a grid of collision triangles (level + props); floor, ray and push-out queries |
-| `cast.rs` | Characters standing in levels: a node name → model + idle animation table |
+| `cast.rs` | Characters standing in levels: a node name → model table, plus the level `.AP`'s `model_name` / `mdb1` for people (`human.sx`, `bowlerhat.sx`); idle animation |
 | `pickups.rs` | Pickup models at their nodes: spinning, bobbing, collected on touch |
 | `music.rs` | Level music: `WorldDatabase.txt` → `music.hog` → looped with rodio (supports `changeMusic` fade/switch) |
 | `sfx.rs` | Game SFX & ambient emitters: `.dba` banks, `say.hog`, `soundocc.txt`, `0x600` positional loops |

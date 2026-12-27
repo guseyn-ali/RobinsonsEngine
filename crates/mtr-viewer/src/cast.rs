@@ -2,10 +2,12 @@
 //!
 //! Character nodes point at shared placeholder boxes (`franny`, `unclelazlo` and
 //! `grandpabud` all use the Grandpa Bud box), so the *node name* says who it is. Which model
-//! file a name means comes from the hand-made table below, read off the names; the game's
-//! own mapping is presumably in its scripts. Which animation file goes with a model is not
-//! guessed: every `.mdb` lists the bones it animates, and the one whose bone names best
-//! match the model's skeleton is used.
+//! file a name means comes from the hand-made table below, read off the names. The game's
+//! own mapping is the level's `.AP` section for the node (`model_name=`, `mdb1=`); it agrees
+//! with the table for every character in it, and is used for the people the table lacks
+//! (school kids, Bowler Hat Guy: see [`ap_characters`]). Which animation file goes with a
+//! model is otherwise not guessed: every `.mdb` lists the bones it animates, and the one
+//! whose bone names best match the model's skeleton is used.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,6 +44,57 @@ const CHARACTERS: &[(&str, &str)] = &[
     ("lizzy", "lizzy_low"),
     ("doris", "Doris_Hi"),
 ];
+
+/// `.AP` `ai=` scripts of the people placed through their section's `model_name`. Other
+/// actors with a model (enemies, turrets, cannons) need AI the viewer does not run.
+const AP_CHARACTER_SCRIPTS: &[&str] = &["human.sx", "bowlerhat.sx"];
+
+/// A character the level's `.AP` places: model file stem in `data_dx/characters` and the
+/// `mdb1=` animation file name, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApCharacter {
+    pub model: String,
+    pub mdb: Option<String>,
+}
+
+/// Node name (lower case) -> character, for `.AP` sections run by
+/// [`AP_CHARACTER_SCRIPTS`] whose `model_name` is under `characters/`.
+pub fn ap_characters(ap: &mtr_formats::ap::ApFile) -> BTreeMap<String, ApCharacter> {
+    let file_name = |v: &str| {
+        v.trim()
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    ap.sections
+        .iter()
+        .filter(|s| {
+            s.script().is_some_and(|a| {
+                AP_CHARACTER_SCRIPTS
+                    .iter()
+                    .any(|w| a.eq_ignore_ascii_case(w))
+            })
+        })
+        .filter_map(|s| {
+            let path = s.get("model_name")?.trim().replace('\\', "/");
+            let (dir, file) = path.rsplit_once('/')?;
+            if !dir.eq_ignore_ascii_case("characters") {
+                return None;
+            }
+            let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+            let mdb = s.get("mdb1").map(file_name).filter(|m| !m.is_empty());
+            Some((
+                s.name.to_ascii_lowercase(),
+                ApCharacter {
+                    model: stem.to_string(),
+                    mdb,
+                },
+            ))
+        })
+        .collect()
+}
 
 /// Share of the model's skeleton bones the chosen `.mdb` must animate.
 const MIN_BONE_MATCH: f32 = 0.5;
@@ -462,12 +515,23 @@ pub fn name_match(node: &str, anim_file: &str) -> u8 {
 /// The animation file is the one named after the node (see [`name_match`]) among those
 /// that animate at least [`MIN_BONE_MATCH`] of the model's bones, else the one that
 /// animates the most of them: many characters share bone names, so bones alone can't tell
-/// Lazlo's file from Spike's.
-pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMember>, Vec<String>) {
+/// Lazlo's file from Spike's. A node in `ap` (see [`ap_characters`]) uses its `.AP` model,
+/// and its `mdb1` file ahead of every other whenever that file animates any of its bones.
+pub fn load_cast(
+    root: &Path,
+    nodes: &[(String, [f32; 3], f32)],
+    ap: &BTreeMap<String, ApCharacter>,
+) -> (Vec<CastMember>, Vec<String>) {
     let mut notes = Vec::new();
     let wanted: Vec<_> = nodes
         .iter()
-        .filter_map(|n| model_for(&n.0).map(|m| (n, m)))
+        .filter_map(|n| {
+            let from_ap = ap.get(&n.0.to_ascii_lowercase());
+            model_for(&n.0)
+                .map(|m| (m.to_string(), None))
+                .or_else(|| from_ap.map(|c| (c.model.clone(), c.mdb.as_deref())))
+                .map(|(m, mdb)| (n, m, mdb))
+        })
         .collect();
     if wanted.is_empty() {
         return (Vec::new(), notes);
@@ -475,12 +539,13 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
     let anims = animation_files(root);
     let dir = root.join("data_dx").join("characters");
     // Model file -> (bytes, skeleton bone names), loaded once.
-    let mut models: BTreeMap<&str, Option<(Vec<u8>, Vec<String>)>> = BTreeMap::new();
+    let mut models: BTreeMap<String, Option<(Vec<u8>, Vec<String>)>> = BTreeMap::new();
     // (model, animation file) -> scene, loaded once.
-    let mut scenes: BTreeMap<(&str, Option<usize>), Option<Rc<Scene>>> = BTreeMap::new();
+    let mut scenes: BTreeMap<(String, Option<usize>), Option<Rc<Scene>>> = BTreeMap::new();
     let mut cast = Vec::new();
-    for (i, (node, model)) in wanted.into_iter().enumerate() {
-        let entry = models.entry(model).or_insert_with(|| {
+    for (i, (node, model, ap_mdb)) in wanted.into_iter().enumerate() {
+        let model = model.as_str();
+        let entry = models.entry(model.to_string()).or_insert_with(|| {
             let Some(path) = find_file(&dir, &format!("{model}.dbl")) else {
                 notes.push(format!("{model}: model file not found"));
                 return None;
@@ -505,19 +570,23 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
                 .to_string_lossy()
                 .into_owned()
         };
-        // Rank: named after the node or model (`dimitri` uses Spike's), then has a stance clip, then bone coverage.
+        // Rank: the `.AP` `mdb1` file, then named after the node or model (`dimitri` uses
+        // Spike's), then has a stance clip, then bone coverage.
         let pick = anims
             .iter()
             .enumerate()
             .map(|(a, f)| {
-                (
-                    a,
-                    bone_match(skeleton, &f.bones),
-                    name_match(&node.0, &file_name(a)).max(name_match(model, &file_name(a))),
-                    f.has_stance,
-                )
+                let name = file_name(a);
+                let named = if ap_mdb.is_some_and(|m| m.eq_ignore_ascii_case(&name)) {
+                    3
+                } else {
+                    name_match(&node.0, &name).max(name_match(model, &name))
+                };
+                (a, bone_match(skeleton, &f.bones), named, f.has_stance)
             })
-            .filter(|&(_, score, _, _)| score >= MIN_BONE_MATCH)
+            // The game names the `.AP` file itself; kid skeletons carry many helper bones no
+            // clip drives (`ol …`, `unscale …`), so it may cover less than the minimum.
+            .filter(|&(_, score, named, _)| score >= MIN_BONE_MATCH || (named == 3 && score > 0.0))
             .max_by(|x, y| (x.2, x.3, x.1).partial_cmp(&(y.2, y.3, y.1)).unwrap())
             .map(|(a, score, _, _)| (a, score));
         if pick.is_none() && !skeleton.is_empty() {
@@ -527,7 +596,7 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
             ));
         }
         let scene = scenes
-            .entry((model, pick.map(|p| p.0)))
+            .entry((model.to_string(), pick.map(|p| p.0)))
             .or_insert_with(|| {
                 let mdb = pick.and_then(|(a, _)| std::fs::read(&anims[a].path).ok());
                 Scene::load(bytes, mdb.as_deref(), None).ok().map(Rc::new)
@@ -669,6 +738,37 @@ mod tests {
         assert!(!is_partial(54, 48)); // talking replaces the stance
         assert!(!is_partial(1, 1)); // a door's two clips
         assert!(!is_partial(48, 7));
+    }
+
+    #[test]
+    fn ap_sections_name_the_people_models() {
+        let ap = mtr_formats::ap::ApFile::parse(
+            "[NPC_Girl_C3]\nclass=compActor\nai=human.sx\n\
+             model_name=characters/GenericGirlC_low.dbl\nmdb1=characters\\humangirl.mdb\n\
+             [sciencegeek1]\nai=Human.sx\nmodel_name=characters\\GenericBoygeek_A_low.dbl\n\
+             [BHGSpawner]\nai=Spawner.sx\nst1/ai=bowlerhat.sx\n\
+             st1/model_name=characters/BowlerHatGuy_low.DBL\n\
+             [ant1]\nai=armyant.sx\nmodel_name=characters/ant_army1.dbl\n\
+             [cup]\nai=human.sx\nmodel_name=objects/cup.dbl\n",
+        )
+        .unwrap();
+        let people = ap_characters(&ap);
+        assert_eq!(
+            people.get("npc_girl_c3"),
+            Some(&ApCharacter {
+                model: "GenericGirlC_low".into(),
+                mdb: Some("humangirl.mdb".into()),
+            })
+        );
+        assert_eq!(
+            people.get("sciencegeek1"),
+            Some(&ApCharacter {
+                model: "GenericBoygeek_A_low".into(),
+                mdb: None,
+            })
+        );
+        // Spawned actors (`st1/…`), enemies and non-character models are left out.
+        assert_eq!(people.len(), 2);
     }
 
     #[test]
