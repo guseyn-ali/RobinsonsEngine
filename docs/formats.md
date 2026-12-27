@@ -366,7 +366,14 @@ are always `11`) is added to the pointer's position + 4.
 
 **Applying keys:** they are offsets from the rest pose. A bone's local rotation is
 `R(key quaternion) × R(rest)`, in the D3D row-vector convention; its translation is
-`rest translation + key translation`. `mtr_formats::anim::pose` implements this. It was confirmed by eye:
+`rest translation + key translation × R(rest)`: keys move a bone along its *own* rest axes, not
+its parent's. That matters wherever the rest rotation is not the identity (lips, jaws and brows,
+which hang from a turned `head`; the limbs of the foreman and MiniSentry). Evidence: the middle
+upper lip (child of `head`) should move with its neighbours (children of `jaw4`); over 7,475
+frames of 46 cutscenes it differs from them by 2.8 mm rms along its own axes, 10.6 mm along the
+parent's (they move 7.3 mm). By eye, Franny's upper lip stays whole, the foreman's legs fit his
+chair, and the pieces of a disassembled couch, lamp and table land on the floor instead of hanging
+in the air. `mtr_formats::anim::pose` implements this. The rotations were confirmed by eye:
 Wilbur's stance stands naturally and his walk and run cycles stride correctly. The transposed
 quaternion, and the reversed multiplication order, both produce broken poses.
 
@@ -425,6 +432,10 @@ or after a motion (`AR_801_Stanley`, `_001_WilburAllB`, `lbur_motion_run`; names
 that character's `tracks`. Bone names match the model's skeleton by `anim::bone_key`: lower-case
 and the first 15 characters, because skeleton names (chunk `0x23`) are stored lower-case and cut
 to 15 characters while clip bone names keep their case and run to 16 (`lowereyelid1Righ`).
+The cut leaves about 33 characters with two bones called `lipscornerright`, for the clips'
+`LipsCornerRight1` and `LipsCornerRight2`. The mirrored left bones keep their digit and tell them
+apart (`2` is the outer one ✅, and comes first in the skeletons); where both sides are cut, the
+reader numbers them in skeleton order 🔍.
 With that rule **88.2 %** of a clip's animated bones are found in its model's skeleton (mean over
 90 resolved character tracks, range 31–100 %; 9 tracks at 100 %). Whole-name, case-sensitive
 matching found far fewer (e.g. `ar_001.cut` Wilbur: 64 of 193, vs 156 of 193 now). The rest are

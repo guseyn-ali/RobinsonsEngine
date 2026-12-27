@@ -500,11 +500,41 @@ pub fn bone_key(name: &str) -> String {
     name.chars().take(15).collect::<String>().to_lowercase()
 }
 
+/// The uncut name of bone `i` when another bone of the skeleton has the same one.
+///
+/// The cut to 15 characters makes `LipsCornerRight1` and `LipsCornerRight2` the same, but
+/// their twins on the left keep the digit. The bone mirrored across the body gives it back;
+/// with no such twin (both sides cut), the bones are numbered in skeleton order (a guess).
+fn full_name(skeleton: &[crate::skeleton::Bone], i: usize) -> Option<String> {
+    let bone = &skeleton[i];
+    let same = |b: &crate::skeleton::Bone| b.name == bone.name;
+    if skeleton.iter().filter(|b| same(b)).count() < 2 {
+        return None;
+    }
+    let off_mirror = |b: &crate::skeleton::Bone| {
+        let (p, q) = (bone.bind[3], b.bind[3]);
+        (p[0] + q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)
+    };
+    let twin = skeleton
+        .iter()
+        .map(|b| (b, b.name.replace("left", "right")))
+        .filter(|(b, n)| !same(b) && n.len() > bone.name.len() && n.starts_with(&bone.name))
+        .min_by(|a, b| off_mirror(a.0).total_cmp(&off_mirror(b.0)));
+    Some(match twin {
+        Some((_, name)) => name,
+        None => {
+            let nth = skeleton[..=i].iter().filter(|b| same(b)).count();
+            format!("{}{nth}", bone.name)
+        }
+    })
+}
+
 /// Poses `skeleton` with `anim` at key time `time`.
 ///
-/// Tracks are matched to skeleton bones by [`bone_key`] (case-insensitive, first 15 characters). Keys are offsets from
+/// Tracks are matched to skeleton bones by [`bone_key`] (case-insensitive, first 15 characters),
+/// and by `full_name` where that leaves two bones with one name. Keys are offsets from
 /// the rest pose: a bone's local transform is `scale × R(anim quaternion) × R(rest)`
-/// with translation `rest + anim translation`, where "rest" is the bind-local transform
+/// with translation `rest + anim translation × R(rest)`, where "rest" is the bind-local transform
 /// `bind × inverse(parent bind)`. Confirmed visually on Wilbur's stance and walk: the
 /// transposed quaternion and the reversed multiplication order both give broken poses.
 /// Bones without a track keep their bind-local transform.
@@ -526,11 +556,24 @@ pub fn pose_layers(
     layers: &[(&Animation, f32)],
 ) -> Posed {
     use std::collections::HashMap;
-    let tracks: HashMap<String, (&Track, f32)> = layers
-        .iter()
-        .flat_map(|&(anim, time)| anim.tracks.iter().map(move |t| (t, time)))
-        .map(|(t, time)| (bone_key(&set.bones[t.bone].name), (t, time)))
-        .collect();
+    // By key, then by full name; a later layer replaces an earlier one's track.
+    type Named<'a> = Vec<(String, (&'a Track, f32))>;
+    let mut tracks: HashMap<String, Named> = HashMap::new();
+    for &(anim, time) in layers {
+        for t in &anim.tracks {
+            let name = &set.bones[t.bone].name;
+            let named = tracks.entry(bone_key(name)).or_default();
+            let name = name.to_lowercase();
+            named.retain(|(n, _)| *n != name);
+            named.push((name, (t, time)));
+        }
+    }
+    let track_of = |i: usize| {
+        let named = tracks.get(&bone_key(&skeleton[i].name))?;
+        let full = (named.len() > 1).then(|| full_name(skeleton, i)).flatten();
+        let exact = full.and_then(|f| named.iter().find(|(n, _)| *n == f));
+        exact.or(named.last()).map(|(_, t)| *t)
+    };
     let n = skeleton.len();
     let parent_of = |i: usize| -> Option<usize> {
         let p = skeleton[i].parent as usize;
@@ -543,7 +586,7 @@ pub fn pose_layers(
                 Some(p) => mat4_mul(&skeleton[i].bind, &skeleton[p].inverse_bind),
                 None => skeleton[i].bind,
             };
-            let Some(&(track, time)) = tracks.get(&bone_key(&skeleton[i].name)) else {
+            let Some((track, time)) = track_of(i) else {
                 return rest;
             };
             matched += 1;
@@ -558,7 +601,9 @@ pub fn pose_layers(
                 }
                 None => rest_rot,
             };
+            // Along the bone's own rest axes, not its parent's.
             let d = p.translation.unwrap_or([0.0; 3]);
+            let d = [0, 1, 2].map(|c| (0..3).map(|r| d[r] * rest_rot[r][c]).sum::<f32>());
             let mut m = [[0.0; 4]; 4];
             for r in 0..3 {
                 for c in 0..3 {
@@ -656,6 +701,71 @@ mod tests {
         let posed = pose(&skel, &set, &set.anims[0], 40.0);
         assert_eq!(posed.positions()[1], [0.0, 1.5, 0.0]);
         assert!(posed.world[1][0][1].abs() > 0.5);
+    }
+
+    #[test]
+    fn keys_move_a_bone_along_its_own_axes() {
+        use crate::skeleton::Bone;
+        // Axes turned a quarter about X (y -> z, z -> -y), as on the characters' `head`
+        // children; and two bones cut to one name, told apart by their twins on the left.
+        let turned = |x: f32| {
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [x, 0.0, 0.0, 1.0],
+            ]
+        };
+        let mut unit = [[0.0; 4]; 4];
+        for (i, row) in unit.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        let bone = |name: &str, bind: Mat4| Bone {
+            name: name.into(),
+            bind,
+            inverse_bind: unit,
+            first_child: 0,
+            parent: 0,
+            group: 0,
+            percent: [0; 3],
+            per_axis: false,
+            follows: 0,
+            follows_too: 0,
+            sphere: [0.0; 4],
+            unknown_84: 0,
+            unknown_8a: 0,
+            unknown_c0: 0,
+        };
+        let skel = [
+            bone("head", unit),
+            bone("lipscornerright", turned(-0.4)),
+            bone("lipscornerright", turned(-0.2)),
+            bone("lipscornerleft2", turned(0.4)),
+            bone("lipscornerleft1", turned(0.2)),
+        ];
+        let mut set = parse_animations(&build()).unwrap();
+        let mut tracks = Vec::new();
+        for (i, (name, up)) in [("LipsCornerRight1", 1.0), ("LipsCornerRight2", 2.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut named = set.bones[0].clone();
+            named.name = name.into();
+            set.bones.push(named);
+            let mut channels: [Channel; 10] = std::array::from_fn(|_| Channel::Absent);
+            channels[1] = Channel::Constant(up);
+            tracks.push(Track {
+                bone: i + 1,
+                mask: 2,
+                channels,
+            });
+        }
+        set.anims[0].tracks = tracks;
+        let posed = pose(&skel, &set, &set.anims[0], 0.0);
+        // Up along the bone's own y is the parent's z; the outer bone is number 2.
+        assert_eq!(posed.world[1][3], [-0.4, 0.0, 2.0, 1.0]);
+        assert_eq!(posed.world[2][3], [-0.2, 0.0, 1.0, 1.0]);
+        assert_eq!(posed.world[3][3], [0.4, 0.0, 0.0, 1.0]);
     }
 
     #[test]

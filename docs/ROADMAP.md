@@ -641,6 +641,11 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   objects were solid. Objects now follow their `.AP` setting `collideWithPlayers`, as in the game.
   Checked headless against the old build: 56 routes and starts in 21 levels; what changed is Wilbur
   stopping at things he used to pass through. Later levels only at their start.
+- **Then Franny's teeth stuck out through her lips** (owner): animation keys moved bones along the parent's
+  axes instead of their own, and her two right lip-corner bones shared one track. The first also bent
+  Wilbur's mouth, the foreman's limbs, MiniSentry and the broken pieces of furniture (182 of the 201
+  animation files hold such keys). Checked by eye: Franny, Wilbur, Lazlo and Bud
+  talking, 8 robots and creatures, 4 objects. Later cutscenes not looked at.
 - **Guesses 🔍:** ambient light, directional scale, which clips are layers, which textures are
   tinted glass (see `docs/formats.md`).
 - **Open:** heads don't turn to follow Wilbur (`FOLLOW`), lights don't flicker, later levels not
