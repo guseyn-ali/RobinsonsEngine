@@ -839,3 +839,14 @@ doesn't read `propClimbable` (53 actors in 11 levels, some in `a1_subbasement`).
 **Drawing** ✅: blend modes are set at `0x565250` (additive is source alpha + one, `0x5653c3`).
 Helper bones: `0x4c71d0`. Light records to D3D lights: `0x5659a0`. Vertex shaders `0x6fcc08`,
 `0x6fbe58`, `0x6fd450`; pixel shaders `0x6c75b8`, `0x6c7600`. Act skies: `0x4228a1`–`0x42296a`.
+
+**Dying and checkpoints** ✅ (`0x5bc130`, `0x5bc460`, `0x5bc930`): each object's `cpName` decides: missing or
+`neverReset` keeps it, `alwaysReset` puts it back, a checkpoint name puts it back until that checkpoint
+is finished. Then `CheckpointResetComplete` goes out, and once Wilbur stands again `FinishedRespawn`
+(`0x5461d3`, from the avatar), which `a1_egypt`'s eight `R5_ResetAnimatedControl` controllers wait for.
+`ai/respawnHeading` is in degrees (`0x5b470f`).
+
+**Commands** ✅ (`0x5b40c0`, `0x5b4221`): `commandDelay` holds back only its own command; sub-commands start at
+once and count their own delays.
+
+**`InstanceSetAlpha`** ✅ (`0x6774c0`) fades a scene node (draw state `+0x74`).

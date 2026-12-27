@@ -634,7 +634,10 @@ no values; the viewer then plays the driver over its curves' whole key range (`a
 | Local transform is `v · S · Rx · Ry · Rz · T`, then times the parent's level matrix | ✅ | rest pose × parent = the node's own `0x60` matrix for **1,231 / 1,242** records (other rotation orders: fewer). The 11 others mostly have flag bit `0x100` (a pivot? not decoded) |
 | Target 0 is visibility | ✅ | 0/1 step curves; shattered statue pieces go 1 → 0 at the end of their fall |
 | `.AP` `ai/driver_name` = attribute after the last `.` | ✅ | 132 of 140 `a1_egypt` controllers match; the other 8 are `return_to_zero` resets that name only an instance. `Fall22` names two drivers |
-| Curve interpolation: tangent type 3 = step, 2 = cubic with stored tangents, others linear | 🔍 | fits the data (type-2 tangents are the chords between keys; keys are dense), not proven |
+| Curve shape = key flags `& 0xF0`: `0x20` straight line, `0x50` hold, else a 2D Hermite whose tangents bend time as well as value | ✅ | read in `Wilbur.exe` (`0x4e2d80`, `0x4e2ce0`) |
+| A level starts with every driver at 0, not in the `0x98` rest pose | ✅ | exe; in `a1_egypt` the rest pose left the sand room's sheets and slabs in mid-air |
+| `ai/driver_name` counts only among the drivers of `ai/instanceName`'s own pieces | ✅ | `0x4e3b60`; `Controller_Set68Rumble` asks a set-68 piece for `Rumble67`, and nothing happens |
+| `ResetAnimationDrivers` (message, `data` = a group in the driver's path) puts those drivers back to 0 | ✅ | 3 uses in the game; `DriverSets_SandRoom` is 76 drivers |
 | A pillar falls by eye | ✅ | `a1_egypt`, `--send-msg Go_Controller_Set1 --msg-time 9`: `PillarBig9Pcs_1` topples into pieces on the floor |
 | Bit `0x20` on some targets, `layer` 0/1 (summed), the `0x98` flags word, the curve flags word | ❓ | |
 | The `Time` driver (160 `a1_egypt` nodes) | ❓ | no controller names it; the viewer leaves it at 0 (the rest pose) |
@@ -645,6 +648,12 @@ no values; the viewer then plays the driver over its curves' whole key range (`a
 
 - `.sx` (247): compiled scripts, magic `SLNG`, then `0x12345678` (byte-order marker?).
 - `.sc`/`.sc7`/`.sct`/`.sdt`. (`.dba`, `.dct` and `.fnt` now have sections.) (`.mdb`, `.var`, `.cut` now have sections above.)
+
+## Split nodes (`(Vis …)`)
+
+The exporter cuts a mesh at visibility-zone borders: several `0x60` nodes share one name and position,
+and their model names differ only in `(Vis …)`. A script that hides, moves or fades the name means all of
+them ✅ (`a1_egypt` sand sheets: moving only the first left the others floating).
 
 ## Level characters (viewer, `crates/mtr-viewer/src/cast.rs`)
 
@@ -899,6 +908,8 @@ Evidence (`mtr sx scan` across all 247 `.sx` files):
 
 ### Tables `0x4C` (variables) and `0x54` (native imports)
 * **`0x4C` (`table_4c_count × 12 B`):** `u32 name_ptr` (self-relative), `u16 kind`, `u16 array_len`, `i32 scope`.
+  Arrays are flat: element `i` of variable `w` is slot `w + i` (exe `0x57f975`), and `array_len` counts
+  down over the array's consecutive entries ✅.
 * **`0x54` (`table_54_count × 16 B`):** `u32 name_ptr` (self-relative), `u32 name_hash`, `u32 reserved` (`0` in all 7,302 records), `i32 stack_delta` (`pushes - pops`, or `0x1000` for the 4 variadic natives `sprintf`, `BufferSize`, `PackBuffer`, `UnpackBuffer`, which pop `argc + 1` and push `1`).
 
 ### Line/debug table (`0x44`) finding

@@ -178,6 +178,13 @@ Surveyed across `data/scripts/*.sx`, all 27 `<level>.AP` files (including spawne
 - `GetBonePosition`, `GetBoneEndPosition` and `GetBoneDirection` are stubs: the actor's position and
   facing (a `gun` bone is 0.6 m up).
 
+## V1 additions (arrays, delays, restarting)
+- **Arrays** are flat slots (see formats.md, `0x4C`). Before, only element 0 of a name list was seen
+  (`Ladder1_1` but not `Ladder1_2`..`_5`).
+- **`commandDelay`** delays one command, not its sub-commands.
+- **Dying** resets objects by `cpName`, restarts their scripts and runs their initial commands again
+  (`WorldHost::reset_to_checkpoint`; addresses in exe-notes.md).
+
 ## Still open
 
 - **Remaining `.AP` command types:** `eopcmd`, `trigcmd`, `activateCmd`, `allReceivedCmd`, and `commandN` edge cases.

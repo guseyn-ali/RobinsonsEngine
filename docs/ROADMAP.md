@@ -623,6 +623,18 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
   - Sleeves, elbows and shoulders were bent; Lazlo, Carl and Gaston stood arms out.
   - Characters and props use the level's own lights.
   - Eight headless routes and cutscenes log exactly the same as before the change.
+- **Then, after the owner's look at `a1_egypt`:** the sand room was a mess, rocks shook, and rising sand
+  did nothing. Fixed:
+  - Sand, slabs and rock pieces were drawn in mid-air or never hidden (split nodes, start pose, arrays).
+  - Falling pieces follow the game's own curve shapes. The small rumble before a fall (≈3 cm) is the game's.
+  - Sand starts at the bottom, rises 0.83 m/s, kills Wilbur, and he restarts at the checkpoint with sand
+    and rocks put back. Same for Room 5's stone (caught, restarted, then won, headless).
+  - A jump still counts 0.25 s after a plank drops away (🔍 guessed), and he no longer hovers at an edge
+    whose floor has gone.
+  - Correction to S1: until now `R5_DeathTrigger1` never actually moved its kill box. It does now; a runner
+    who jumps the blocks finishes about 10 m ahead, one who climbs them is caught.
+  - Checked headless: the whole sand climb, 50 s of standing still (dies twice), Rooms 4 and 5, 18 spots
+    by eye, 7 other levels against the old build.
 - **Guesses 🔍:** ambient light, directional scale, which clips are layers, which textures are
   tinted glass (see `docs/formats.md`).
 - **Open:** heads don't turn to follow Wilbur (`FOLLOW`), lights don't flicker, later levels not

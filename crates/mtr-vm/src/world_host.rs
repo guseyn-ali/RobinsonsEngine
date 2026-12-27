@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::commands::{self, CmdTarget, Command, EventBlock, Interactable};
 use crate::game_state::GameState;
@@ -572,6 +572,18 @@ pub enum HostAction {
     },
     SetCheckpoint {
         pos: [f32; 3],
+        /// World yaw to come back facing, when the checkpoint gives one.
+        yaw: Option<f32>,
+    },
+    /// `InstanceSetAlpha`: fades a placed level instance (1 = as drawn).
+    InstanceAlpha {
+        actor: u32,
+        alpha: f32,
+    },
+    /// The engine's own message `ResetAnimationDrivers`: every driven-key driver under this
+    /// scene node goes back to its start.
+    ResetAnimationDrivers {
+        node: String,
     },
     SpawnPickups {
         actor: u32,
@@ -708,6 +720,12 @@ pub struct WorldHost {
     pub events: BTreeMap<u32, Vec<EventBlock>>,
     /// `.AP` commands waiting for their `commandDelay`: (seconds left, owner, triggering actor).
     pub delayed_commands: Vec<(f32, u32, u32, Command)>,
+    /// Name of the last checkpoint a `checkpointStart` command began, lower-case.
+    pub checkpoint: String,
+    /// Checkpoints left behind: their objects stay as they are when Wilbur dies.
+    pub checkpoints_finished: HashSet<String>,
+    /// Every actor as the level placed it, for [`WorldHost::reset_to_checkpoint`].
+    placed: BTreeMap<u32, ActorState>,
     /// How often each `.AP` command type ran (`sendMsg`, `kill`, ...) and how often a type had
     /// no implementation yet (`unhandled:<type>`).
     pub command_counts: BTreeMap<String, usize>,
@@ -792,6 +810,9 @@ impl WorldHost {
             interactables: BTreeMap::new(),
             events: BTreeMap::new(),
             delayed_commands: Vec::new(),
+            checkpoint: String::new(),
+            checkpoints_finished: HashSet::new(),
+            placed: BTreeMap::new(),
             command_counts: BTreeMap::new(),
             seen_messages: BTreeMap::new(),
             message_serial: 0,
@@ -1425,6 +1446,62 @@ impl WorldHost {
         }
     }
 
+    /// Keeps the actors' present state as the one checkpoints go back to.
+    pub fn remember_placed(&mut self) {
+        self.placed = self.actors.clone();
+    }
+
+    /// Where the level placed an actor.
+    pub fn placed(&self, handle: u32) -> Option<&ActorState> {
+        self.placed.get(&handle)
+    }
+
+    /// Whether dying puts this object back (Wilbur.exe `0x5bc130`): never without a `cpName` or
+    /// with `neverReset`, always with `alwaysReset`, else until its checkpoint is finished.
+    fn resets_at_checkpoint(&self, params: &BTreeMap<String, Value>) -> bool {
+        let Some(name) = params
+            .get("cpname")
+            .map(|v| v.as_str().trim().to_lowercase())
+        else {
+            return false;
+        };
+        match name.as_str() {
+            "" | "neverreset" => false,
+            "alwaysreset" => true,
+            name => !self.checkpoints_finished.contains(name),
+        }
+    }
+
+    /// Puts every object of the unfinished checkpoints back as the level placed it, as the
+    /// engine does by making them anew: state, `.AP` components and waiting commands. The
+    /// caller restarts their scripts. Returns their handles.
+    pub fn reset_to_checkpoint(&mut self) -> Vec<u32> {
+        let mut reset = Vec::new();
+        for (&h, a) in &self.placed {
+            let pickup = (a.params.get("ai"))
+                .is_some_and(|v| v.as_str().trim().eq_ignore_ascii_case("pickup.sx"));
+            // The port's pickups live outside the actor, so one taken stays taken.
+            if h != self.avatar_handle && !pickup && self.resets_at_checkpoint(&a.params) {
+                reset.push(h);
+            }
+        }
+        for h in &reset {
+            let a = self.placed[h].clone();
+            if let Some(i) = Interactable::from_params(&a.params) {
+                self.interactables.insert(*h, i);
+            }
+            let evs = commands::parse_event_blocks(&a.params);
+            if !evs.is_empty() {
+                self.events.insert(*h, evs);
+            }
+            self.trigger_occupants.remove(h);
+            self.actors.insert(*h, a);
+        }
+        self.delayed_commands
+            .retain(|(_, owner, _, _)| !reset.contains(owner));
+        reset
+    }
+
     /// Runs the `.AP` command block `prefix` of `owner` (as `ProcessCommand` does).
     /// Returns false if the owner has no such block.
     pub fn run_command_block(&mut self, owner: u32, prefix: &str, triggering: u32) -> bool {
@@ -1442,13 +1519,19 @@ impl WorldHost {
     /// Runs every `initialcmd` block whose object sets `initialCommandEnabled=True`.
     /// No script runs these, so the engine must do it when the level starts (inferred).
     pub fn run_initial_commands(&mut self) -> usize {
+        self.run_initial_commands_of(|_| true)
+    }
+
+    /// The same for the actors `which` picks.
+    pub fn run_initial_commands_of(&mut self, which: impl Fn(u32) -> bool) -> usize {
         let owners: Vec<u32> = self
             .actors
             .iter()
-            .filter(|(_, a)| {
-                a.params
-                    .get("initialcommandenabled")
-                    .is_some_and(|v| parse_param_int(v) != 0)
+            .filter(|(&h, a)| {
+                which(h)
+                    && a.params
+                        .get("initialcommandenabled")
+                        .is_some_and(|v| parse_param_int(v) != 0)
             })
             .map(|(&h, _)| h)
             .collect();
@@ -1689,7 +1772,14 @@ impl WorldHost {
         if cmd.delay > 0.0 {
             let d = cmd.delay;
             cmd.delay = 0.0;
+            // Only the command itself waits: Wilbur.exe goes straight on to its sub-commands,
+            // each with its own delay (`0x5b4221`). `Sand_Trigger` in a1_egypt arms the death
+            // box at once and starts the sand 4 s later.
+            let subs = std::mem::take(&mut cmd.subs);
             self.delayed_commands.push((d, owner, triggering, cmd));
+            for sub in subs {
+                self.exec_command(owner, triggering, sub);
+            }
             return;
         }
         let kind = cmd.kind.to_ascii_lowercase();
@@ -1962,12 +2052,24 @@ impl WorldHost {
                         .or(here),
                     _ => here,
                 };
+                let name = cmd.str("checkpointname").unwrap_or_default();
+                let previous = std::mem::replace(&mut self.checkpoint, name.to_ascii_lowercase());
+                if cmd.bool("finishprevious").unwrap_or(false) && !previous.is_empty() {
+                    self.checkpoints_finished.insert(previous);
+                }
+                let yaw = cmd.f32("ai/respawnheading").map(f32::to_radians);
                 if let Some(pos) = pos {
-                    self.pending_actions.push(HostAction::SetCheckpoint { pos });
+                    self.pending_actions
+                        .push(HostAction::SetCheckpoint { pos, yaw });
                 }
                 true
             }
-            "checkpointfinish" => true,
+            "checkpointfinish" => {
+                if let Some(name) = cmd.str("checkpointname") {
+                    self.checkpoints_finished.insert(name.to_ascii_lowercase());
+                }
+                true
+            }
             // a1_egypt `R5_WalkinTrigger2`: puts the player at `R5_port1`, past the death
             // trigger the chase then sends after him. No level gives it a `commandTarget` and
             // every destination is a player port (`MR_PlayerPort1`, `LO_Avatarport3`), so it
@@ -2601,6 +2703,13 @@ impl WorldHost {
             if let HostAction::SendToAll { msg, data, .. } | HostAction::SendToActor { msg, data, .. } =
                 action
             {
+                if let Value::Str(node) = data {
+                    if msg.eq_ignore_ascii_case("ResetAnimationDrivers") {
+                        external.push(HostAction::ResetAnimationDrivers {
+                            node: node.trim().to_owned(),
+                        });
+                    }
+                }
                 if let Value::Str(cut) = data {
                     if msg.eq_ignore_ascii_case("PlayCutScene") && !cut.trim().is_empty() {
                         external.push(HostAction::PlayCutScene {
@@ -4099,6 +4208,15 @@ impl Host for WorldHost {
                     .push(HostAction::ActorHidden { actor: h, hidden });
                 Vec::new()
             }
+            // Writes the alpha of the instance's draw state (Wilbur.exe 0x6774c0).
+            "InstanceSetAlpha" => {
+                self.record_call(name, ImplKind::Real);
+                let actor = args.first().map(Value::as_handle).unwrap_or(0);
+                let alpha = args.get(1).map(Value::as_f32).unwrap_or(1.0);
+                self.pending_actions
+                    .push(HostAction::InstanceAlpha { actor, alpha });
+                Vec::new()
+            }
             "ProcessCommand" => {
                 // ProcessCommand(prefix, triggeringActor): run the caller's .AP command block.
                 self.record_call(name, ImplKind::Real);
@@ -4604,7 +4722,10 @@ impl Host for WorldHost {
                 // SetupCheckpoint(0, position xyz, facing xyz): checkpoint.sx pushes 0, then
                 // ActorGetPosition(self), then ActorGetFacingVector(self).
                 let pos = read_vec3(args, 1);
-                self.pending_actions.push(HostAction::SetCheckpoint { pos });
+                let f = read_vec3(args, 4);
+                let yaw = (f[0] != 0.0 || f[2] != 0.0).then(|| f[0].atan2(f[2]));
+                self.pending_actions
+                    .push(HostAction::SetCheckpoint { pos, yaw });
                 Vec::new()
             }
             "StartCheckpoint" => {
@@ -6594,6 +6715,83 @@ mod tests {
     }
 
     #[test]
+    fn delay_holds_back_only_the_command_itself() {
+        let mut host = WorldHost::new("test");
+        host.register_actor(1, "Sand", [0.0; 3]);
+        host.load_ap_section(
+            1,
+            &kv(&[
+                ("entrycmd/commandDelayed", "True"),
+                ("entrycmd/commandDelay", "4"),
+                ("entrycmd/commandType", "sendMsg"),
+                ("entrycmd/commandTarget", "all"),
+                ("entrycmd/message", "late"),
+                ("entrycmd/sub1", "True"),
+                ("entrycmd/sub1/commandType", "sendMsg"),
+                ("entrycmd/sub1/commandTarget", "all"),
+                ("entrycmd/sub1/message", "now"),
+            ]),
+        );
+        let sent = |host: &mut WorldHost| -> Vec<String> {
+            std::mem::take(&mut host.pending_actions)
+                .into_iter()
+                .filter_map(|a| match a {
+                    HostAction::SendToAll { msg, .. } => Some(msg),
+                    _ => None,
+                })
+                .collect()
+        };
+        host.run_command_block(1, "entrycmd", 0);
+        assert_eq!(sent(&mut host), ["now"]);
+        host.advance(3.9);
+        assert!(sent(&mut host).is_empty());
+        host.advance(0.2);
+        assert_eq!(sent(&mut host), ["late"]);
+    }
+
+    #[test]
+    fn dying_resets_the_objects_of_unfinished_checkpoints() {
+        let mut host = WorldHost::new("test");
+        for (h, cp) in [
+            (1, "CP1"),
+            (2, "CP2"),
+            (3, "alwaysReset"),
+            (4, "neverReset"),
+        ] {
+            host.register_actor(h, format!("a{h}"), [0.0; 3]);
+            host.load_ap_section(h, &kv(&[("cpName", cp)]));
+        }
+        host.register_actor(5, "Start", [0.0; 3]);
+        host.load_ap_section(
+            5,
+            &kv(&[
+                ("cmd/commandType", "checkpointFinish"),
+                ("cmd/checkpointName", "CP1"),
+                ("cmd/sub1", "True"),
+                ("cmd/sub1/commandType", "checkpointStart"),
+                ("cmd/sub1/checkpointName", "CP2"),
+                ("cmd/sub1/ai/nRespawnLocation", "ai/nWorldLoc"),
+                ("cmd/sub1/worldPosX", "1"),
+                ("cmd/sub1/worldPosY", "2"),
+                ("cmd/sub1/worldPosZ", "3"),
+                ("cmd/sub1/ai/respawnHeading", "90"),
+            ]),
+        );
+        host.remember_placed();
+        host.run_command_block(5, "cmd", 0);
+        assert!(host.pending_actions.contains(&HostAction::SetCheckpoint {
+            pos: [1.0, 2.0, 3.0],
+            yaw: Some(std::f32::consts::FRAC_PI_2),
+        }));
+        for a in host.actors.values_mut() {
+            a.position[1] = 25.0;
+        }
+        assert_eq!(host.reset_to_checkpoint(), [2, 3]);
+        let heights: Vec<f32> = host.actors.values().map(|a| a.position[1]).collect();
+        assert_eq!(heights, [25.0, 0.0, 0.0, 25.0, 25.0]);
+    }
+
+    #[test]
     fn ap_commands_interactables_and_kill() {
         let mut host = WorldHost::new("test");
         let mut world = ScriptWorld::default();
@@ -7104,7 +7302,8 @@ mod tests {
         )
         .unwrap();
         assert!(host.pending_actions.contains(&HostAction::SetCheckpoint {
-            pos: [1.0, 2.0, 3.0]
+            pos: [1.0, 2.0, 3.0],
+            yaw: Some(0.0),
         }));
     }
 
@@ -7618,7 +7817,7 @@ mod tests {
             .pending_actions
             .iter()
             .filter_map(|a| match a {
-                HostAction::SetCheckpoint { pos } => Some(*pos),
+                HostAction::SetCheckpoint { pos, .. } => Some(*pos),
                 _ => None,
             })
             .collect();

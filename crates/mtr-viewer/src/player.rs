@@ -32,6 +32,9 @@ const JUMP_DROP_MAX: f32 = 1.0; // guessed: a drop deeper than this is a gap
 /// A jump press is remembered this long, so pressing a little before the edge still jumps
 /// (guessed; without it the owner had a 0.3 s window at a1_egypt Room 3's second gap).
 const JUMP_BUFFER: f32 = 0.5;
+/// A jump still counts this long after the floor is gone (guessed). a1_egypt's sand-room planks
+/// drop 0.35 s after he steps on them, often before he has got near enough to the end to jump.
+const LATE_JUMP: f32 = 0.25;
 /// How fast he turns to face where he walks (radians per second).
 const TURN_RATE: f32 = 12.0;
 /// Heights above the feet of the two wall-collision spheres (body and chest).
@@ -445,6 +448,8 @@ pub struct Player {
     jump_vel: Option<Vec3>,
     /// Seconds left of the last jump press (`JUMP_BUFFER`).
     jump_buffer: f32,
+    /// Seconds since he last stood on something.
+    off_ground: f32,
     /// A fall this long kills him, and he won't walk over a drop this deep (the level's
     /// `scene.var` `fallToDeathDistance`).
     pub fall_death: f32,
@@ -496,6 +501,7 @@ impl Player {
             spawn,
             jump_vel: None,
             jump_buffer: 0.0,
+            off_ground: 0.0,
             fall_death: FALL_DEATH_DISTANCE,
         }
     }
@@ -730,7 +736,8 @@ impl Player {
                 .find(|&s| !deadly_drop(self.pos + s, s, self.fall_death, world));
                 match ok {
                     Some(s) => self.pos += s,
-                    None => continue,
+                    // Held at the edge, but still falling if the floor under him has gone.
+                    None => {}
                 }
             } else {
                 self.pos += step;
@@ -771,6 +778,27 @@ impl Player {
         }
 
         // Vertical: jump, climb obstacle, fall, land.
+        self.off_ground = if self.on_ground {
+            0.0
+        } else {
+            self.off_ground + dt
+        };
+        let slipped = !self.on_ground
+            && self.off_ground < LATE_JUMP
+            && self.vel_y <= 0.0
+            && self.jump_vel.is_none();
+        if slipped && self.jump_buffer > 0.0 {
+            let fwd = if dir.length() > 0.1 {
+                dir.normalize()
+            } else {
+                self.forward()
+            };
+            // Look from where he stood, not from where he has dropped to.
+            let stood = Vec3::new(self.pos.x, self.fall_start_y, self.pos.z);
+            if let Some(target) = scan_jump_target(stood, fwd, world) {
+                self.start_jump_to(target);
+            }
+        }
         if self.on_ground && self.jump_buffer > 0.0 {
             if dir.length() > 0.1 {
                 if let Some((_, wall_n, top_pt)) = probe_ledge_range(
@@ -813,13 +841,7 @@ impl Player {
                 self.on_ground = false;
                 self.fall_start_y = self.pos.y;
             } else if let Some(target) = scan_jump_target(self.pos, fwd, world) {
-                let (vel, vy) = jump_to_velocity(self.pos, target);
-                self.jump_buffer = 0.0;
-                self.jump_vel = Some(vel);
-                self.vel_y = vy;
-                self.on_ground = false;
-                self.facing = vel.x.atan2(vel.z);
-                self.fall_start_y = self.pos.y;
+                self.start_jump_to(target);
             } else if let Some((_, wall_n, top_pt)) = probe_ledge_range(
                 // Nothing else to jump to: up onto a ledge of any surface but `nojump`
                 // (the storage room's Disassembler stand and the step back to its tube).
@@ -1241,6 +1263,17 @@ impl Player {
         *self = Player::new(self.spawn, self.facing);
         self.fall_death = fall_death;
         self.vel_y = 0.0;
+    }
+
+    /// Leaves the ground for `target`, a landing point from [`scan_jump_target`].
+    fn start_jump_to(&mut self, target: Vec3) {
+        let (vel, vy) = jump_to_velocity(self.pos, target);
+        self.jump_buffer = 0.0;
+        self.jump_vel = Some(vel);
+        self.vel_y = vy;
+        self.on_ground = false;
+        self.facing = vel.x.atan2(vel.z);
+        self.fall_start_y = self.pos.y;
     }
 
     /// Drops onto the floor below the spawn point (spawn markers sit a little above it).
@@ -1880,6 +1913,45 @@ mod tests {
         for _ in 0..60 {
             p.update(DT, jump, &w);
             assert!(p.on_ground && p.pos.y == 0.0, "left the floor at {}", p.pos);
+        }
+    }
+
+    #[test]
+    fn a_jump_still_counts_just_after_the_floor_drops_away() {
+        // One slab each side of a gap; the near one is gone the moment he is on it.
+        let slab = |z0: f32, z1: f32| {
+            let v = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            let tri = |a, b, c| Tri {
+                a,
+                b,
+                c,
+                n: Vec3::Y,
+                surface_type: 0,
+            };
+            [
+                tri(v(-5.0, z0), v(-5.0, z1), v(5.0, z0)),
+                tri(v(5.0, z0), v(-5.0, z1), v(5.0, z1)),
+            ]
+        };
+        let before = CollisionWorld::from_tris([slab(-5.0, 2.0), slab(3.0, 9.0)].concat());
+        let mut tris = slab(3.0, 9.0).to_vec();
+        tris.extend(floor(-10.0));
+        let after = CollisionWorld::from_tris(tris);
+        let walk = |jump| Intent {
+            direction: Vec3::Z,
+            run: true,
+            jump,
+            ..Default::default()
+        };
+        for (wait, makes_it) in [(0.1, true), (0.4, false)] {
+            let mut p = Player::new(Vec3::new(0.0, 0.0, -0.5), 0.0);
+            p.settle(&before);
+            run_for(&mut p, &after, wait, walk(false));
+            p.update(DT, walk(true), &after);
+            // Short enough that he hasn't hit the bottom, which would put him back.
+            run_for(&mut p, &after, 0.5, walk(false));
+            let across = p.pos.y > -0.5;
+            assert_eq!(across, makes_it, "after {wait} s: {}", p.pos);
         }
     }
 

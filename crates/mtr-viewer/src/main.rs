@@ -1512,6 +1512,9 @@ fn screenshot(
                 }
                 if let Some(respawn) = s.pending_respawn.take() {
                     p.player.pos = glam::Vec3::from(respawn);
+                    if let Some(yaw) = s.pending_respawn_yaw.take() {
+                        p.player.facing = yaw;
+                    }
                     p.player.vel_y = 0.0;
                     p.player.settle(&p.world);
                 }

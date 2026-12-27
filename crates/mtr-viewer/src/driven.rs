@@ -4,9 +4,13 @@
 //! channel on that driver follows its curves (the `a1_egypt` pillars, floors and statues).
 //!
 //! Scene geometry is baked in level space at each node's rest pose, so a node is drawn moved by
-//! `rest_world⁻¹ · world(t)`. Using the record's own rest pose (rather than the scene node's
-//! matrix) keeps a node still until its driver moves, even for the few records whose rest pose
-//! doesn't match the scene (`mtr driven scan`).
+//! `rest_world⁻¹ · world(t)`, using the record's own rest pose rather than the scene node's
+//! matrix (a few don't match; see `mtr driven scan`).
+//!
+//! The rest pose is not where a level starts. Some levels were exported with an animation part
+//! way through: `a1_egypt`'s sand-room ceiling rests on the floor. Every driver starts at 0, and
+//! the curves at 0 put the ceiling back up, stand the broken sign in `a2_oldtown` upright and
+//! hide the broken halves of whole statues.
 
 use std::collections::HashMap;
 
@@ -33,6 +37,14 @@ pub struct NodePose {
     pub visible: bool,
 }
 
+impl NodePose {
+    /// Equal but for rounding.
+    fn same_as(&self, o: &NodePose) -> bool {
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
+        self.visible == o.visible && near(self.cur, o.cur) && near(self.rot, o.rot)
+    }
+}
+
 pub struct DrivenPlayer {
     anim: DrivenAnim,
     /// `0x60` node matrices (level space).
@@ -43,7 +55,9 @@ pub struct DrivenPlayer {
     record_of_node: HashMap<u32, usize>,
     /// Each record's level-space matrix at rest.
     rest_world: Vec<[[f32; 4]; 4]>,
-    /// Records whose drivers changed since the last [`DrivenPlayer::take_poses`].
+    /// The pose last handed out for each record; at first, the rest pose the scene is drawn in.
+    given: Vec<NodePose>,
+    /// Drivers changed since the last [`DrivenPlayer::take_poses`].
     dirty: bool,
 }
 
@@ -74,10 +88,14 @@ impl DrivenPlayer {
             scene,
             record_of_node,
             rest_world: Vec::new(),
-            dirty: false,
+            given: Vec::new(),
+            dirty: true,
         };
         p.rest_world = (0..p.anim.nodes.len())
             .map(|i| p.world(i, true, 0))
+            .collect();
+        p.given = (p.anim.nodes.iter().zip(&p.rest_world))
+            .map(|(n, rest)| pose(n.node as usize, rest, rest, true))
             .collect();
         Some(p)
     }
@@ -128,12 +146,25 @@ impl DrivenPlayer {
         immediate: bool,
     ) -> String {
         let back = reset || action.eq_ignore_ascii_case("return_to_zero");
-        let drivers = match self.anim.driver_by_name(driver) {
-            Some(d) => vec![d],
-            None if driver.is_empty() || back => instance_node
-                .map(|n| self.drivers_under(n))
-                .unwrap_or_default(),
-            None => return format!("{instance}: no driver named {driver:?}"),
+        // The name counts only under the instance, as in `Wilbur.exe` (`0x4e3b60`):
+        // `Controller_Set68Rumble` asks a set-68 piece for `Rumble67`, and nothing happens.
+        let under = instance_node.map(|n| self.drivers_under(n));
+        let named = |d: &usize| {
+            self.anim.drivers[*d]
+                .attribute()
+                .eq_ignore_ascii_case(driver.trim())
+        };
+        let drivers: Vec<usize> = match under {
+            Some(under) if driver.is_empty() => under,
+            Some(under) => {
+                let found: Vec<usize> = under.iter().copied().filter(named).collect();
+                match found.first() {
+                    Some(&d) => vec![d],
+                    None if back => under,
+                    None => return format!("{instance}: no driver {driver:?} on this instance"),
+                }
+            }
+            None => self.anim.driver_by_name(driver).into_iter().collect(),
         };
         if back {
             // Back to rest at once (guessed: `ai/driver_return_to_zero_type` is `immediate`
@@ -220,6 +251,18 @@ impl DrivenPlayer {
         out
     }
 
+    /// Every driver whose Maya path goes through `group`: `DriverSets_SandRoom` holds
+    /// `|DriverSets_SandRoom|Set50A_Fall|Driver_Set50AFall.Fall50A`.
+    pub fn drivers_in(&self, group: &str) -> Vec<usize> {
+        let in_group = |path: &str| {
+            path.split(['|', '.'])
+                .any(|part| part.eq_ignore_ascii_case(group))
+        };
+        (0..self.anim.drivers.len())
+            .filter(|&d| in_group(&self.anim.drivers[d].path))
+            .collect()
+    }
+
     /// Resets these drivers to their rest value.
     pub fn reset_drivers(&mut self, drivers: &[usize]) {
         for &d in drivers {
@@ -253,42 +296,26 @@ impl DrivenPlayer {
         }
     }
 
-    /// Poses of every node whose drivers aren't at rest, once per change (empty otherwise).
-    /// Nodes back at rest are included so they can be put back.
+    /// The nodes whose pose changed since the last call. The first call gives those that start
+    /// away from their rest pose.
     pub fn take_poses(&mut self) -> Vec<NodePose> {
-        if !self.dirty {
+        if !std::mem::take(&mut self.dirty) {
             return Vec::new();
         }
-        self.dirty = false;
         let mut out = Vec::new();
         for (i, n) in self.anim.nodes.iter().enumerate() {
             if self.record_of_node.get(&n.node) != Some(&i) {
                 continue;
             }
-            if !self.moves(i, 0) {
-                continue;
-            }
-            let rest = self.rest_world[i];
             let now = self.world(i, false, 0);
             let visible = self.anim.local(n, &self.values).visible;
-            out.push(pose(n.node as usize, &rest, &now, visible));
+            let new = pose(n.node as usize, &self.rest_world[i], &now, visible);
+            if !new.same_as(&self.given[i]) {
+                self.given[i] = new;
+                out.push(new);
+            }
         }
         out
-    }
-
-    /// Whether record `i` or one of its driven ancestors has a channel on a driver that has
-    /// left 0 (or is running).
-    fn moves(&self, i: usize, depth: usize) -> bool {
-        let n = &self.anim.nodes[i];
-        let own = n.channels.iter().any(|c| {
-            let d = c.driver as usize;
-            self.values.get(d).is_some_and(|v| *v != 0.0)
-                || self.runs.get(d).is_some_and(Option::is_some)
-        });
-        own || match self.record_of_node.get(&n.parent) {
-            Some(&p) if p != i && depth < 16 => self.moves(p, depth + 1),
-            _ => false,
-        }
     }
 }
 

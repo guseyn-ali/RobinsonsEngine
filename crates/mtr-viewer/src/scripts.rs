@@ -96,6 +96,8 @@ pub struct TriggerVolume {
     pub inside: bool,
     pub is_warp: bool,
     pub initially_off: bool,
+    /// Where a moving actor has taken the box from where the level put it.
+    pub moved: [f32; 3],
 }
 
 /// A placed object whose script reacts to being stood on (`Handle_ActorOn` /
@@ -137,6 +139,7 @@ impl TriggerVolume {
     /// smaller than the gap a body keeps from the prop they sit on (`a1_subbasement`
     /// `Snd_AccessDTrig` is 0.5 m wide, on a hand reader by a wall).
     pub fn touches(&self, p: [f32; 3], radius: f32) -> bool {
+        let p: [f32; 3] = std::array::from_fn(|i| p[i] - self.moved[i]);
         let dx = p[0] - p[0].clamp(self.min[0], self.max[0]);
         let dz = p[2] - p[2].clamp(self.min[2], self.max[2]);
         (self.min[1]..=self.max[1]).contains(&p[1]) && dx * dx + dz * dz <= radius * radius
@@ -165,10 +168,15 @@ pub struct ScriptRuntime {
     pub pushable_feet: Vec<[f32; 3]>,
     pub hidden_actors: HashSet<String>,
     pub node_index_by_name: HashMap<String, usize>,
+    /// The other nodes of a mesh the exporter split by visibility zone: same node name, and
+    /// model names that differ only in their `(Vis …)` ending (a1_egypt's sand sheets).
+    node_parts: HashMap<usize, Vec<usize>>,
     pub node_hidden: Vec<bool>,
     /// Nodes hidden since the level loaded. They still collide (`R4_CollisionToggle1` is
     /// an invisible wall); ones a script hides later don't.
     never_shown: Vec<bool>,
+    /// `node_hidden` as the level loads.
+    starts_hidden: Vec<bool>,
     /// The nodes of the two act skies, for levels that have both, and the one shown.
     act_skies: Option<[Vec<usize>; 2]>,
     act_sky_shown: usize,
@@ -205,6 +213,16 @@ pub struct ScriptRuntime {
     pub player_health: f32,
     pub player_max_health: f32,
     pub checkpoint_pos: Option<[f32; 3]>,
+    checkpoint_yaw: Option<f32>,
+    /// Wilbur died in the last step: he comes back at the end of the next one, once the
+    /// scripts have heard `ManDown`.
+    respawn_due: bool,
+    /// Characters as placed: (node, position, facing).
+    cast_placed: Vec<(String, [f32; 3], f32)>,
+    /// Sounds each actor's script has started, to stop when it is made anew.
+    sounds_of: HashMap<u32, HashSet<String>>,
+    /// Nodes `InstanceSetAlpha` has faded.
+    node_alpha: HashMap<usize, f32>,
     pub spawn_pos: [f32; 3],
     pub pending_respawn: Option<[f32; 3]>,
     pub pending_respawn_yaw: Option<f32>,
@@ -359,6 +377,18 @@ impl ScriptRuntime {
             node_index_by_name.entry(lower).or_insert(ni);
             node_base_pos.push(*pos);
         }
+        let mut node_parts: HashMap<usize, Vec<usize>> = HashMap::new();
+        let shape = |ni: usize| {
+            let model: &str = scene.node_models.get(ni).map_or("", |m| m);
+            model.split_once("(Vis ").map(|(shape, _)| shape.to_owned())
+        };
+        for (ni, (name, pos, _)) in scene.node_positions.iter().enumerate() {
+            let first = node_index_by_name[&name.to_ascii_lowercase()];
+            let same = first != ni && scene.node_positions[first].1 == *pos;
+            if same && shape(ni).is_some() && shape(ni) == shape(first) {
+                node_parts.entry(first).or_default().push(ni);
+            }
+        }
         for c in cast {
             node_pos.entry(c.node.to_ascii_lowercase()).or_insert(c.pos);
         }
@@ -501,6 +531,7 @@ impl ScriptRuntime {
                             is_warp: script_name.eq_ignore_ascii_case("warptrigger.sx")
                                 || script_name.eq_ignore_ascii_case("switchlevel.sx"),
                             initially_off,
+                            moved: [0.0; 3],
                         });
                     }
                 }
@@ -597,21 +628,6 @@ impl ScriptRuntime {
             println!("scripts: none found for {stem}");
             return None;
         }
-        let initial = host.run_initial_commands();
-        println!(
-            "scripts: ran {initial} initialcmd blocks; {} interactables ({} enabled)",
-            host.interactables.len(),
-            host.interactables.values().filter(|i| i.usable()).count()
-        );
-
-        println!(
-            "scripts: {} instances ({ap_count} from .AP, {} triggers, {} distinct .sx), {} actors registered",
-            world.instances.len(),
-            trigger_boxes.len(),
-            sx_cache.len(),
-            host.actors.len()
-        );
-
         // Placed objects start facing their node's yaw, so world-yaw natives
         // (`ActorGetRotationY`, `RotateToYVel`, side vectors) see the real orientation.
         // Cast characters keep yaw 0: their `rot` is already an absolute facing.
@@ -632,6 +648,21 @@ impl ScriptRuntime {
                 a.facing = [yaw.sin(), 0.0, yaw.cos()];
             }
         }
+        host.remember_placed();
+        let initial = host.run_initial_commands();
+        println!(
+            "scripts: ran {initial} initialcmd blocks; {} interactables ({} enabled)",
+            host.interactables.len(),
+            host.interactables.values().filter(|i| i.usable()).count()
+        );
+
+        println!(
+            "scripts: {} instances ({ap_count} from .AP, {} triggers, {} distinct .sx), {} actors registered",
+            world.instances.len(),
+            trigger_boxes.len(),
+            sx_cache.len(),
+            host.actors.len()
+        );
 
         let spawn_pos = scene
             .node_positions
@@ -694,8 +725,10 @@ impl ScriptRuntime {
             pushable_feet: Vec::new(),
             hidden_actors: HashSet::new(),
             node_index_by_name,
+            node_parts,
             node_hidden: scene.starts_hidden.clone(),
             never_shown: scene.starts_hidden.clone(),
+            starts_hidden: scene.starts_hidden.clone(),
             act_skies: act_skies(scene),
             act_sky_shown: 0,
             driven_visible: HashMap::new(),
@@ -721,6 +754,13 @@ impl ScriptRuntime {
             player_health: 100.0,
             player_max_health: 100.0,
             checkpoint_pos: None,
+            checkpoint_yaw: None,
+            respawn_due: false,
+            cast_placed: (cast.iter())
+                .map(|c| (c.node.clone(), c.pos, c.facing))
+                .collect(),
+            sounds_of: HashMap::new(),
+            node_alpha: HashMap::new(),
             spawn_pos,
             pending_respawn: None,
             pending_respawn_yaw: None,
@@ -752,6 +792,7 @@ impl ScriptRuntime {
 
     pub fn step(&mut self, dt: f32, player_pos: Option<[f32; 3]>, cast: &mut [cast::CastMember]) {
         self.arrive_by_teleporter();
+        let respawn = self.respawn_due;
         let cutscene_queued = self.pending_cutscene.is_some()
             || (self.host.pending_actions.iter())
                 .any(|a| matches!(a, HostAction::PlayCutScene { .. }));
@@ -774,7 +815,9 @@ impl ScriptRuntime {
                 }
             }
             let mut ride = false;
-            for t in &mut self.trigger_boxes {
+            // The dead don't trip anything on their way back.
+            let awake = if respawn { 0 } else { self.trigger_boxes.len() };
+            for t in &mut self.trigger_boxes[..awake] {
                 // 🔍 The game presumably tests Wilbur's body, not his feet: some volumes float
                 // above the floor (a1_robinson `teleporter_Wilbur` node at y 1.05, feet at
                 // 0.16), so a feet-only test never fires them. Also test a point 0.8 m up.
@@ -895,8 +938,7 @@ impl ScriptRuntime {
                         } else {
                             self.hidden_actors.remove(&a.name);
                         }
-                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
-                        {
+                        for ni in self.nodes_named(&a.name) {
                             if let Some(slot) = self.node_hidden.get_mut(ni) {
                                 if *slot != hidden {
                                     *slot = hidden;
@@ -918,10 +960,25 @@ impl ScriptRuntime {
                         );
                     }
                 }
+                HostAction::InstanceAlpha { actor, alpha } => {
+                    if let Some(a) = self.host.actors.get(&actor) {
+                        for ni in self.nodes_named(&a.name) {
+                            if self.node_alpha.insert(ni, alpha) != Some(alpha) {
+                                self.dirty_moved_nodes.push(ni);
+                            }
+                        }
+                    }
+                }
+                HostAction::ResetAnimationDrivers { node } => {
+                    if let Some(d) = self.driven.as_mut() {
+                        let drivers = d.drivers_in(&node);
+                        println!("scripts: {node}: {} drivers back to 0", drivers.len());
+                        d.reset_drivers(&drivers);
+                    }
+                }
                 HostAction::ActorCollision { actor, enabled } => {
                     if let Some(a) = self.host.actors.get(&actor) {
-                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
-                        {
+                        for ni in self.nodes_named(&a.name) {
                             if let Some(slot) = self.node_collision_off.get_mut(ni) {
                                 *slot = !enabled;
                             }
@@ -935,9 +992,13 @@ impl ScriptRuntime {
                 }
                 HostAction::ActorActive { .. } => {}
                 HostAction::ActorMoved { actor, position } => {
+                    if let Some(from) = self.host.placed(actor).map(|a| a.position) {
+                        for t in (self.trigger_boxes.iter_mut()).filter(|t| t.handle == actor) {
+                            t.moved = std::array::from_fn(|i| position[i] - from[i]);
+                        }
+                    }
                     if let Some(a) = self.host.actors.get(&actor) {
-                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
-                        {
+                        for ni in self.nodes_named(&a.name) {
                             let base = self.node_base_pos.get(ni).copied().unwrap_or(position);
                             let prev = self.node_moved.get(&ni).map(|m| m.1).unwrap_or(base);
                             let rot = self.node_moved.get(&ni).map(|m| m.2).unwrap_or([0.0; 3]);
@@ -973,8 +1034,7 @@ impl ScriptRuntime {
                 }
                 HostAction::ActorRotated { actor, rot } => {
                     if let Some(a) = self.host.actors.get(&actor) {
-                        if let Some(&ni) = self.node_index_by_name.get(&a.name.to_ascii_lowercase())
-                        {
+                        for ni in self.nodes_named(&a.name) {
                             let base = self.node_base_pos.get(ni).copied().unwrap_or(a.position);
                             let cur = self.node_moved.get(&ni).map(|m| m.1).unwrap_or(base);
                             self.node_moved.insert(ni, (base, cur, rot));
@@ -987,6 +1047,10 @@ impl ScriptRuntime {
                     }
                 }
                 HostAction::PlaySfx { caller, name } => {
+                    self.sounds_of
+                        .entry(caller)
+                        .or_default()
+                        .insert(name.clone());
                     let pos = self.host.actors.get(&caller).map(|a| a.position);
                     self.pending_sfx.push(PendingSfx::Play {
                         name: name.clone(),
@@ -1256,7 +1320,8 @@ impl ScriptRuntime {
                         self.kill_avatar();
                     }
                 }
-                HostAction::SetCheckpoint { pos } => {
+                HostAction::SetCheckpoint { pos, yaw } => {
+                    self.checkpoint_yaw = yaw;
                     println!("scripts: checkpoint set at {pos:.2?}");
                     self.checkpoint_pos = Some(pos);
                 }
@@ -1432,6 +1497,9 @@ impl ScriptRuntime {
                 }
                 _ => {}
             }
+        }
+        if respawn {
+            self.back_to_checkpoint(cast);
         }
     }
 
@@ -1719,17 +1787,97 @@ impl ScriptRuntime {
     }
 
     fn kill_avatar(&mut self) {
-        let dest = self.checkpoint_pos.unwrap_or(self.spawn_pos);
-        println!("scripts: Wilbur died -> respawning at {dest:.2?}");
-        self.player_health = self.player_max_health;
+        if std::mem::replace(&mut self.respawn_due, true) {
+            return;
+        }
         let av = self.host.avatar_handle;
         self.world.send_to_all(av, "ManDown".into(), Value::Int(0));
         self.host.perception_actor_died(av);
+    }
+
+    /// The node a script's instance name means, with the parts it was split into.
+    fn nodes_named(&self, name: &str) -> Vec<usize> {
+        let Some(&first) = self.node_index_by_name.get(&name.to_ascii_lowercase()) else {
+            return Vec::new();
+        };
+        let mut nodes = vec![first];
+        nodes.extend(self.node_parts.get(&first).into_iter().flatten());
+        nodes
+    }
+
+    /// Brings Wilbur back at the last checkpoint with everything he has yet to get past as the
+    /// level placed it: the sand low, the floors whole, the triggers armed. The engine makes
+    /// those objects anew (Wilbur.exe `0x5bc930`).
+    fn back_to_checkpoint(&mut self, cast: &mut [cast::CastMember]) {
+        let dest = self.checkpoint_pos.unwrap_or(self.spawn_pos);
+        let reset = self.host.reset_to_checkpoint();
+        for &h in &reset {
+            let Some(a) = self.host.actors.get(&h) else {
+                continue;
+            };
+            let name = a.name.clone();
+            let param = |k: &str| (a.params.get(k)).map_or_else(String::new, |v| v.as_str());
+            let (instance, driver) = (param("ai/instancename"), param("ai/driver_name"));
+            self.hidden_actors.remove(&name);
+            for ni in self.nodes_named(&name) {
+                self.node_hidden[ni] = self.starts_hidden[ni];
+                self.never_shown[ni] = self.starts_hidden[ni];
+                self.node_collision_off[ni] = false;
+                self.dirty_hidden_nodes.push(ni);
+                if let Some((base, cur, rot)) = self.node_moved.get_mut(&ni) {
+                    *cur = *base;
+                    *rot = [0.0; 3];
+                    self.dirty_moved_nodes.push(ni);
+                }
+            }
+            // 🔍 Guess: what an `animatedinstancecontrol.sx` had set going starts over with it.
+            // Levels mostly do it themselves (`ResetAnimationDrivers`, `FinishedRespawn`), but a
+            // floor they forget would leave no way across.
+            let node = self.node_index_by_name.get(&instance.to_ascii_lowercase());
+            if let (Some(&ni), Some(d)) = (node, self.driven.as_mut()) {
+                let ni = Some(ni as u32);
+                d.trigger(&instance, ni, &driver, 0.0, None, "", "", true, true);
+            }
+            for t in self.trigger_boxes.iter_mut().filter(|t| t.handle == h) {
+                t.moved = [0.0; 3];
+                t.inside = false;
+            }
+            for s in self.stand_surfaces.iter_mut().filter(|s| s.handle == h) {
+                s.on = false;
+            }
+            for sound in self.sounds_of.remove(&h).into_iter().flatten() {
+                self.pending_sfx.push(PendingSfx::Stop(sound));
+            }
+            let placed = (self.cast_placed.iter()).find(|(n, ..)| n.eq_ignore_ascii_case(&name));
+            if let (Some((_, pos, facing)), Some(m)) = (placed, find_cast_mut(cast, h, &name)) {
+                m.pos = *pos;
+                m.facing = *facing;
+                m.hidden = false;
+            }
+            self.world.restart(h);
+        }
+        self.dirty_collision = true;
+        (self.world.queue).retain(|m| m.target.is_none_or(|t| !reset.contains(&t)));
+        (self.host).run_initial_commands_of(|h| reset.contains(&h));
+        let av = self.host.avatar_handle;
+        (self.world).send_to_all(av, "CheckpointResetComplete".into(), Value::Int(0));
+        // Once he is back the engine says so (`0x5461d3`): Room 5 of a1_egypt mends its floor on
+        // it, and guards forget him.
+        (self.world).send_to_all(av, "FinishedRespawn".into(), Value::Handle(av));
+        self.pending_cam
+            .push(crate::gamecam::CameraEvent::PathCamClear);
+        println!(
+            "scripts: Wilbur died -> respawning at {dest:.2?}, {} objects reset",
+            reset.len()
+        );
+        self.player_health = self.player_max_health;
         if let Some(a) = self.host.actors.get_mut(&av) {
             a.health = a.max_health;
             a.position = dest;
         }
         self.pending_respawn = Some(dest);
+        self.pending_respawn_yaw = self.checkpoint_yaw;
+        self.respawn_due = false;
     }
 
     pub fn take_new_cast(
@@ -1966,8 +2114,14 @@ impl ScriptRuntime {
             renderer.set_node_hidden(ni, hidden);
         }
         for ni in self.dirty_moved_nodes.drain(..) {
+            let alpha = self.node_alpha.get(&ni).copied();
+            if let Some(alpha) = alpha {
+                renderer.set_node_alpha(ni, alpha);
+            }
             if let Some(&(base, cur, rot)) = self.node_moved.get(&ni) {
                 renderer.set_node_transform(ni, scene, base, cur, rot);
+            } else if alpha.is_some() {
+                renderer.set_node_transform(ni, scene, [0.0; 3], [0.0; 3], [0.0; 3]);
             }
         }
         let delta = std::mem::take(&mut self.player_delta);
@@ -3003,6 +3157,7 @@ mod tests {
             inside: false,
             is_warp: false,
             initially_off: false,
+            moved: [0.0; 3],
         };
         assert!(t.touches([0.0, 1.0, 0.0], 0.0));
         assert!(t.touches([-2.0, 0.0, 2.0], 0.0));
@@ -3011,6 +3166,13 @@ mod tests {
         assert!(t.touches([2.25, 1.0, 0.0], 0.3));
         assert!(!t.touches([2.25, 1.0, 2.25], 0.3));
         assert!(!t.touches([0.0, -0.5, 0.0], 0.3));
+        // It goes where its actor goes (the death box under a1_egypt's rising sand).
+        let up = TriggerVolume {
+            moved: [0.0, 5.0, 0.0],
+            ..t
+        };
+        assert!(!up.touches([0.0, 1.0, 0.0], 0.0));
+        assert!(up.touches([0.0, 8.0, 0.0], 0.0));
     }
 }
 

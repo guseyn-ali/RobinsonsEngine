@@ -68,7 +68,10 @@ pub struct ScriptInstance {
     func_names: BTreeMap<usize, String>,
     func_by_name: BTreeMap<String, usize>,
     pub routes: BTreeMap<String, String>,
-    vars: Vec<Vec<Value>>,
+    /// One slot per symbol-table entry. An array takes consecutive entries (`msg` at 1 with 5
+    /// elements is slots 1 to 5), so element `i` of variable `w` is slot `w + i`, as Wilbur.exe
+    /// reads it (`0x57f975`).
+    vars: Vec<Value>,
     neg_slots: [Value; 16],
     stack: Vec<Value>,
     frames: Vec<CallFrame>,
@@ -97,11 +100,7 @@ impl ScriptInstance {
             .iter()
             .map(|f| (f.name.clone(), f.code_start_word as usize))
             .collect();
-        let vars = script
-            .vars
-            .iter()
-            .map(|v| vec![Value::Int(0); (v.array_len as usize).max(1)])
-            .collect();
+        let vars = vec![Value::Int(0); script.vars.len()];
         Self {
             name: name.into(),
             self_handle,
@@ -176,7 +175,7 @@ impl ScriptInstance {
     }
 
     pub fn var(&self, idx: usize) -> Option<&Value> {
-        self.vars.get(idx).and_then(|v| v.first())
+        self.vars.get(idx)
     }
 
     /// Starts execution at the script's top-level entry (`word 0`).
@@ -187,6 +186,18 @@ impl ScriptInstance {
             .cloned()
             .unwrap_or_else(|| "<entry_0>".to_owned());
         self.start_at(0, &name, &[]);
+    }
+
+    /// Runs the script again from the top, as if its actor had just been created.
+    pub fn restart(&mut self) {
+        self.vars.fill(Value::Int(0));
+        self.neg_slots = std::array::from_fn(|_| Value::Int(0));
+        self.routes.clear();
+        self.stack.clear();
+        self.frames.clear();
+        self.wait_remaining = 0.0;
+        self.in_handler = false;
+        self.start();
     }
 
     pub fn function_entry(&self, name: &str) -> Option<usize> {
@@ -346,10 +357,10 @@ impl ScriptInstance {
                 .cloned()
                 .ok_or_else(|| self.fault(pc, FaultKind::InvalidVar { index: w }));
         }
-        let Some(arr) = self.vars.get(w as usize) else {
+        if w as usize >= self.vars.len() {
             return Err(self.fault(pc, FaultKind::InvalidVar { index: w }));
-        };
-        arr.get(arr_idx).cloned().ok_or_else(|| {
+        }
+        self.vars.get(w as usize + arr_idx).cloned().ok_or_else(|| {
             self.fault(
                 pc,
                 FaultKind::InvalidArrayIndex {
@@ -370,10 +381,10 @@ impl ScriptInstance {
             *slot_ref = val;
             return Ok(());
         }
-        let Some(arr) = self.vars.get_mut(w as usize) else {
+        if w as usize >= self.vars.len() {
             return Err(self.fault(pc, FaultKind::InvalidVar { index: w }));
-        };
-        let Some(slot_ref) = arr.get_mut(arr_idx) else {
+        }
+        let Some(slot_ref) = self.vars.get_mut(w as usize + arr_idx) else {
             return Err(self.fault(
                 pc,
                 FaultKind::InvalidArrayIndex {
@@ -798,6 +809,15 @@ impl ScriptWorld {
         self.instances.push(inst);
     }
 
+    /// Runs an actor's script again from the top.
+    pub fn restart(&mut self, handle: u32) {
+        for inst in &mut self.instances {
+            if inst.self_handle == handle {
+                inst.restart();
+            }
+        }
+    }
+
     pub fn send_to_actor(&mut self, target: u32, sender: u32, msg: String, data: Value) {
         self.queue.push_back(QueuedMessage {
             target: Some(target),
@@ -963,6 +983,31 @@ mod tests {
             array_len: 1,
             scope: 1,
         }
+    }
+
+    #[test]
+    fn array_elements_are_consecutive_variables() {
+        // a[0..3] are entries 0, 1 and 2, whose lengths count down. The script fills a[2]
+        // through the array and a[1] by its own slot, then copies both out.
+        let array = |len| VarSymbol {
+            array_len: len,
+            ..var("a")
+        };
+        let words = [
+            0x0002, 0, 7, 0x0002, 0, 2, 0x0008, 0, 0x0005, // a[2] = 7
+            0x0002, 0, 5, 0x0006, 1, // slot 1 = 5
+            0x0002, 0, 1, 0x0001, 0, 0x0006, 3, // x = a[1]
+            0x002E,
+        ];
+        let sx = make_script(&words, vec![array(3), array(2), array(1), var("x")]);
+        let mut vm = ScriptInstance::new("array.sx", &sx, 1);
+        let mut host = StubHost::default();
+        vm.start_at(0, "Main", &[]);
+        assert_eq!(vm.step(0.0, 1000, &mut host).unwrap(), ExecState::Finished);
+        assert_eq!(vm.var(2), Some(&Value::Int(7)));
+        assert_eq!(vm.var(3), Some(&Value::Int(5)));
+        vm.restart();
+        assert_eq!(vm.var(2), Some(&Value::Int(0)));
     }
 
     #[test]

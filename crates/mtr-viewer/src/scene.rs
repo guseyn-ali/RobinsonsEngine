@@ -116,6 +116,8 @@ pub struct Scene {
     pub bounds: ([f32; 3], [f32; 3]),
     /// Level scene nodes (name, position, facing angle around Y; 0 faces +Z).
     pub node_positions: Vec<(String, [f32; 3], f32)>,
+    /// Name of the model each scene node places (`node_positions` order).
+    pub node_models: Vec<String>,
     /// The level's lights (chunk 0x200), for geometry with no baked vertex colours.
     pub lights: Vec<Light>,
     /// Whether each scene node has [`NODE_HIDDEN`] (`node_positions` order).
@@ -512,6 +514,13 @@ impl Scene {
                 })
                 .collect()
         });
+        let node_models = nodes.as_ref().map_or_else(Vec::new, |ns| {
+            ns.iter()
+                .map(|n| {
+                    (models.get(n.model as usize)).map_or_else(String::new, |m| m.name.clone())
+                })
+                .collect()
+        });
         let node_bounds = nodes.as_ref().map_or_else(Vec::new, |ns| {
             ns.iter()
                 .map(|n| (n.name.clone(), n.bbox_min, n.bbox_max))
@@ -550,6 +559,7 @@ impl Scene {
         };
         Ok(Scene {
             lights,
+            node_models,
             starts_hidden,
             hidden_bones: Vec::new(),
             placeholders,

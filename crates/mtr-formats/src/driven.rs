@@ -44,7 +44,8 @@
 //!   0x0C key_count × Key (28 bytes)
 //!
 //! Key
-//!   0x00 u32      flags           0x3IO: I = in-tangent type, O = out-tangent type
+//!   0x00 u32      flags           bits 4-7: how the curve goes on from this key (0x20 straight
+//!                                 line, 0x50 hold, anything else Hermite)
 //!   0x04 f32      time            the driver value of this key
 //!   0x08 f32      value
 //!   0x0C f32[2]   in tangent      (dx, dy)
@@ -57,9 +58,9 @@
 //!
 //! A node's local transform is `v · S · Rx · Ry · Rz · T` (row vectors), and its level-space
 //! transform is that times its parent's: checked against the scene nodes' own matrices
-//! (see `docs/formats.md`). Tangent types: `3` holds the value (step) and `2` uses the stored
-//! tangents; every other type is evaluated as a straight line. That last part is a guess that
-//! fits the data (most keys are dense), not something we have proven.
+//! (see `docs/formats.md`). Curves are evaluated as `Wilbur.exe` does (`0x4e2d80`): the Hermite
+//! case is a 2D curve through (time, value) whose tangents are whole vectors, so the time is
+//! solved for first.
 
 use thiserror::Error;
 
@@ -122,6 +123,11 @@ pub struct DrivenNode {
     pub channels: Vec<Channel>,
 }
 
+/// [`Key::shape`]: a straight line to the next key.
+pub const LINE: u32 = 0x20;
+/// [`Key::shape`]: the value stays until the next key.
+pub const HOLD: u32 = 0x50;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Key {
     pub flags: u32,
@@ -132,8 +138,9 @@ pub struct Key {
 }
 
 impl Key {
-    pub fn out_type(&self) -> u32 {
-        self.flags & 0xF
+    /// How the curve goes on from this key: [`LINE`], [`HOLD`] or else Hermite.
+    pub fn shape(&self) -> u32 {
+        self.flags & 0xF0
     }
 }
 
@@ -164,20 +171,55 @@ impl Curve {
             return b.value;
         }
         let s = (t - a.time) / h;
-        match a.out_type() {
-            3 => a.value,
-            2 => {
-                let slope = |d: [f32; 2]| if d[0].abs() > 1e-6 { d[1] / d[0] } else { 0.0 };
-                let (m0, m1) = (slope(a.out_tangent), slope(b.in_tangent));
-                let (s2, s3) = (s * s, s * s * s);
-                (2.0 * s3 - 3.0 * s2 + 1.0) * a.value
-                    + (s3 - 2.0 * s2 + s) * h * m0
-                    + (-2.0 * s3 + 3.0 * s2) * b.value
-                    + (s3 - s2) * h * m1
+        match a.shape() {
+            LINE => a.value + (b.value - a.value) * s,
+            HOLD => a.value,
+            _ => {
+                let axis = |p0, p1, i: usize| hermite(p0, p1, a.out_tangent[i], b.in_tangent[i]);
+                let time = axis(a.time - t, b.time - t, 0);
+                cubic(axis(a.value, b.value, 1), solve(time, s))
             }
-            _ => a.value + (b.value - a.value) * s,
         }
     }
+}
+
+/// Coefficients (highest power first) of the cubic from `p0` to `p1` with end tangents.
+fn hermite(p0: f32, p1: f32, m0: f32, m1: f32) -> [f32; 4] {
+    [
+        2.0 * (p0 - p1) + m0 + m1,
+        3.0 * (p1 - p0) - 2.0 * m0 - m1,
+        m0,
+        p0,
+    ]
+}
+
+fn cubic(c: [f32; 4], s: f32) -> f32 {
+    ((c[0] * s + c[1]) * s + c[2]) * s + c[3]
+}
+
+/// The root of `c` between 0 and 1, by Newton's method from `s`, bisecting where it would
+/// leave the range (times rise from key to key, so there is one).
+fn solve(c: [f32; 4], mut s: f32) -> f32 {
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let err = cubic(c, s);
+        if err.abs() < 1e-5 {
+            break;
+        }
+        if err > 0.0 {
+            hi = s;
+        } else {
+            lo = s;
+        }
+        let slope = (3.0 * c[0] * s + 2.0 * c[1]) * s + c[2];
+        let next = s - err / slope;
+        s = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    s
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -570,7 +612,7 @@ mod tests {
     fn reads_all_three_chunks_and_drives_a_node() {
         let curves = table(&[
             curve(&[(0x344, 0.0, 5.0), (0x344, 100.0, 15.0)]),
-            curve(&[(0x353, 0.0, 1.0), (0x353, 50.0, 0.0)]),
+            curve(&[(0x354, 0.0, 1.0), (0x354, 50.0, 0.0)]),
         ]);
         let nodes = table(&[node(3, 9, &[(TARGET_TRANSLATE_X, 0, 0), (0, 0, 1)])]);
         let drivers = table(&[driver("|Set1|Driver_Set1.Fall1")]);
@@ -587,30 +629,50 @@ mod tests {
         assert!(!at(50.0).visible);
     }
 
-    #[test]
-    fn hermite_with_chord_tangents_is_linear_and_clamps_outside() {
-        let c = Curve {
-            flags: 0,
-            keys: vec![
-                Key {
-                    flags: 0x322,
-                    time: 10.0,
-                    value: 2.0,
-                    in_tangent: [0.0, 0.0],
-                    out_tangent: [10.0, 4.0],
-                },
-                Key {
-                    flags: 0x322,
-                    time: 20.0,
-                    value: 6.0,
-                    in_tangent: [10.0, 4.0],
-                    out_tangent: [0.0, 0.0],
-                },
-            ],
+    fn two_keys(flags: u32, out_tangent: [f32; 2], in_tangent: [f32; 2]) -> Curve {
+        let key = |time, value| Key {
+            flags,
+            time,
+            value,
+            in_tangent,
+            out_tangent,
         };
-        assert!((c.eval(15.0) - 4.0).abs() < 1e-5);
-        assert_eq!(c.eval(0.0), 2.0);
-        assert_eq!(c.eval(99.0), 6.0);
+        Curve {
+            flags: 0,
+            keys: vec![key(10.0, 2.0), key(20.0, 6.0)],
+        }
+    }
+
+    #[test]
+    fn curve_shape_comes_from_bits_4_to_7() {
+        let flat = [10.0, 0.0];
+        let c = two_keys(0x322, flat, flat);
+        assert!(
+            (c.eval(12.5) - 3.0).abs() < 1e-5,
+            "a line, whatever the tangents"
+        );
+        assert_eq!((c.eval(0.0), c.eval(99.0)), (2.0, 6.0));
+        assert_eq!(two_keys(0x354, flat, flat).eval(19.9), 2.0);
+        // Flat at both ends: slow, fast, slow, through the middle.
+        for flags in [0x333, 0x344, 0x311, 0x388] {
+            let c = two_keys(flags, flat, flat);
+            assert!((c.eval(15.0) - 4.0).abs() < 1e-4);
+            assert!((c.eval(12.5) - 2.625).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn long_tangents_bend_time_too() {
+        // Three times the usual length in time: the plain value cubic would be wrong.
+        let c = two_keys(0x344, [30.0, 0.0], [10.0, 0.0]);
+        let mut last = 2.0;
+        for i in 0..=100 {
+            let t = 10.0 + 0.1 * i as f32;
+            let v = c.eval(t);
+            assert!(v >= last - 1e-4 && v <= 6.0 + 1e-4, "t {t}: {last} -> {v}");
+            last = v;
+        }
+        assert!(c.eval(15.0) < 3.0, "{}", c.eval(15.0));
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! alpha-to-coverage cut-outs and soft lighting for geometry that has normals. Draws
 //! either to a window surface or to an off-screen texture (for screenshots).
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use glam::Mat4;
 use wgpu::util::DeviceExt;
@@ -241,6 +243,8 @@ pub struct Renderer {
     batches: Vec<GpuBatch>,
     /// Per-`0x60`-node visibility (`true` = hidden).
     pub hidden_nodes: Vec<bool>,
+    /// Nodes a script is fading, and how opaque they are (absent: as drawn).
+    faded_nodes: HashMap<usize, f32>,
     /// Batch indices in `batches` belonging to each `0x60` node.
     node_batches: Vec<Vec<usize>>,
     collision: Vec<GpuBatch>,
@@ -547,6 +551,7 @@ impl Renderer {
             white_bg: 0,
             batches: Vec::new(),
             hidden_nodes: scene.starts_hidden.clone(),
+            faded_nodes: HashMap::new(),
             node_batches: vec![Vec::new(); scene.node_positions.len()],
             collision: Vec::new(),
             prop_collision: Vec::new(),
@@ -832,6 +837,26 @@ impl Renderer {
         }
     }
 
+    /// Fades a node (1 = as drawn). Takes effect with the next [`Self::set_node_transform`],
+    /// which writes the vertices.
+    pub fn set_node_alpha(&mut self, node_idx: usize, alpha: f32) {
+        if alpha < 1.0 {
+            self.faded_nodes.insert(node_idx, alpha.max(0.0));
+        } else {
+            self.faded_nodes.remove(&node_idx);
+        }
+    }
+
+    /// How a batch is drawn now: a solid one is blended while it fades.
+    fn blend_now(&self, b: &GpuBatch) -> Blend {
+        let fading = b.node.is_some_and(|ni| self.faded_nodes.contains_key(&ni));
+        if fading && b.blend == Blend::Opaque {
+            Blend::Alpha
+        } else {
+            b.blend
+        }
+    }
+
     pub fn set_node_transform(
         &mut self,
         node_idx: usize,
@@ -852,6 +877,7 @@ impl Renderer {
         let dx = pos[0] - base_pos[0];
         let dy = pos[1] - base_pos[1];
         let dz = pos[2] - base_pos[2];
+        let fade = self.faded_nodes.get(&node_idx).copied();
         for &bi in batch_indices {
             let Some(src) = scene.batches.get(bi) else {
                 continue;
@@ -876,9 +902,20 @@ impl Renderer {
                         let rn = mat * glam::Vec3::from(n);
                         n = rn.to_array();
                     }
+                    let mut color = v.color;
+                    if let Some(f) = fade {
+                        // Solid draws ignore vertex alpha, so it need not mean anything there.
+                        let own = if src.blend == Blend::Opaque {
+                            1.0
+                        } else {
+                            color[3]
+                        };
+                        color[3] = own * f;
+                    }
                     GpuVertex {
                         position: [p[0] + dx, p[1] + dy, p[2] + dz],
                         normal: n,
+                        color,
                         ..*v
                     }
                 })
@@ -1046,7 +1083,7 @@ impl Renderer {
                     })
                     .chain(&self.cast)
                     .filter(|b| {
-                        b.blend == blend
+                        self.blend_now(b) == blend
                             && (self.show_collision
                                 || b.node.is_none_or(|ni| {
                                     !self.hidden_nodes.get(ni).copied().unwrap_or(false)
