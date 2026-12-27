@@ -712,6 +712,12 @@ cover them yet.
   render triangles to the collision world, turning their normals to face up, so the player
   bumps into furniture and can stand on it. (`0x284` chunks are the AI navmesh, not prop
   shapes; see the navmesh section.)
+- **Objects with settings** ✅ (`Wilbur.exe` `0x5add25`). An `.AP` object stops the player unless it has
+  `collideWithPlayers=False` (1,259 do); a missing key means yes. This, not the node kind, makes doors,
+  lifts and moving platforms solid: about 800 objects of class `compactor` / `compActor` with a mesh of
+  their own. 32 kind `0x27` nodes (food, gears, a train) are switched off by it. Sibling keys:
+  `collideWithActors`, `collideWithWeapons`, `collideWithCamera`, `collideWithTerrain`,
+  `collideTransparent` (not used by the viewer yet).
 - **Glass.** Node flag `0x04` marks windows, glass and reflection shells (`dr_window1`,
   `N_Foyer_glass`, `teletube_reflect*`). Their texture is often plain black (`black.tga`), and
   their vertex alpha is 0xFF. Drawing them additively makes them see-through, which matches the

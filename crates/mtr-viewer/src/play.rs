@@ -418,6 +418,30 @@ fn load_ladder_paths(level_file: &Path) -> Vec<crate::collide::LadderPath> {
     out
 }
 
+/// The level's `<level>.AP` object settings, if it has them.
+fn load_ap(level_file: &Path) -> Option<mtr_formats::ap::ApFile> {
+    let stem = level_file.file_stem()?.to_str()?;
+    let path = find_file(level_file.parent()?, &format!("{stem}.AP"))?;
+    mtr_formats::ap::ApFile::parse(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The level's collision without its doors, lifts and platforms, for planning test routes.
+pub fn world_without_doors(level: &Scene) -> CollisionWorld {
+    let props: Vec<[[f32; 3]; 3]> = (level.prop_node_tris.iter())
+        .filter(|(ni, _)| !level.solid_actors.contains(ni))
+        .flat_map(|(_, t)| t.iter().copied())
+        .collect();
+    CollisionWorld::with_props(&level.collision_objects, &props)
+}
+
+/// Makes the level's objects solid or not as their `.AP` settings say
+/// (see [`Scene::apply_actor_collision`]).
+pub fn apply_actor_collision(level_file: &Path, level: &mut Scene) {
+    if let Some(ap) = load_ap(level_file) {
+        level.apply_actor_collision(&ap);
+    }
+}
+
 fn load_ap_traversal_markers(
     level_file: &Path,
     level: &Scene,
@@ -427,12 +451,7 @@ fn load_ap_traversal_markers(
 ) {
     let mut zones = Vec::new();
     let mut boxes = Vec::new();
-    let ap = level_file
-        .parent()
-        .zip(level_file.file_stem().and_then(|s| s.to_str()))
-        .and_then(|(dir, stem)| find_file(dir, &format!("{stem}.AP")))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| mtr_formats::ap::ApFile::parse(&t).ok());
+    let ap = load_ap(level_file);
     let Some(ap) = ap else {
         return (zones, boxes);
     };

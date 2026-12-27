@@ -355,6 +355,7 @@ mod tests {
                     collision_tags: Vec::new(),
                     prop_triangles: Vec::new(),
                     prop_node_tris: Vec::new(),
+                    solid_actors: Vec::new(),
                     other_node_tris: Vec::new(),
                     placeholders: Vec::new(),
                 }),

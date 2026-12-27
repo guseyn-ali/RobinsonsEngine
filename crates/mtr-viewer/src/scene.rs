@@ -1,6 +1,6 @@
 //! Turns a `.dbl` (and optionally an `.mdb`) into GPU-ready, CPU-skinnable data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{bail, Context, Result};
 use mtr_formats::{
@@ -141,6 +141,8 @@ pub struct Scene {
     pub prop_triangles: Vec<[[f32; 3]; 3]>,
     /// Prop triangles grouped by `0x60` scene node index (`node_positions` index).
     pub prop_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
+    /// Nodes that are solid only because of their `.AP` settings: doors, lifts, platforms.
+    pub solid_actors: Vec<usize>,
     /// Non-`PROP_KIND` `0x60` node triangles, used by `--scripts` for `collisionOn`/`collisionOff` actors.
     pub other_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
     /// Level nodes that stand in for an object loaded from its own file.
@@ -578,6 +580,7 @@ impl Scene {
             placeholders,
             prop_triangles,
             prop_node_tris,
+            solid_actors: Vec::new(),
             other_node_tris,
             collision,
             collision_tags,
@@ -591,6 +594,47 @@ impl Scene {
             node_positions,
             node_bounds,
         })
+    }
+
+    /// Makes objects solid or not as the level's `.AP` file says. An object stops Wilbur
+    /// unless it has `collideWithPlayers=False` (`Wilbur.exe` `0x5add25`; a missing key means
+    /// yes), whatever its node kind: doors, lifts and moving platforms aren't [`PROP_KIND`]
+    /// and the level collision (0x280) leaves them out.
+    pub fn apply_actor_collision(&mut self, ap: &mtr_formats::ap::ApFile) {
+        let solid: HashMap<String, bool> = ap
+            .sections
+            .iter()
+            .filter(|s| {
+                s.class().is_some_and(|c| {
+                    ["actor", "compactor"]
+                        .iter()
+                        .any(|k| c.eq_ignore_ascii_case(k))
+                })
+            })
+            .map(|s| {
+                let off = s
+                    .get("collideWithPlayers")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+                (s.name.to_ascii_lowercase(), !off)
+            })
+            .collect();
+        let nodes = &self.node_positions;
+        let setting = |ni: usize| solid.get(&nodes[ni].0.to_ascii_lowercase()).copied();
+        let (on, off): (Vec<_>, Vec<_>) = std::mem::take(&mut self.other_node_tris)
+            .into_iter()
+            .partition(|(ni, _)| setting(*ni) == Some(true));
+        self.other_node_tris = off;
+        let (keep, drop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.prop_node_tris)
+            .into_iter()
+            .partition(|(ni, _)| setting(*ni) != Some(false));
+        self.other_node_tris.extend(drop);
+        self.prop_node_tris = keep;
+        self.solid_actors = on.iter().map(|(ni, _)| *ni).collect();
+        self.prop_node_tris.extend(on);
+        self.prop_node_tris.sort_by_key(|(ni, _)| *ni);
+        self.prop_triangles = (self.prop_node_tris.iter())
+            .flat_map(|(_, t)| t.iter().copied())
+            .collect();
     }
 
     /// Vertices of every batch posed by animation `clip` at key time `time`
@@ -807,6 +851,26 @@ mod tests {
         assert!(image([110, 120, 130, 255]).is_see_through());
         assert!(!image([0, 128, 255, 255]).is_see_through());
         assert!(!image([255; 4]).is_see_through());
+    }
+
+    #[test]
+    fn objects_are_solid_unless_their_settings_say_otherwise() {
+        let tri = |i: usize| (i, vec![[[i as f32; 3]; 3]]);
+        let names = ["Door", "food", "trigger", "wall", "chair"];
+        let mut s = Scene {
+            node_positions: names.map(|n| (n.to_string(), [0.0; 3], 0.0)).to_vec(),
+            other_node_tris: vec![tri(0), tri(2), tri(3)],
+            prop_node_tris: vec![tri(1), tri(4)],
+            ..Default::default()
+        };
+        let ap = "[door]\nclass=compactor\ncollideWithActors=False\n\
+                  [food]\nclass=compActor\ncollideWithPlayers=False\n\
+                  [trigger]\nclass=triggerbox\n";
+        s.apply_actor_collision(&mtr_formats::ap::ApFile::parse(ap).unwrap());
+        let solid: Vec<usize> = s.prop_node_tris.iter().map(|(n, _)| *n).collect();
+        assert_eq!(solid, [0, 4]); // the door now; the chair has no settings and stays
+        assert_eq!(s.prop_triangles.len(), 2);
+        assert_eq!(s.other_node_tris.len(), 3);
     }
 
     #[test]

@@ -637,6 +637,10 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
     by eye, 7 other levels against the old build.
 - **Then a grey slab on the stairs to Lazlo's lab** (owner): the viewer drew every room at once. It now
   follows the levels' visibility regions (chunks `0x68`/`0x69`, `mtr vis`).
+- **Then Wilbur walked through the closed foyer doors** (owner): only furniture and script-toggled
+  objects were solid. Objects now follow their `.AP` setting `collideWithPlayers`, as in the game.
+  Checked headless against the old build: 56 routes and starts in 21 levels; what changed is Wilbur
+  stopping at things he used to pass through. Later levels only at their start.
 - **Guesses 🔍:** ambient light, directional scale, which clips are layers, which textures are
   tinted glass (see `docs/formats.md`).
 - **Open:** heads don't turn to follow Wilbur (`FOLLOW`), lights don't flicker, later levels not

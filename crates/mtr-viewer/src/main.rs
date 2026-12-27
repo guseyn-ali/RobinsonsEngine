@@ -521,7 +521,8 @@ fn main() -> Result<()> {
         .map(std::fs::read)
         .transpose()
         .context("reading the .mdb")?;
-    let scene = Scene::load(&dbl, mdb.as_deref(), cli.filter.as_deref())?;
+    let mut scene = Scene::load(&dbl, mdb.as_deref(), cli.filter.as_deref())?;
+    play::apply_actor_collision(&cli.file, &mut scene);
     let clip = find_clip(&scene, &cli.clip);
     let verts: usize = scene.batches.iter().map(|b| b.vertices.len()).sum();
     println!(
@@ -763,7 +764,8 @@ fn load_level_bundle(
 )> {
     let bytes =
         std::fs::read(&cli.file).with_context(|| format!("reading {}", cli.file.display()))?;
-    let scene = Scene::load(&bytes, None, None)?;
+    let mut scene = Scene::load(&bytes, None, None)?;
+    play::apply_actor_collision(&cli.file, &mut scene);
     let mut play = if cli.fly {
         None
     } else {
@@ -1364,7 +1366,11 @@ fn screenshot(
                     Some(input_script::RouteAction::GoTo(name)) => {
                         let to = node_or_actor_pos(&name, scene, scripts.as_ref())
                             .with_context(|| format!("--goto: no node named {name}"))?;
-                        let (path, found) = route::find(&p.world, at, to);
+                        let (mut path, mut found) = route::find(&p.world, at, to);
+                        if !found {
+                            // Closed doors open on the way: plan as if they weren't there.
+                            (path, found) = route::find(&play::world_without_doors(scene), at, to);
+                        }
                         println!(
                             "goto: {} to {name} from [{:.2}, {:.2}, {:.2}] at {t:.2}s, ends {:.2?}",
                             if found { "route" } else { "NO ROUTE" },
