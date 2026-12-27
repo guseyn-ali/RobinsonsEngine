@@ -85,6 +85,8 @@ pub struct CastMember {
     pub hidden: bool,
     pub looping: bool,
     pub start_time: Option<f32>,
+    /// A clip for a few bones played once over `clip` (a weight shift), and when it began.
+    overlay: Option<(usize, f32)>,
     pub actor_handle: Option<u32>,
 }
 
@@ -102,6 +104,7 @@ impl CastMember {
             hidden: false,
             looping: false,
             start_time: None,
+            overlay: None,
             actor_handle: None,
         }
     }
@@ -118,11 +121,47 @@ impl CastMember {
             (None, true) => (time * TICKS_PER_SECOND + self.phase) % end,
             (None, false) => 0.0,
         };
-        place(
-            self.scene.posed_vertices(self.clip, t),
-            self.pos,
-            self.facing,
-        )
+        let over = self.overlay.and_then(|(clip, t0)| {
+            let t = (time - t0).max(0.0) * TICKS_PER_SECOND;
+            (t < self.scene.clip_end(clip)).then_some((clip, t))
+        });
+        let vertices = match (&self.scene.anims, self.clip, over) {
+            (Some(set), Some(clip), Some(over)) => {
+                self.scene.posed_vertices_layered(set, &[(clip, t), over])
+            }
+            _ => self.scene.posed_vertices(self.clip, t),
+        };
+        place(vertices, self.pos, self.facing)
+    }
+
+    /// Plays a script motion from `now`. A clip that moves only a few bones goes over the
+    /// one already playing; replacing it would leave every other bone in the T-pose.
+    /// `looping`: `None` keeps the current setting.
+    pub fn start_motion(&mut self, motion: &str, now: f32, looping: Option<bool>) -> bool {
+        // `ProceduralFollow` is not played in time: the engine picks its frame from where
+        // the character should look. We don't turn heads yet.
+        if motion.eq_ignore_ascii_case("follow") {
+            return true;
+        }
+        let before = self.clip;
+        if !self.set_motion(motion) {
+            return false;
+        }
+        let tracks = |clip: Option<usize>| {
+            let set = self.scene.anims.as_ref()?;
+            Some(set.anims.get(clip?)?.tracks.len())
+        };
+        if let (Some(now_playing), Some(new)) = (tracks(before), tracks(self.clip)) {
+            if is_partial(new, now_playing) {
+                self.overlay = self.clip.map(|c| (c, now));
+                self.clip = before;
+                return true;
+            }
+        }
+        self.overlay = None;
+        self.start_time = Some(now);
+        self.looping = looping.unwrap_or(self.looping);
+        true
     }
 
     /// Maps a script motion/action name (e.g. `"STANCE"`, `"WALK"`) to an `.mdb` clip.
@@ -145,7 +184,7 @@ impl CastMember {
         Some(self.scene.clip_end(idx) / TICKS_PER_SECOND)
     }
 
-    pub fn set_motion(&mut self, motion: &str) -> bool {
+    fn set_motion(&mut self, motion: &str) -> bool {
         let lower = motion.to_ascii_lowercase();
         let names = self.scene.clip_names();
         let found = self
@@ -171,6 +210,12 @@ impl CastMember {
             false
         }
     }
+}
+
+/// Whether a clip with `new` tracks is a layer for one with `playing` tracks. The game's
+/// layers have 1 to 7 tracks and its full-body clips 40 or more; props have a handful in all.
+fn is_partial(new: usize, playing: usize) -> bool {
+    new * 4 < playing
 }
 
 /// Rotates model-space vertices (facing +Z) to `facing` around Y and moves them to `pos`.
@@ -468,6 +513,7 @@ pub fn load_cast(root: &Path, nodes: &[(String, [f32; 3], f32)]) -> (Vec<CastMem
             hidden: false,
             looping: true,
             start_time: None,
+            overlay: None,
             actor_handle: None,
         });
     }
@@ -521,6 +567,7 @@ pub fn load_prop_member(
         hidden: false,
         looping: false,
         start_time: None,
+        overlay: None,
         actor_handle: None,
     })
 }
@@ -539,6 +586,14 @@ mod tests {
         assert_eq!(model_for("unclelazlo"), Some("Lazlo_Hi"));
         assert_eq!(model_for("WalkTrigger_lazlo"), None);
         assert_eq!(model_for("cannon3"), None);
+    }
+
+    #[test]
+    fn only_clips_for_a_few_bones_are_layers() {
+        assert!(is_partial(7, 48)); // a weight shift over a stance
+        assert!(!is_partial(54, 48)); // talking replaces the stance
+        assert!(!is_partial(1, 1)); // a door's two clips
+        assert!(!is_partial(48, 7));
     }
 
     #[test]

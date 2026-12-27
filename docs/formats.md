@@ -234,7 +234,7 @@ Node record (`0xF0` bytes, from offset `0x10`; count at `0x00`, record size `0xF
 | `0x00` | transform (16 × f32) |
 | `0x40` | bounding sphere, level space |
 | `0x50` / `0x5C` | bounding box min / max, level space |
-| `0x68` | flags (`0x80` is *not* "visible": walls and floors lack it) |
+| `0x68` | flags: `0x01` starts hidden, `0x04` glass (`0x80` is *not* "visible": walls and floors lack it) |
 | `0x70` | kind: `0x27` prop parts, `0x2F` / `0x37` / `0x3F` actors and doors, `0x31` most others |
 | `0x7C` | model index (`0xFFFFFFFF` = none) |
 | `0x9C` | offset of extra data after the node table |
@@ -242,6 +242,11 @@ Node record (`0xF0` bytes, from offset `0x10`; count at `0x00`, record size `0xF
 
 **What not to draw:**
 
+- **Nodes with flag `0x01`** (1,716 of 16,577): broken halves of breakable things, forced-hide
+  collision, triggers, effect markers. Scripts show them later; `Wilbur.exe` sets and clears the
+  same bit (`0x422950`). Their collision still counts.
+- **The other act's sky.** The garden and the train room hold two skies, `a1_0`–`a1_17` (bright day)
+  and `a2_0`–`a2_17` (ruined city). The second is shown when `pd:actNumber` is 1 (`0x4228d1`).
 - **Placeholder models:** named after another file (`characters/Frankie_Hi.DBL`,
   `objects/HavocGloveSeal.dbl`), just a unit box or marker, used by spawn points, triggers,
   occluders and sound emitters. The transmogrifier keeps a full embedded copy and *is* drawn.
@@ -307,13 +312,20 @@ Bone (0xF0 bytes)
 0xC8 u8 group               body-part group: 1 root/body, 2 spine, 3 head, 8/9 right leg/foot,
                             10/11 left leg/foot, 14 twist, 23 face, 31 helper bones
 0xC9 u8 index               the bone's own index; in record 0, the bone count
-0xCB u8 percent             NN on "ol <bone>-NN" helper bones (probably a blend weight)
+0x94 f32[3]                 pivot: the bind position (part of the bind matrix)
+0xCA u8 per_axis            1 on "olxyz" helper bones: one share per axis
+0xCB u8[3] percent          share of the followed bone's turn, NN on "ol <bone>-NN"
+0xCE u8 follows             the followed bone, 0 = none
+0xCF u8 follows_too         a second followed bone, taking percent[1]; 0 = none
+0xE8 u8, 0xE9 u8            0xE9 is 1 on "unscale" bones 🔍
 ```
 
 - Parents don't always come before their children (e.g. `Chain2`).
 - Some rigs are flat: the receptionist robot's arm segments are all parented to `main`.
-- Rigs include helper bones: `unscale <bone>` and `ol <bone>-NN`, probably for scale
-  compensation and partial-follow twist.
+- Rigs include helper bones, which no `.mdb` has tracks for. `ol <bone>-NN` turns by NN % of
+  the followed bone's turn away from its bind pose, about its own pivot (`0x4c71d0`); it shapes
+  sleeves, elbows and shoulders. `mtr skel scan` checks that the followed bones exist.
+  `unscale <bone>` probably undoes scaling 🔍 (not implemented).
 
 **Skinning** is rigid, one bone per vertex. A skinned vertex's extra float (always a whole number
 0–15) is a *slot*; the draw's palette turns the slot into a skeleton bone index. The posed vertex is
@@ -360,6 +372,11 @@ quaternion, and the reversed multiplication order, both produce broken poses.
 **`0x102` action names:** `u32 count, u32 id[count]`, then the names. There is exactly one per
 animation in the same order, so they give the full gameplay names that the truncated animation
 names lose: `WALK`, `RUN`, `LEDGEGRAB`, `CHARGEBALL_THROWC`, `FACE_BLINK_GROUP`…
+
+**Partial clips:** scripts also start clips with tracks for only 1–7 bones (`FOLLOW`, `SHUFFLE`,
+`PROPELLER_SPIN`); full-body clips have 40 or more. The viewer plays them on top of the current clip
+(guess 🔍: a clip counts as partial when it has under a quarter of the playing clip's tracks).
+Alone they leave the character in its bind pose, arms out.
 
 Still open: what the action ids and the two header words after the track count mean, and the
 exact time unit (keys run to ~10 × duration, slightly over in a few clips).
@@ -671,7 +688,11 @@ cover them yet.
   `N_Foyer_glass`, `teletube_reflect*`). Their texture is often plain black (`black.tga`), and
   their vertex alpha is 0xFF. Drawing them additively makes them see-through, which matches the
   black texture: black means nothing is reflected. The dining room window then shows the
-  garden outside.
+  garden outside. The game adds `source × alpha` (`0x5653c3`), so light shafts fade out at their
+  edges.
+- **Tinted glass.** Windows without flag `0x04` have a texture that is half transparent all over.
+  They are blended; cut-outs such as leaves are only so along their edges (guess 🔍: over half of
+  the pixels).
 - **Decals.** Shadow decals (`shadow_diningtable`, `dimitri_shadow*`) also use `black.tga`. Their
   vertex alpha runs from 0 to 0x7C, so they are blended by texture alpha × vertex alpha. Any level
   draw with vertex alpha below 1 is treated this way, without writing depth.
@@ -799,9 +820,16 @@ Header: `u16 count`, `u16 version` (`9` in every shipped file), followed by `cou
 | `0x38` | `f32[3]` | `direction` | Unit vector (`(0, 0, 1)` when unused) |
 | `0x44` | `f32[6]` | `reserved_44` | All `0.0` in all 162 records |
 | `0x5C` | `u32` | `kind` | `0` = point, `4` = directional, `5` = ambient |
-| `0x60` | `f32[9]` | `params` | `+0x68` typically `0.1`; `+0x70`/`+0x74` = `1.0`; `+0x78`/`+0x7C` non-zero only on point lights |
+| `0x60` | `f32[9]` | `params` | `+0x68` attenuation, `+0x70` intensity now, `+0x74` base intensity, `+0x78` intensity noise, `+0x7C` probably noise speed ❓ |
 | `0x84` | `u32` | `flags_84` | `0x70` in all 162 records |
 | `0x88` | `char[72]` | `name` | NUL-terminated ASCII name, NUL-padded |
+
+**Use.** Geometry without baked vertex colours is lit by these, from `Wilbur.exe`'s converter
+(`0x5659a0`) and vertex shader (`0x6fcc08`):
+`ambient + Σ colour × intensity × sat(N·L)`, a point light divided by `0.33 × [+0x68] × distance²`.
+`direction` points towards the light. Checked by eye in the first six levels.
+Guesses 🔍: ambient is the same from sky and ground, and the global scale on directional
+lights (`0x72536c`) is 1. Flicker is not implemented.
 
 ### Locators (`0x201`)
 
@@ -814,7 +842,7 @@ Header: `u16 count`, `u16 version` (`1` in every shipped file), followed by `cou
 
 **Still open:**
 * Why `0x200` stores duplicate `color2`/`position2` slots, and what `reserved_44` and `flags_84` (`0x70`) represent.
-* Exact meaning of the `params` floats at `0x60..0x84` (likely attenuation/range/intensity parameters, especially `+0x68`, `+0x78`, `+0x7C` on point lights).
+* The other `params` floats, and whether `+0x7C` is the noise speed.
 
 ## ✅ Per-model properties — `.dbl` chunk `0x209`
 

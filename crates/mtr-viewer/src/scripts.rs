@@ -166,6 +166,14 @@ pub struct ScriptRuntime {
     pub hidden_actors: HashSet<String>,
     pub node_index_by_name: HashMap<String, usize>,
     pub node_hidden: Vec<bool>,
+    /// Nodes hidden since the level loaded. They still collide (`R4_CollisionToggle1` is
+    /// an invisible wall); ones a script hides later don't.
+    never_shown: Vec<bool>,
+    /// The nodes of the two act skies, for levels that have both, and the one shown.
+    act_skies: Option<[Vec<usize>; 2]>,
+    act_sky_shown: usize,
+    /// Last visibility the driven-key animation gave a node (absent: visible).
+    driven_visible: HashMap<usize, bool>,
     pub node_collision_off: Vec<bool>,
     pub collision_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)>,
     pub node_base_pos: Vec<[f32; 3]>,
@@ -249,6 +257,25 @@ fn find_script_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The nodes of each act's sky, if the level has both.
+fn act_skies(scene: &scene::Scene) -> Option<[Vec<usize>; 2]> {
+    if !scene.node_positions.iter().any(|n| n.0 == "a2_1") {
+        return None;
+    }
+    Some([0, 1].map(|act| {
+        (scene.node_positions.iter().enumerate())
+            .filter(|(_, n)| scene::act_sky(&n.0) == Some(act))
+            .map(|(i, _)| i)
+            .collect()
+    }))
+}
+
+/// Whether a script motion repeats, judged by its name.
+fn motion_loops(motion: &str) -> bool {
+    let name = motion.to_ascii_lowercase();
+    ["stance", "idle", "loop"].iter().any(|w| name.contains(w))
 }
 
 fn find_cast_mut<'a>(
@@ -667,7 +694,11 @@ impl ScriptRuntime {
             pushable_feet: Vec::new(),
             hidden_actors: HashSet::new(),
             node_index_by_name,
-            node_hidden: vec![false; scene.node_positions.len()],
+            node_hidden: scene.starts_hidden.clone(),
+            never_shown: scene.starts_hidden.clone(),
+            act_skies: act_skies(scene),
+            act_sky_shown: 0,
+            driven_visible: HashMap::new(),
             node_collision_off: vec![false; scene.node_positions.len()],
             collision_node_tris,
             node_base_pos,
@@ -854,6 +885,7 @@ impl ScriptRuntime {
         let actions = self.host.apply_to_world(&mut self.world);
         self.step_ai_terrain_collision(dt, player_pos, cast);
         self.step_driven(dt);
+        self.pick_act_sky();
         for action in actions {
             match action {
                 HostAction::ActorHidden { actor, hidden } => {
@@ -868,6 +900,7 @@ impl ScriptRuntime {
                             if let Some(slot) = self.node_hidden.get_mut(ni) {
                                 if *slot != hidden {
                                     *slot = hidden;
+                                    self.never_shown[ni] = false;
                                     self.dirty_hidden_nodes.push(ni);
                                     self.dirty_collision = true;
                                 }
@@ -1114,9 +1147,7 @@ impl ScriptRuntime {
                         if let Some(secs) = m.clip_seconds(&motion) {
                             self.host.set_action_length(actor, &action, secs);
                         }
-                        if m.set_motion(&motion) {
-                            m.start_time = Some(self.host.time);
-                        }
+                        m.start_motion(&motion, self.host.time, None);
                         applied = true;
                     }
                     if !applied {
@@ -1140,12 +1171,7 @@ impl ScriptRuntime {
                         if let Some(secs) = m.clip_seconds(&motion) {
                             self.host.set_motion_length(actor, secs);
                         }
-                        if m.set_motion(&motion) {
-                            m.start_time = Some(self.host.time);
-                            let ml = motion.to_ascii_lowercase();
-                            m.looping =
-                                ml.contains("stance") || ml.contains("idle") || ml.contains("loop");
-                        }
+                        m.start_motion(&motion, self.host.time, Some(motion_loops(&motion)));
                         applied = true;
                     }
                     if !applied {
@@ -1801,12 +1827,7 @@ impl ScriptRuntime {
                 cast::load_prop_member(root, &ph.node, model_path, &mdb_path, ph.pos, facing)
             {
                 if let Some((motion, t0)) = self.pending_motions.remove(&who.to_ascii_lowercase()) {
-                    if member.set_motion(&motion) {
-                        member.start_time = Some(t0);
-                        let ml = motion.to_ascii_lowercase();
-                        member.looping =
-                            ml.contains("stance") || ml.contains("idle") || ml.contains("loop");
-                    }
+                    member.start_motion(&motion, t0, Some(motion_loops(&motion)));
                 }
                 if let Some(&ni) = self.node_index_by_name.get(&who.to_ascii_lowercase()) {
                     let posed = member.posed(self.host.time);
@@ -1959,8 +1980,9 @@ impl ScriptRuntime {
         let disabled: Vec<bool> = self
             .node_hidden
             .iter()
+            .zip(&self.never_shown)
             .zip(&self.node_collision_off)
-            .map(|(&h, &c)| h || c)
+            .map(|((&h, &never), &c)| (h && !never) || c)
             .collect();
         // The overlay mesh is debug-only and costly to rebuild every frame a door moves.
         if self.dirty_collision || self.overlay_stale {
@@ -2029,6 +2051,27 @@ impl ScriptRuntime {
         }
     }
 
+    /// Shows the sky of the act being played (`pd:actNumber`; see [`scene::act_sky`]).
+    fn pick_act_sky(&mut self) {
+        let Some(skies) = &self.act_skies else {
+            return;
+        };
+        let act = (self.host.game_state.persistent_global.iter())
+            .find(|(k, _)| k.eq_ignore_ascii_case("pd:actNumber"))
+            .map_or(0, |(_, v)| v.as_i32());
+        let show = usize::from(act == 1);
+        if show == self.act_sky_shown {
+            return;
+        }
+        self.act_sky_shown = show;
+        for (k, nodes) in skies.iter().enumerate() {
+            for &ni in nodes {
+                self.node_hidden[ni] = k != show;
+                self.dirty_hidden_nodes.push(ni);
+            }
+        }
+    }
+
     /// Advances driven-key animation and moves/hides the nodes it drives (triggers from this
     /// frame's actions show next frame).
     fn step_driven(&mut self, dt: f32) {
@@ -2042,9 +2085,12 @@ impl ScriptRuntime {
             if self.collision_node_tris.iter().any(|(n, _)| *n == p.node) {
                 self.dirty_collision = true;
             }
-            if let Some(slot) = self.node_hidden.get_mut(p.node) {
-                if *slot == p.visible {
+            // Only a change counts: most curves move a node and say nothing about showing it.
+            let was = self.driven_visible.insert(p.node, p.visible);
+            if was.unwrap_or(true) != p.visible {
+                if let Some(slot) = self.node_hidden.get_mut(p.node) {
                     *slot = !p.visible;
+                    self.never_shown[p.node] = false;
                     self.dirty_hidden_nodes.push(p.node);
                 }
             }

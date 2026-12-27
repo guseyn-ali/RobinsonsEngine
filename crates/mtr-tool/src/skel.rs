@@ -35,7 +35,7 @@ pub fn run(cmd: SkelCmd) -> Result<()> {
                         "",
                         b.name,
                         b.group,
-                        if b.percent > 0 { format!("{:>3}%", b.percent) } else { "    ".into() },
+                        if b.percent[0] > 0 { format!("{:>3}%", b.percent[0]) } else { "    ".into() },
                         indent = depth * 2
                     );
                 }

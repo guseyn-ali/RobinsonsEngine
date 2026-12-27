@@ -337,6 +337,9 @@ mod tests {
                 kind: "meatball".into(),
                 pos: [0.0; 3],
                 scene: Rc::new(Scene {
+                    lights: Vec::new(),
+                    starts_hidden: Vec::new(),
+                    hidden_bones: Vec::new(),
                     batches: Vec::new(),
                     images: Vec::new(),
                     skeleton: None,

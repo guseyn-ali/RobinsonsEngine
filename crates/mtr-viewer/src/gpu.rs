@@ -10,6 +10,7 @@ use crate::look::Look;
 use crate::particles::{ParticleBatch, ParticleInstance};
 use crate::post::{Post, HDR_FORMAT};
 use crate::scene::{Blend, GpuVertex, Scene};
+use mtr_formats::light::{Light, LightKind};
 
 const PARTICLE_SHADER: &str = r#"
 struct Uniforms {
@@ -76,6 +77,14 @@ struct Uniforms {
     // near, far, enabled (0/1).
     fog: vec4<f32>,
     fog_color: vec4<f32>,
+    // Level lights; ambient.w is 0 for files without any.
+    ambient: vec4<f32>,
+    // rgb, direction towards the light.
+    sun_color: array<vec4<f32>, 3>,
+    sun_dir: array<vec4<f32>, 3>,
+    // xyz position, quadratic falloff; rgb.
+    lamp_pos: array<vec4<f32>, MAX_LAMPS>,
+    lamp_color: array<vec4<f32>, MAX_LAMPS>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -97,7 +106,28 @@ struct VsOut {
     @location(3) lit: f32,
     // 0 = no fog, 1 = full fog.
     @location(4) fog: f32,
+    @location(5) world: vec3<f32>,
 };
+
+// Light on geometry with real normals, as the game's vertex shader works it out
+// (Wilbur.exe 0x6fcc08); geometry without normals (rooms, sky) has it baked into the
+// vertex colour. A file with no lights gets a plain two-sided one.
+fn shade(i: VsOut) -> vec3<f32> {
+    let n = normalize(i.normal);
+    var sum = u.ambient.rgb;
+    for (var k = 0; k < 3; k++) {
+        sum += u.sun_color[k].rgb * saturate(dot(n, u.sun_dir[k].xyz));
+    }
+    for (var k = 0; k < MAX_LAMPS; k++) {
+        let to = u.lamp_pos[k].xyz - i.world;
+        let d = max(length(to), 0.001);
+        let fade = max(u.lamp_pos[k].w * d * d, 0.001);
+        sum += u.lamp_color[k].rgb * saturate(dot(n, to / d) / fade);
+    }
+    let plain = vec3<f32>(0.55 + 0.45 * abs(dot(n, normalize(u.light.xyz))));
+    let lit = select(plain, min(sum, vec3<f32>(1.0)), u.ambient.w > 0.0);
+    return mix(vec3<f32>(1.0), lit, i.lit);
+}
 
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
@@ -107,6 +137,7 @@ fn vs_main(v: VsIn) -> VsOut {
     o.color = v.color;
     o.normal = v.normal;
     o.lit = v.lit;
+    o.world = v.pos;
     let d = distance(v.pos, u.eye.xyz);
     o.fog = v.fog * u.fog.z * clamp((d - u.fog.x) / max(u.fog.y - u.fog.x, 0.001), 0.0, 1.0);
     return o;
@@ -115,24 +146,16 @@ fn vs_main(v: VsIn) -> VsOut {
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, i.uv);
-    // Geometry with real normals gets soft two-sided (half-Lambert) lighting; geometry
-    // without normals (levels, sky) already has its lighting baked into the vertex colour.
-    let n = normalize(i.normal);
-    let lambert = 0.55 + 0.45 * abs(dot(n, normalize(u.light.xyz)));
-    let shade = mix(1.0, lambert, i.lit);
     // Alpha drives alpha-to-coverage: soft cut-out edges under MSAA.
-    return vec4<f32>(mix(t.rgb * i.color.rgb * shade, u.fog_color.rgb, i.fog), t.a);
+    return vec4<f32>(mix(t.rgb * i.color.rgb * shade(i), u.fog_color.rgb, i.fog), t.a);
 }
 
 // Blended draws (decals, glass): vertex alpha counts too.
 @fragment
 fn fs_blend(i: VsOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, i.uv);
-    let n = normalize(i.normal);
-    let lambert = 0.55 + 0.45 * abs(dot(n, normalize(u.light.xyz)));
-    let shade = mix(1.0, lambert, i.lit);
     // Fog fades additive glass towards nothing, other blends towards the fog colour.
-    let fogged = mix(t.rgb * i.color.rgb * shade, u.fog_color.rgb * u.fog_color.a, i.fog);
+    let fogged = mix(t.rgb * i.color.rgb * shade(i), u.fog_color.rgb * u.fog_color.a, i.fog);
     return vec4<f32>(fogged, t.a * i.color.a);
 }
 "#;
@@ -145,6 +168,50 @@ struct Uniforms {
     eye: [f32; 4],
     fog: [f32; 4],
     fog_color: [f32; 4],
+    lights: LightUniforms,
+}
+
+/// Point lights the shader takes; the busiest level (a2_oldtown) has 17.
+const MAX_LAMPS: usize = 20;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightUniforms {
+    ambient: [f32; 4],
+    sun_color: [[f32; 4]; 3],
+    sun_dir: [[f32; 4]; 3],
+    lamp_pos: [[f32; 4]; MAX_LAMPS],
+    lamp_color: [[f32; 4]; MAX_LAMPS],
+}
+
+impl LightUniforms {
+    fn new(lights: &[Light]) -> Self {
+        let xyz = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+        let of = |kind: LightKind| lights.iter().filter(move |l| l.kind == kind);
+        // The record's intensity (+0x70) is 1 in every level.
+        let rgb = |l: &Light| xyz([0, 1, 2].map(|i| l.color[i] * l.params[4]));
+        let mut u = Self::default();
+        if lights.is_empty() {
+            return u;
+        }
+        for l in of(LightKind::Ambient) {
+            for (sum, c) in u.ambient.iter_mut().zip(&l.color[..3]) {
+                *sum += c;
+            }
+        }
+        u.ambient[3] = 1.0;
+        for (k, l) in of(LightKind::Directional).take(3).enumerate() {
+            u.sun_color[k] = rgb(l);
+            u.sun_dir[k] = xyz(l.direction);
+        }
+        for (k, l) in of(LightKind::Point).take(MAX_LAMPS).enumerate() {
+            let [x, y, z] = l.position;
+            // D3DLIGHT9 attenuation as Wilbur.exe 0x565a83 sets it, from the field +0x68.
+            u.lamp_pos[k] = [x, y, z, 0.33 * l.params[2]];
+            u.lamp_color[k] = rgb(l);
+        }
+        u
+    }
 }
 
 struct GpuBatch {
@@ -163,6 +230,7 @@ pub struct Renderer {
     /// One pipeline per [`Blend`] mode and culling, indexed `[blend as usize][cull]`.
     pipelines: [[wgpu::RenderPipeline; 2]; 3],
     uniforms: wgpu::Buffer,
+    lights: LightUniforms,
     uniform_bg: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -248,7 +316,9 @@ impl Renderer {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mtr shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("const MAX_LAMPS = {MAX_LAMPS};\n{SHADER}").into(),
+            ),
         });
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("uniforms"),
@@ -296,7 +366,9 @@ impl Renderer {
                 Blend::Additive => (
                     Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
+                            // One of Wilbur.exe's blend modes (0x5653c3). Light shafts fade
+                            // out through their vertex alpha.
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
                             dst_factor: wgpu::BlendFactor::One,
                             operation: wgpu::BlendOperation::Add,
                         },
@@ -467,13 +539,14 @@ impl Renderer {
             format,
             pipelines,
             uniforms,
+            lights: LightUniforms::new(&scene.lights),
             uniform_bg,
             texture_layout,
             sampler,
             texture_bgs: Vec::new(),
             white_bg: 0,
             batches: Vec::new(),
-            hidden_nodes: vec![false; scene.node_positions.len()],
+            hidden_nodes: scene.starts_hidden.clone(),
             node_batches: vec![Vec::new(); scene.node_positions.len()],
             collision: Vec::new(),
             prop_collision: Vec::new(),
@@ -899,6 +972,7 @@ impl Renderer {
                 Some(f) => [f.color[0], f.color[1], f.color[2], 1.0],
                 None => [0.0; 4],
             },
+            lights: self.lights,
         };
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));

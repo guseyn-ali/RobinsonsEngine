@@ -7,6 +7,7 @@ use mtr_formats::{
     anim::{self, AnimSet},
     collision,
     dbl::Dbl,
+    light::{parse_lights, Light, LIGHT_CHUNK},
     material, mesh,
     node::{self, is_placeholder, Node},
     skeleton::{self, Bone},
@@ -39,6 +40,17 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+impl Image {
+    /// Whether most of the picture is half transparent, like tinted glass. Cut-outs
+    /// (leaves, fences) are only so along their edges.
+    fn is_see_through(&self) -> bool {
+        let half = (self.rgba.as_chunks::<4>().0.iter())
+            .filter(|p| (12..=243).contains(&p[3]))
+            .count();
+        half * 2 > self.rgba.len() / 4
+    }
+}
+
 /// All triangles of one draw call, unrolled (3 vertices per triangle).
 pub struct Batch {
     /// Bind-pose vertices.
@@ -67,25 +79,47 @@ pub enum Blend {
     #[default]
     Opaque,
     /// Mixed by texture alpha × vertex alpha: shadow decals, whose vertex alpha fades
-    /// them out towards the edges.
+    /// them out towards the edges, and tinted glass.
     Alpha,
-    /// Added to what is behind: glass and reflections (node flag [`NODE_GLASS`]), whose
-    /// texture is black where nothing is reflected.
+    /// Texture × vertex alpha is added to what is behind: glass, reflections and light
+    /// shafts (node flag [`NODE_GLASS`]), whose texture is black where nothing shows and
+    /// whose vertex alpha fades their edges.
     Additive,
+}
+
+/// Scene node flag on geometry that starts out hidden until a script or message shows it:
+/// collision toggles, triggers, effect markers, the broken halves of things. Set on 1,716
+/// of the game's 16,577 nodes. Its collision still counts.
+pub const NODE_HIDDEN: u32 = 0x01;
+
+/// The two skies of the garden and the train room, which both acts visit: nodes `a1_0` to
+/// `a1_17` (a bright day) and `a2_0` to `a2_17` (the ruined city). `Wilbur.exe` shows the
+/// second when `pd:actNumber` is 1 (`0x4228d1`). Returns 0 or 1 for a node of either.
+pub fn act_sky(node: &str) -> Option<usize> {
+    let (act, n) = node.split_once('_')?;
+    let act = ["a1", "a2"].iter().position(|a| *a == act)?;
+    n.parse::<u32>().is_ok_and(|n| n < 18).then_some(act)
 }
 
 /// Scene node flag on windows, glass and reflection shells.
 pub const NODE_GLASS: u32 = 0x04;
 
+#[derive(Default)]
 pub struct Scene {
     pub batches: Vec<Batch>,
     pub images: Vec<Image>,
     pub skeleton: Option<Vec<Bone>>,
+    /// Bones whose geometry is not drawn, one flag per skeleton bone (empty: draw all).
+    pub hidden_bones: Vec<bool>,
     pub anims: Option<AnimSet>,
     /// Axis-aligned bounds of all bind-pose vertices.
     pub bounds: ([f32; 3], [f32; 3]),
     /// Level scene nodes (name, position, facing angle around Y; 0 faces +Z).
     pub node_positions: Vec<(String, [f32; 3], f32)>,
+    /// The level's lights (chunk 0x200), for geometry with no baked vertex colours.
+    pub lights: Vec<Light>,
+    /// Whether each scene node has [`NODE_HIDDEN`] (`node_positions` order).
+    pub starts_hidden: Vec<bool>,
     /// Level scene node AABBs in level space (name, bbox_min, bbox_max).
     pub node_bounds: Vec<(String, [f32; 3], [f32; 3])>,
     /// Level collision triangles (chunk 0x280), for play mode.
@@ -259,7 +293,7 @@ impl Scene {
         // Decode each texture the first time a draw uses it (frame 0 for animated ones).
         let mut images = Vec::new();
         let mut image_of: BTreeMap<u16, Option<usize>> = BTreeMap::new();
-        let mut decode = |t: u16| -> Option<usize> {
+        let mut decode = |images: &mut Vec<Image>, t: u16| -> Option<usize> {
             *image_of.entry(t).or_insert_with(|| {
                 let set = textures.as_ref()?;
                 let info = set.textures.get(t as usize)?;
@@ -344,7 +378,7 @@ impl Scene {
                     continue;
                 }
                 let texture = material.and_then(|mat| mat.base_texture());
-                let image = texture.and_then(&mut decode);
+                let image = texture.and_then(|t| decode(&mut images, t));
                 let skinned = node.is_none() && !part.palettes.is_empty() && skel.is_some();
                 // Single-sided level geometry: the game draws these faces from the front only.
                 // Cutscene cameras rely on it (lz_fly.cut films from behind a one-sided wall),
@@ -423,7 +457,10 @@ impl Scene {
                 if !vertices.is_empty() {
                     let blend = if node.is_some_and(|n| n.flags as u32 & NODE_GLASS != 0) {
                         Blend::Additive
-                    } else if node.is_some() && vertices.iter().any(|v| v.color[3] < 0.99) {
+                    } else if node.is_some()
+                        && (vertices.iter().any(|v| v.color[3] < 0.99)
+                            || image.is_some_and(|i| images[i].is_see_through()))
+                    {
                         Blend::Alpha
                     } else {
                         Blend::Opaque
@@ -500,7 +537,21 @@ impl Scene {
         let other_node_tris: Vec<(usize, Vec<[[f32; 3]; 3]>)> = other_by_node.into_iter().collect();
         let collision = collision_batches(&collision_objects, false);
         let collision_tags = collision_batches(&collision_objects, true);
+        // The storage room has a few of these nodes too, but no second sky to choose from.
+        let two_skies = (nodes.iter().flatten()).any(|n| n.name == "a2_1");
+        let starts_hidden = nodes.as_ref().map_or_else(Vec::new, |ns| {
+            ns.iter()
+                .map(|n| n.flags & NODE_HIDDEN != 0 || (two_skies && act_sky(&n.name) == Some(1)))
+                .collect()
+        });
+        let lights = match dbl.chunks.iter().find(|c| c.kind == LIGHT_CHUNK) {
+            Some(c) => parse_lights(c.data)?,
+            None => Vec::new(),
+        };
         Ok(Scene {
+            lights,
+            starts_hidden,
+            hidden_bones: Vec::new(),
             placeholders,
             prop_triangles,
             prop_node_tris,
@@ -535,12 +586,41 @@ impl Scene {
         clip: usize,
         time: f32,
     ) -> Vec<Vec<GpuVertex>> {
-        let skin = match (&self.skeleton, set.anims.get(clip)) {
-            (Some(skel), Some(anim)) => {
-                let posed = anim::pose(skel, set, anim, time);
+        self.posed_vertices_layered(set, &[(clip, time)])
+    }
+
+    /// Like [`Self::posed_vertices_with`], with later clips laid over earlier ones.
+    pub fn posed_vertices_layered(
+        &self,
+        set: &anim::AnimSet,
+        layers: &[(usize, f32)],
+    ) -> Vec<Vec<GpuVertex>> {
+        let layers: Vec<_> = layers
+            .iter()
+            .filter_map(|&(clip, time)| Some((set.anims.get(clip)?, time)))
+            .collect();
+        let skin = match &self.skeleton {
+            Some(skel) if !layers.is_empty() => {
+                let posed = anim::pose_layers(skel, set, &layers);
                 Some(
                     (0..skel.len())
-                        .map(|b| anim::mat4_mul(&skel[b].inverse_bind, &posed.world[b]))
+                        .map(|b| {
+                            if self.hidden_bones.get(b) == Some(&true) {
+                                // The whole hidden part lands on its top joint, so no
+                                // triangle keeps an area.
+                                let mut top = b;
+                                for _ in 0..skel.len() {
+                                    let parent = skel[top].parent as usize;
+                                    if parent == top || self.hidden_bones.get(parent) != Some(&true)
+                                    {
+                                        break;
+                                    }
+                                    top = parent;
+                                }
+                                return [[0.0; 4], [0.0; 4], [0.0; 4], posed.world[top][3]];
+                            }
+                            anim::mat4_mul(&skel[b].inverse_bind, &posed.world[b])
+                        })
                         .collect::<Vec<_>>(),
                 )
             }
@@ -570,6 +650,62 @@ impl Scene {
             .collect()
     }
 
+    /// Draws only the named bones out of `switched`; other bones are left as they are.
+    /// A bone's children (glove fingers) go with it.
+    pub fn show_only(&mut self, switched: &[&str], shown: &[&str]) {
+        let Some(skel) = &self.skeleton else {
+            return;
+        };
+        let has = |list: &[&str], name: &str| list.iter().any(|n| n.eq_ignore_ascii_case(name));
+        self.hidden_bones = (0..skel.len())
+            .map(|start| {
+                let mut b = start;
+                for _ in 0..skel.len() {
+                    if has(switched, &skel[b].name) {
+                        return !has(shown, &skel[b].name);
+                    }
+                    let parent = skel[b].parent as usize;
+                    if parent == b || parent >= skel.len() {
+                        break;
+                    }
+                    b = parent;
+                }
+                false
+            })
+            .collect();
+    }
+
+    /// Hangs an unskinned model on bone `on`, as a new bone called `name`.
+    pub fn attach(&mut self, name: &str, on: &str, model: Scene) -> bool {
+        let Some(skel) = &mut self.skeleton else {
+            return false;
+        };
+        let Some(parent) = skel.iter().position(|b| b.name.eq_ignore_ascii_case(on)) else {
+            return false;
+        };
+        let bone = Bone {
+            name: name.to_owned(),
+            parent: parent as u32,
+            ..skel[parent].clone()
+        };
+        let (bind, index) = (bone.bind, skel.len());
+        skel.push(bone);
+        let first_image = self.images.len();
+        self.images.extend(model.images);
+        self.batches.extend(model.batches.into_iter().map(|mut b| {
+            for v in &mut b.vertices {
+                let (p, n) = (v.position, v.normal);
+                v.position =
+                    [0, 1, 2].map(|j| (0..3).map(|k| p[k] * bind[k][j]).sum::<f32>() + bind[3][j]);
+                v.normal = [0, 1, 2].map(|j| (0..3).map(|k| n[k] * bind[k][j]).sum());
+            }
+            b.bones = Some(vec![index; b.vertices.len()]);
+            b.image = b.image.map(|i| i + first_image);
+            b
+        }));
+        true
+    }
+
     pub fn skeleton_bones(&self) -> Vec<String> {
         self.skeleton
             .as_ref()
@@ -589,6 +725,41 @@ impl Scene {
             .position(|a| a.eq_ignore_ascii_case(action))
     }
 
+    /// Describes the bind-pose geometry under a screen point (clip space, -1..1), nearest
+    /// first: depth, node, image, blend. Includes nodes that scripts have hidden.
+    pub fn under(&self, view_proj: glam::Mat4, at: [f32; 2]) -> Vec<String> {
+        let mut hits: Vec<(f32, String)> = Vec::new();
+        for (i, b) in self.batches.iter().enumerate() {
+            let mut near = f32::INFINITY;
+            for tri in b.vertices.as_chunks::<3>().0 {
+                let c =
+                    [0, 1, 2].map(|k| view_proj * glam::Vec3::from(tri[k].position).extend(1.0));
+                if c.iter().any(|c| c.w <= 0.0) {
+                    continue;
+                }
+                let p = c.map(|c| [c.x / c.w - at[0], c.y / c.w - at[1]]);
+                let area = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+                let s = [area(p[1], p[2]), area(p[2], p[0]), area(p[0], p[1])];
+                let sum = s[0] + s[1] + s[2];
+                let inside = s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0);
+                if inside && sum.abs() > 1e-12 {
+                    let inv: f32 = (0..3).map(|k| s[k] / sum / c[k].w).sum();
+                    near = near.min(1.0 / inv);
+                }
+            }
+            if near.is_finite() {
+                let node = b.node.map_or("-", |n| self.node_positions[n].0.as_str());
+                let (image, blend) = (b.image, b.blend);
+                hits.push((
+                    near,
+                    format!("{near:.2} batch {i} node {node} image {image:?} {blend:?}"),
+                ));
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        hits.into_iter().map(|(_, text)| text).collect()
+    }
+
     pub fn clip_end(&self, clip: usize) -> f32 {
         self.anims
             .as_ref()
@@ -599,7 +770,128 @@ impl Scene {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_spawn, spawn_rank};
+    use super::{act_sky, find_spawn, spawn_rank, Batch, Blend, GpuVertex, Scene};
+    use mtr_formats::anim::{AnimSet, Animation};
+    use mtr_formats::skeleton::Bone;
+
+    #[test]
+    fn glass_is_told_from_leaves() {
+        let image = |alphas: [u8; 4]| super::Image {
+            width: 2,
+            height: 2,
+            rgba: alphas.iter().flat_map(|a| [9, 9, 9, *a]).collect(),
+        };
+        assert!(image([110, 120, 130, 255]).is_see_through());
+        assert!(!image([0, 128, 255, 255]).is_see_through());
+        assert!(!image([255; 4]).is_see_through());
+    }
+
+    #[test]
+    fn act_skies_are_told_apart() {
+        assert_eq!(act_sky("a1_0"), Some(0));
+        assert_eq!(act_sky("a2_17"), Some(1));
+        assert_eq!(act_sky("a1_18"), None); // in the garden, shown in both acts
+        assert_eq!(act_sky("a1_robinson"), None);
+        assert_eq!(act_sky("teletube_1"), None);
+    }
+
+    /// `body` with a `hand` one unit up, a `glove` on the hand and a `finger` on the
+    /// glove, and one triangle on each.
+    fn gloved() -> Scene {
+        let at = |y: f32| {
+            let mut m = [[0.0; 4]; 4];
+            for (i, row) in m.iter_mut().enumerate() {
+                row[i] = 1.0;
+            }
+            m[3][1] = y;
+            m
+        };
+        let bone = |name: &str, parent, y: f32| Bone {
+            name: name.into(),
+            bind: at(y),
+            inverse_bind: at(-y),
+            first_child: 0,
+            parent,
+            group: 0,
+            percent: [0; 3],
+            per_axis: false,
+            follows: 0,
+            follows_too: 0,
+            sphere: [0.0; 4],
+            unknown_84: 0,
+            unknown_8a: 0,
+            unknown_c0: 0,
+        };
+        let mut scene = Scene {
+            skeleton: Some(vec![
+                bone("body", 0, 0.0),
+                bone("hand", 0, 1.0),
+                bone("glove", 1, 1.0),
+                bone("finger", 2, 1.5),
+            ]),
+            anims: Some(AnimSet {
+                bones: Vec::new(),
+                anims: vec![Animation {
+                    name: "stance".into(),
+                    duration: 1,
+                    unknown_14: 0,
+                    unknown_18: 0,
+                    properties: Vec::new(),
+                    tracks: Vec::new(),
+                }],
+            }),
+            ..Scene::default()
+        };
+        scene.batches = (0..4).map(|b| triangle(Some(vec![b; 3]))).collect();
+        scene
+    }
+
+    fn triangle(bones: Option<Vec<usize>>) -> Batch {
+        let v = |x, y| GpuVertex {
+            position: [x, y, 0.0],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        Batch {
+            vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
+            bones,
+            image: None,
+            blend: Blend::Opaque,
+            cull: false,
+            node: None,
+        }
+    }
+
+    /// Which batches still cover any area.
+    fn visible(scene: &Scene) -> Vec<bool> {
+        (scene.posed_vertices(Some(0), 0.0).iter())
+            .map(|b| b.windows(2).any(|w| w[0].position != w[1].position))
+            .collect()
+    }
+
+    #[test]
+    fn hidden_gear_takes_its_children_along() {
+        let mut s = gloved();
+        assert_eq!(visible(&s), [true; 4]);
+        s.show_only(&["Glove"], &[]);
+        assert_eq!(visible(&s), [true, true, false, false]);
+        s.show_only(&["Glove"], &["glove"]);
+        assert_eq!(visible(&s), [true; 4]);
+    }
+
+    #[test]
+    fn attached_models_sit_on_their_bone() {
+        let mut s = gloved();
+        let gun = Scene {
+            batches: vec![triangle(None)],
+            ..Scene::default()
+        };
+        assert!(s.attach("gun", "HAND", gun));
+        let posed = s.posed_vertices(Some(0), 0.0);
+        assert_eq!(posed[4][0].position, [0.0, 1.0, 0.0]);
+        s.show_only(&["gun"], &[]);
+        assert_eq!(visible(&s), [true, true, true, true, false]);
+        assert!(!s.attach("gun", "tail", Scene::default()));
+    }
 
     #[test]
     fn spawn_names_rank_in_order() {

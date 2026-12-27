@@ -64,6 +64,38 @@ fn character_params(text: &str) -> (Option<String>, Option<String>) {
     (class, model)
 }
 
+/// The Disassembler's own model, hung on Wilbur's hand (our name for the bone).
+const DISASSEMBLER: &str = "held disassembler";
+
+/// Gear built into Wilbur's model. Wilbur.exe hides it when he appears (0x4220d0; also a
+/// `disassembler` and a `shield` bone, which neither Wilbur model has).
+pub const GEAR_BONES: [&str; 7] = [
+    "chargeglove",
+    "glovewrist",
+    "havocgloveleft",
+    "havocgloveright",
+    "backpack!1",
+    "straps",
+    DISASSEMBLER,
+];
+
+/// The [`GEAR_BONES`] Wilbur wears now: the backpack once he owns the scanner (0x42216d), and
+/// the selected gadget's (weapons.lib `model0_actorBone0/1`).
+pub fn gear_shown(player: &Player) -> Vec<&'static str> {
+    use crate::player::GadgetKind;
+    let mut shown = Vec::new();
+    if player.owned_gadgets.contains(&GadgetKind::Scanner) {
+        shown.extend(["backpack!1", "straps"]);
+    }
+    shown.extend_from_slice(match player.active_gadget() {
+        Some(GadgetKind::ChargeGlove) => &["chargeglove", "glovewrist"],
+        Some(GadgetKind::HavocGlove) => &["havocgloveright", "havocgloveleft"],
+        Some(GadgetKind::Disassembler) => &[DISASSEMBLER],
+        Some(GadgetKind::Scanner) | None => &[],
+    });
+    shown
+}
+
 impl Play {
     /// Sets up play mode for a level file, or returns `None` when the file is not a level
     /// (no collision or no spawn point). Missing player files are an error.
@@ -156,7 +188,16 @@ impl Play {
             .with_context(|| format!("player animations {class}.mdb not found"))?;
         let dbl = std::fs::read(&dbl_path)?;
         let mdb = std::fs::read(&mdb_path)?;
-        let actor = Scene::load(&dbl, Some(&mdb), None)?;
+        let mut actor = Scene::load(&dbl, Some(&mdb), None)?;
+        if let Some(gun) = find_file(&root.join("data_dx").join("weapons"), "disass.dbl") {
+            // weapons.lib: `model0_name=disass`, `model0_attachBone=handright`.
+            actor.attach(
+                DISASSEMBLER,
+                "handright",
+                Scene::load(&std::fs::read(gun)?, None, None)?,
+            );
+        }
+        actor.show_only(&GEAR_BONES, &[]);
 
         let mut clips = [None; Motion::ALL.len()];
         for m in Motion::ALL {
@@ -209,6 +250,7 @@ impl Play {
             self.clip_time = 0.0;
         }
         self.clip_time += dt * TICKS_PER_SECOND;
+        self.actor.show_only(&GEAR_BONES, &gear_shown(&self.player));
     }
 
     fn current_clip(&self) -> Option<usize> {

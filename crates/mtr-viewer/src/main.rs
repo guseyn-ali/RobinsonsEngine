@@ -69,6 +69,9 @@ struct Cli {
     /// Render one frame off-screen to this PNG and exit
     #[arg(long)]
     screenshot: Option<PathBuf>,
+    /// With --screenshot: name the level geometry under pixel X,Y, nearest first
+    #[arg(long, value_name = "X,Y")]
+    pick: Option<String>,
     /// Image size for --screenshot, WIDTHxHEIGHT
     #[arg(long, default_value = "1280x720")]
     size: String,
@@ -709,7 +712,7 @@ fn main() -> Result<()> {
             .with_context(|| format!("cutscene {spec:?} not found"))?;
         let mut p = cutscene::CutscenePlayer::load(&path)?;
         let root = music::game_root(&cli.file);
-        p.attach_cast(root.as_deref(), &mut cast);
+        p.attach_cast(root.as_deref(), &mut cast, play.as_ref());
         println!(
             "cutscene: {} ({:.2} s, {} actors)",
             p.name,
@@ -875,6 +878,7 @@ fn start_script_cutscene(
     scripts: Option<&mut scripts::ScriptRuntime>,
     r: &mut gpu::Renderer,
     pickups: &[pickups::Pickup],
+    wilbur: Option<&play::Play>,
 ) -> Option<cutscene::CutscenePlayer> {
     let Some(path) = cutscene::resolve_cut_path(level_file, spec) else {
         eprintln!("cutscene: {spec:?} not found on disk; skipping");
@@ -886,7 +890,7 @@ fn start_script_cutscene(
     match cutscene::CutscenePlayer::load(&path) {
         Ok(mut p) => {
             let root = music::game_root(level_file);
-            if p.attach_cast(root.as_deref(), cast) {
+            if p.attach_cast(root.as_deref(), cast, wilbur) {
                 upload_movers(r, cast, pickups);
             }
             if let Some(sc) = scripts {
@@ -1212,7 +1216,7 @@ fn screenshot(
             .with_context(|| format!("cutscene {spec:?} not found"))?;
         let mut p = cutscene::CutscenePlayer::load(&path)?;
         let root = music::game_root(&cli.file);
-        if p.attach_cast(root.as_deref(), cast) {
+        if p.attach_cast(root.as_deref(), cast, play.as_ref()) {
             upload_movers(&mut r, cast, &pickups);
         }
         let evs = p.seek(cli.time);
@@ -1221,7 +1225,15 @@ fn screenshot(
         }
         Some(p)
     } else if let Some(spec) = scripts.as_mut().and_then(|s| s.pending_cutscene.take()) {
-        start_script_cutscene(&cli.file, &spec, cast, scripts.as_mut(), &mut r, &pickups)
+        start_script_cutscene(
+            &cli.file,
+            &spec,
+            cast,
+            scripts.as_mut(),
+            &mut r,
+            &pickups,
+            play.as_ref(),
+        )
     } else {
         None
     };
@@ -1489,6 +1501,7 @@ fn screenshot(
                             Some(s),
                             &mut r,
                             &pickups,
+                            Some(p),
                         );
                     }
                 }
@@ -1705,6 +1718,16 @@ fn screenshot(
     if cli.bench_frames > 0 {
         let avg_ms = r.bench_draw(w, h, view_proj, cli.bench_frames);
         println!("bench ({} frames): {avg_ms:.3} ms/frame", cli.bench_frames);
+    }
+    if let Some(pick) = &cli.pick {
+        let (x, y) = pick
+            .split_once(',')
+            .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))
+            .context("--pick wants X,Y")?;
+        let ndc = [x / w as f32 * 2.0 - 1.0, 1.0 - y / h as f32 * 2.0];
+        for hit in scene.under(view_proj, ndc).iter().take(6) {
+            println!("pick: {hit}");
+        }
     }
     let rgba = r.screenshot(w, h, view_proj)?;
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
@@ -2185,6 +2208,7 @@ impl ApplicationHandler for App {
                             self.scripts.as_mut(),
                             &mut s.renderer,
                             &self.pickups,
+                            self.play.as_ref(),
                         );
                     }
                 }

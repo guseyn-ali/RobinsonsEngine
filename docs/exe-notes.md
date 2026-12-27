@@ -827,3 +827,15 @@ an actor with `propClimbable`, which confirms the port's E9a rule. The jump scan
 surface but `nojump` (up to 2.5 m) when there is nothing else to jump to; 🔍 the scan's exact
 height limits are not read. **Not applied:** the port still jumps up to 7 m and
 doesn't read `propClimbable` (53 actors in 11 levels, some in `a1_subbasement`).
+
+## V1: Visual check
+
+**Wilbur's gear** ✅ (`0x4220d0`): his model holds all of it, and eight bones start hidden:
+`disassembler`, `chargeglove`, `backpack!1`, `straps`, `glovewrist`, `shield`, `havocgloveleft`,
+`havocgloveright` (show/hide `0x4c6aa0`). Owning `scannerSweep` shows `backpack!1` and `straps`
+(`0x42216d`). The havoc gloves show only while in use (`0x48a885`). Other gadgets name their parts in
+`weapons.lib` (`model0_actorBone0/1`, `model0_name`, `model0_attachBone`; read at `0x4383c3`).
+
+**Drawing** ✅: blend modes are set at `0x565250` (additive is source alpha + one, `0x5653c3`).
+Helper bones: `0x4c71d0`. Light records to D3D lights: `0x5659a0`. Vertex shaders `0x6fcc08`,
+`0x6fbe58`, `0x6fd450`; pixel shaders `0x6c75b8`, `0x6c7600`. Act skies: `0x4228a1`–`0x42296a`.

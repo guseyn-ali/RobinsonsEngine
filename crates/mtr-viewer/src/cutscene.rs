@@ -15,6 +15,7 @@ use mtr_formats::cut::{
 use crate::cast::{self, CastMember};
 use crate::gamecam::CamView;
 use crate::music;
+use crate::play::{gear_shown, GEAR_BONES};
 use crate::scene::{GpuVertex, Scene};
 
 /// Resolves a cutscene argument or `PlayCutScene` path (e.g. `lz_fly.cut` or
@@ -497,7 +498,13 @@ impl CutscenePlayer {
         })
     }
 
-    pub fn attach_cast(&mut self, root: Option<&Path>, cast: &mut Vec<CastMember>) -> bool {
+    /// `wilbur` is the level's player, whose model and gear the cutscene's Wilbur takes.
+    pub fn attach_cast(
+        &mut self,
+        root: Option<&Path>,
+        cast: &mut Vec<CastMember>,
+        wilbur: Option<&crate::play::Play>,
+    ) -> bool {
         self.bindings.clear();
         let mut spawned_any = false;
 
@@ -517,7 +524,15 @@ impl CutscenePlayer {
                 (idx, was_hidden, false)
             } else {
                 let loaded = if track.track_type == "MainCharacter" {
-                    root.and_then(|r| cast::load_model_scene(r, "avatars/wilbur_low"))
+                    let model = wilbur.map_or("avatars/wilbur_low", |w| &w.model_name);
+                    root.and_then(|r| cast::load_model_scene(r, model))
+                        .map(|(name, mut scene)| {
+                            if let Some(s) = std::rc::Rc::get_mut(&mut scene) {
+                                let shown = wilbur.map_or_else(Vec::new, |w| gear_shown(&w.player));
+                                s.show_only(&GEAR_BONES, &shown);
+                            }
+                            (name, scene)
+                        })
                 } else {
                     let model_spec = track
                         .model_name

@@ -73,6 +73,7 @@ Levels start at the player spawn (`Start_Position`); `--at <node name>` starts e
 `--at DiningChair11main` (`mtr world list <level>` lists node names).
 
 `--screenshot out.png --size 1280x720` renders one frame off-screen instead of opening a window
-(`--time`, `--yaw`, `--pitch`, `--zoom` set the pose and camera).
+(`--time`, `--yaw`, `--pitch`, `--zoom` set the pose and camera). `--pick 400,300` with it names the
+level geometry under that pixel.
 In levels, `--walk 3` (and `--run`) first simulates holding W for 3 seconds, and prints how far
 Wilbur went.

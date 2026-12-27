@@ -610,6 +610,24 @@ Each format card: new module in `crates/mtr-formats/src/`, `list` + `scan` comma
 - **Open:** objective 3 (`guardianfound`, in `a1_subbasement3`) and 4 (boss); the route from the
   vault to `LevelSwitch` (`A1_SubBasement2`). Not played in the window.
 
+### V1: Visual check of the first six levels
+- **Status:** done, pending owner look and merge (Claude, branch `ai/V1-visual-check`, off `ai/S4-a1-subbasement`) · **Size:** M · **Depends:** S4
+- **Touches:** `crates/mtr-formats/src/{anim,skeleton}.rs`,
+  `crates/mtr-viewer/src/{scene,gpu,play,cast,cutscene,scripts,main}.rs`
+- **Done:** looked at frames from `a1_egypt`, `a1_robinson`, `a1_robinsonhouse_ext`,
+  `a1_robinson_trainroom`, `a1_robinson_storage` and `a1_subbasement`. Fixed:
+  - Wilbur wore every gadget at once; now only what he owns, in cutscenes too.
+  - The garden and train room drew both acts' skies over each other.
+  - Pieces that start hidden were drawn (white slabs in Egypt).
+  - Light shafts were solid white; tinted windows were a dot pattern.
+  - Sleeves, elbows and shoulders were bent; Lazlo, Carl and Gaston stood arms out.
+  - Characters and props use the level's own lights.
+  - Eight headless routes and cutscenes log exactly the same as before the change.
+- **Guesses 🔍:** ambient light, directional scale, which clips are layers, which textures are
+  tinted glass (see `docs/formats.md`).
+- **Open:** heads don't turn to follow Wilbur (`FOLLOW`), lights don't flicker, later levels not
+  looked at, not checked in the window.
+
 ## Research (original executable)
 
 ### R1: Study Wilbur.exe (notes only)
